@@ -13,8 +13,9 @@ use crate::core::{PointCloud, Result};
 ///
 /// # Errors
 /// [`crate::Error::Format`] when the header is malformed, uses unknown types or has no
-/// `vertex` element with `x`, `y` and `z`, when the data is shorter or longer than the
-/// header says or holds invalid values; [`crate::Error::Io`] when reading fails.
+/// `vertex` element with `x`, `y` and `z`, when the data is shorter than the header says,
+/// ascii data is longer, or the data holds invalid values; [`crate::Error::Io`] when reading
+/// fails. Bytes after binary data are ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
     let (lines, body) = split_header(r, |l| l == "end_header")?;
     let (big, elements) = parse_header(&lines)?;
@@ -102,11 +103,9 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
             }
         }
     }
-    let trailing = match big {
-        Some(_) => bytes.remaining() > 0,
-        None => text.next().is_some(),
-    };
-    if trailing {
+    // Binary bytes after the last element are ignored: the PLY description does not address
+    // trailing data, PCL ignores it and some exporters append a newline.
+    if big.is_none() && text.next().is_some() {
         return Err(format_error("the data is longer than the header says"));
     }
     cloud.into_cloud()
@@ -457,10 +456,23 @@ mod tests {
             "truncated"
         );
         binary.extend_from_slice(&[0, 0]);
-        assert!(
-            matches!(read(&binary[..]), Err(Error::Format(_))),
+        assert_eq!(
+            read(&binary[..]).unwrap(),
+            read(&big_endian_file()[..]).unwrap(),
             "trailing"
         );
+    }
+
+    #[test]
+    fn ignores_bytes_after_binary_data() {
+        let garbage: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        for file in [write_vec(&sample(20), Encoding::Binary), big_endian_file()] {
+            let expected = read(&file[..]).unwrap();
+            for tail in [&b"\n"[..], &garbage] {
+                let long = [&file[..], tail].concat();
+                assert_eq!(read(&long[..]).unwrap(), expected, "{}", tail.len());
+            }
+        }
     }
 
     #[test]
