@@ -1,18 +1,56 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1,<2"]
+build-backend = "maturin"
 
 [project]
 name = "raum"
-version = "0.0.0"
 description = "Robust Algorithms for Understanding and Modelling of 3D space"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
-requires-python = ">=3.10"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES"]
+requires-python = ">=3.12"
+dependencies = ["numpy"]
+dynamic = ["version"]
 
 [project.urls]
 Repository = "https://github.com/hubernikus/raum"
 
-[tool.hatch.build.targets.wheel]
-packages = ["python/raum"]
+[dependency-groups]
+dev = ["numpy", "maturin>=1,<2", "pytest>=8", "ruff>=0.14", "ty>=0.0.1"]
+
+[tool.maturin]
+manifest-path = "crates/raum-py/Cargo.toml"
+python-source = "python"
+module-name = "raum._raum"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["python"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with the formatter
+    "D203",   # conflicts with D211
+    "D213",   # conflicts with D212
+    "CPY001", # the license files cover the whole repo
+]
+
+[tool.ruff.lint.per-file-ignores]
+"python/tests/**" = [
+    "S101",   # pytest asserts
+    "INP001", # pytest collects tests without a package
+]
+
+[tool.ty.src]
+include = ["python"]
+
+[tool.ty.terminal]
+error-on-warning = true

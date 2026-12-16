@@ -1,0 +1,588 @@
+//! Point cloud buffers, attributes, batches, devices and rigid transforms.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use nalgebra::{Isometry3, Matrix3, Matrix4, Rotation3, Translation3, UnitQuaternion, Vector3};
+
+/// The error type of raum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// A buffer or attribute has the wrong shape or length.
+    Shape(String),
+    /// An attribute has the wrong element type.
+    Dtype(String),
+    /// Batch offsets do not partition the points.
+    Offsets(String),
+    /// A matrix is not a rigid transform.
+    Transform(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, msg) = match self {
+            Self::Shape(m) => ("shape", m),
+            Self::Dtype(m) => ("dtype", m),
+            Self::Offsets(m) => ("offsets", m),
+            Self::Transform(m) => ("transform", m),
+        };
+        write!(f, "invalid {kind}: {msg}")
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Result with [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where the memory of a [`Buffer`] lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Device {
+    /// Host memory.
+    #[default]
+    Cpu,
+}
+
+/// Contiguous row-major data with a shape whose first dimension is the number of points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Buffer<T> {
+    data: Vec<T>,
+    shape: Vec<usize>,
+}
+
+impl<T> Buffer<T> {
+    /// A CPU buffer of `data` laid out row-major with `shape`.
+    ///
+    /// # Errors
+    /// [`Error::Shape`] when `shape` is empty or its product is not `data.len()`.
+    pub fn new(data: Vec<T>, shape: Vec<usize>) -> Result<Self> {
+        if shape.is_empty() {
+            return Err(Error::Shape("a buffer needs at least one dimension".into()));
+        }
+        let size = shape.iter().try_fold(1_usize, |acc, &d| acc.checked_mul(d));
+        if size != Some(data.len()) {
+            return Err(Error::Shape(format!(
+                "shape {shape:?} does not hold {} elements",
+                data.len()
+            )));
+        }
+        Ok(Self { data, shape })
+    }
+
+    /// The shape; `shape()[0]` is the number of rows.
+    #[must_use]
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    /// The number of rows, one per point.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.shape[0]
+    }
+
+    /// Where the data lives.
+    #[must_use]
+    pub fn device(&self) -> Device {
+        Device::Cpu
+    }
+
+    /// The data in host memory.
+    ///
+    /// # Errors
+    /// None yet; fails for buffers on devices without host access, once such devices exist.
+    pub fn as_slice(&self) -> Result<&[T]> {
+        Ok(&self.data)
+    }
+
+    /// The data in host memory, mutable.
+    ///
+    /// # Errors
+    /// As [`Buffer::as_slice`].
+    pub fn as_mut_slice(&mut self) -> Result<&mut [T]> {
+        Ok(&mut self.data)
+    }
+}
+
+/// The values of a named per-point attribute.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Attribute {
+    /// 32-bit floats.
+    F32(Buffer<f32>),
+    /// 32-bit signed integers.
+    I32(Buffer<i32>),
+}
+
+impl Attribute {
+    /// The shape of the values.
+    #[must_use]
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Self::F32(b) => b.shape(),
+            Self::I32(b) => b.shape(),
+        }
+    }
+
+    fn dtype(&self) -> &'static str {
+        match self {
+            Self::F32(_) => "f32",
+            Self::I32(_) => "i32",
+        }
+    }
+}
+
+/// A point cloud or a batch of them: positions plus named attributes, one row per point.
+///
+/// The clouds of a batch are concatenated; cloud `b` holds the rows `offsets[b]..offsets[b + 1]`.
+/// A single cloud is a batch of one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointCloud {
+    positions: Buffer<f32>,
+    offsets: Vec<usize>,
+    attributes: BTreeMap<String, Attribute>,
+}
+
+impl PointCloud {
+    /// Normals, f32 `[N, 3]`; rotated by [`PointCloud::transform`].
+    pub const NORMALS: &str = "normals";
+    /// Colors, f32 `[N, 3]`.
+    pub const COLORS: &str = "colors";
+    /// Covariances, f32 `[N, 3, 3]` row-major; rotated by [`PointCloud::transform`].
+    pub const COVARIANCES: &str = "covariances";
+    /// Labels, i32 `[N]`; signed so that `-1` can mean unlabelled or noise.
+    pub const LABELS: &str = "labels";
+
+    /// One cloud from row-major positions `[x0, y0, z0, x1, ...]` in metres.
+    ///
+    /// # Errors
+    /// [`Error::Shape`] when the length is not a multiple of 3.
+    pub fn new(positions: Vec<f32>) -> Result<Self> {
+        let n = positions.len() / 3;
+        Self::batched(positions, vec![0, n])
+    }
+
+    /// A batch from concatenated row-major positions and `offsets[B + 1]`.
+    ///
+    /// # Errors
+    /// [`Error::Shape`] when the length is not a multiple of 3, [`Error::Offsets`] when the
+    /// offsets do not start at 0, decrease, or do not end at the number of points.
+    pub fn batched(positions: Vec<f32>, offsets: Vec<usize>) -> Result<Self> {
+        if !positions.len().is_multiple_of(3) {
+            return Err(Error::Shape(format!(
+                "{} position values are not a multiple of 3",
+                positions.len()
+            )));
+        }
+        let n = positions.len() / 3;
+        if offsets.first() != Some(&0) {
+            return Err(Error::Offsets("must start at 0".into()));
+        }
+        if offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err(Error::Offsets("must not decrease".into()));
+        }
+        if offsets.last() != Some(&n) {
+            return Err(Error::Offsets(format!("must end at the {n} points")));
+        }
+        Ok(Self {
+            positions: Buffer::new(positions, vec![n, 3])?,
+            offsets,
+            attributes: BTreeMap::new(),
+        })
+    }
+
+    /// The number of points over all clouds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.positions.rows()
+    }
+
+    /// Whether there are no points.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The number of clouds in the batch.
+    #[must_use]
+    pub fn batch_size(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// The batch offsets `[B + 1]`.
+    #[must_use]
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+
+    /// The positions, f32 `[N, 3]` in metres.
+    #[must_use]
+    pub fn positions(&self) -> &Buffer<f32> {
+        &self.positions
+    }
+
+    /// Where the data lives.
+    #[must_use]
+    pub fn device(&self) -> Device {
+        self.positions.device()
+    }
+
+    /// The attribute called `name`.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.get(name)
+    }
+
+    /// All attributes, ordered by name.
+    pub fn attributes(&self) -> impl Iterator<Item = (&str, &Attribute)> {
+        self.attributes.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Sets the attribute `name`, replacing any previous one.
+    ///
+    /// # Errors
+    /// [`Error::Shape`] when the attribute does not have one row per point, or a built-in
+    /// attribute ([`PointCloud::NORMALS`] and the others) has the wrong shape;
+    /// [`Error::Dtype`] when a built-in attribute has the wrong element type.
+    pub fn set_attribute(&mut self, name: impl Into<String>, value: Attribute) -> Result<()> {
+        let name = name.into();
+        let shape = value.shape();
+        if shape[0] != self.len() {
+            return Err(Error::Shape(format!(
+                "attribute {name:?} has {} rows for {} points",
+                shape[0],
+                self.len()
+            )));
+        }
+        let builtin: Option<(&str, &[usize])> = match name.as_str() {
+            Self::NORMALS | Self::COLORS => Some(("f32", &[3])),
+            Self::COVARIANCES => Some(("f32", &[3, 3])),
+            Self::LABELS => Some(("i32", &[])),
+            _ => None,
+        };
+        if let Some((dtype, row)) = builtin {
+            if value.dtype() != dtype {
+                return Err(Error::Dtype(format!(
+                    "attribute {name:?} must be {dtype}, not {}",
+                    value.dtype()
+                )));
+            }
+            if &shape[1..] != row {
+                return Err(Error::Shape(format!(
+                    "attribute {name:?} must have rows of shape {row:?}, not {:?}",
+                    &shape[1..]
+                )));
+            }
+        }
+        self.attributes.insert(name, value);
+        Ok(())
+    }
+
+    /// Applies `tf` to the positions, normals and covariances; other attributes are kept.
+    pub fn transform(&mut self, tf: &Transform) {
+        let r = tf.rotation.to_rotation_matrix().into_inner();
+        let t = tf.translation.vector;
+        for p in self.positions.data.as_chunks_mut::<3>().0 {
+            *p = (r * Vector3::from(*p) + t).into();
+        }
+        if let Some(Attribute::F32(normals)) = self.attributes.get_mut(Self::NORMALS) {
+            for n in normals.data.as_chunks_mut::<3>().0 {
+                *n = (r * Vector3::from(*n)).into();
+            }
+        }
+        if let Some(Attribute::F32(covs)) = self.attributes.get_mut(Self::COVARIANCES) {
+            for c in covs.data.as_chunks_mut::<9>().0 {
+                let rotated = r * Matrix3::from_row_slice(c) * r.transpose();
+                // Column-major storage of the transpose is the row-major layout.
+                c.copy_from_slice(rotated.transpose().as_slice());
+            }
+        }
+    }
+}
+
+/// A rigid transform, stored and applied in f32.
+pub type Transform = Isometry3<f32>;
+
+/// The product `t0 * t1 * ...` (the last one applies first), accumulated in f64 so that long
+/// pose chains do not drift.
+pub fn compose<'a>(transforms: impl IntoIterator<Item = &'a Transform>) -> Transform {
+    let mut acc = Isometry3::<f64>::identity();
+    for t in transforms {
+        acc *= t.cast::<f64>();
+    }
+    acc.rotation.renormalize();
+    acc.cast::<f32>()
+}
+
+/// The rigid transform of a homogeneous 4x4 matrix.
+///
+/// # Errors
+/// [`Error::Transform`] unless the matrix is finite, its last row is `[0, 0, 0, 1]` and its
+/// upper-left 3x3 block is a rotation, each within 1e-5.
+pub fn transform_from_matrix(m: &Matrix4<f64>) -> Result<Transform> {
+    const TOL: f64 = 1e-5;
+    if m.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Transform("not finite".into()));
+    }
+    if (m.row(3) - Matrix4::identity().row(3)).amax() > TOL {
+        return Err(Error::Transform("last row is not [0, 0, 0, 1]".into()));
+    }
+    let r = m.fixed_view::<3, 3>(0, 0).into_owned();
+    if (r.transpose() * r - Matrix3::identity()).amax() > TOL || r.determinant() <= 0.0 {
+        return Err(Error::Transform("not a rotation".into()));
+    }
+    let rotation = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix(&r));
+    let translation = Translation3::from(m.fixed_view::<3, 1>(0, 3).into_owned());
+    Ok(Isometry3::from_parts(translation, rotation).cast::<f32>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::FRAC_PI_2;
+
+    fn close(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    fn rot_z_90() -> Transform {
+        Isometry3::new(Vector3::new(1.0, 2.0, 3.0), Vector3::z() * FRAC_PI_2)
+    }
+
+    #[test]
+    fn buffer_checks_shape() {
+        let b = Buffer::new(vec![0_i32; 6], vec![2, 3]).unwrap();
+        assert_eq!(b.shape(), &[2, 3]);
+        assert_eq!(b.rows(), 2);
+        assert_eq!(b.device(), Device::Cpu);
+        assert_eq!(b.as_slice().unwrap().len(), 6);
+        assert!(matches!(
+            Buffer::new(vec![0_i32; 5], vec![2, 3]),
+            Err(Error::Shape(_))
+        ));
+        assert!(matches!(
+            Buffer::new(vec![0_i32; 1], vec![]),
+            Err(Error::Shape(_))
+        ));
+        assert!(matches!(
+            Buffer::new(vec![0_i32; 0], vec![usize::MAX, 2]),
+            Err(Error::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn buffer_mut_slice_writes() {
+        let mut b = Buffer::new(vec![0.0_f32; 3], vec![1, 3]).unwrap();
+        b.as_mut_slice().unwrap()[1] = 2.0;
+        assert!(close(b.as_slice().unwrap(), &[0.0, 2.0, 0.0]));
+    }
+
+    #[test]
+    fn single_cloud_is_batch_of_one() {
+        let pc = PointCloud::new(vec![0.0; 6]).unwrap();
+        assert_eq!(pc.len(), 2);
+        assert!(!pc.is_empty());
+        assert_eq!(pc.batch_size(), 1);
+        assert_eq!(pc.offsets(), &[0, 2]);
+        assert_eq!(pc.positions().shape(), &[2, 3]);
+        assert_eq!(pc.device(), Device::Cpu);
+        assert!(PointCloud::new(vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn positions_must_be_triples() {
+        assert!(matches!(
+            PointCloud::new(vec![0.0; 4]),
+            Err(Error::Shape(_))
+        ));
+        assert!(matches!(
+            PointCloud::batched(vec![0.0; 4], vec![0, 1]),
+            Err(Error::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn offsets_are_validated() {
+        let pts = || vec![0.0; 9];
+        let pc = PointCloud::batched(pts(), vec![0, 1, 1, 3]).unwrap();
+        assert_eq!(pc.batch_size(), 3);
+        for bad in [vec![], vec![1, 3], vec![0, 2, 1, 3], vec![0, 2], vec![0, 4]] {
+            assert!(
+                matches!(
+                    PointCloud::batched(pts(), bad.clone()),
+                    Err(Error::Offsets(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            PointCloud::batched(vec![], vec![0]).unwrap().batch_size(),
+            0
+        );
+    }
+
+    #[test]
+    fn attribute_rows_must_match_points() {
+        let mut pc = PointCloud::new(vec![0.0; 6]).unwrap();
+        let three = Attribute::F32(Buffer::new(vec![0.0; 9], vec![3, 3]).unwrap());
+        assert!(matches!(
+            pc.set_attribute("user", three),
+            Err(Error::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn builtin_attributes_check_dtype_and_shape() {
+        let mut pc = PointCloud::new(vec![0.0; 6]).unwrap();
+        let f32s = |shape: Vec<usize>| {
+            let len = shape.iter().product();
+            Attribute::F32(Buffer::new(vec![0.0; len], shape).unwrap())
+        };
+        let labels = Attribute::I32(Buffer::new(vec![-1, 4], vec![2]).unwrap());
+        pc.set_attribute(PointCloud::NORMALS, f32s(vec![2, 3]))
+            .unwrap();
+        pc.set_attribute(PointCloud::COLORS, f32s(vec![2, 3]))
+            .unwrap();
+        pc.set_attribute(PointCloud::COVARIANCES, f32s(vec![2, 3, 3]))
+            .unwrap();
+        pc.set_attribute(PointCloud::LABELS, labels.clone())
+            .unwrap();
+        let err = |r: Result<()>| r.unwrap_err();
+        assert!(matches!(
+            err(pc.set_attribute(PointCloud::NORMALS, f32s(vec![2, 2]))),
+            Error::Shape(_)
+        ));
+        assert!(matches!(
+            err(pc.set_attribute(PointCloud::COVARIANCES, f32s(vec![2, 9]))),
+            Error::Shape(_)
+        ));
+        assert!(matches!(
+            err(pc.set_attribute(PointCloud::LABELS, f32s(vec![2]))),
+            Error::Dtype(_)
+        ));
+        assert!(matches!(
+            err(pc.set_attribute(PointCloud::COLORS, labels.clone())),
+            Error::Dtype(_)
+        ));
+        assert_eq!(pc.attribute(PointCloud::LABELS), Some(&labels));
+        assert_eq!(pc.attribute(PointCloud::LABELS).unwrap().shape(), &[2]);
+    }
+
+    #[test]
+    fn user_attributes_take_any_row_shape() {
+        let mut pc = PointCloud::new(vec![0.0; 6]).unwrap();
+        let feat = Attribute::F32(Buffer::new(vec![0.0; 2 * 33], vec![2, 33]).unwrap());
+        let ids = Attribute::I32(Buffer::new(vec![7, 8], vec![2]).unwrap());
+        pc.set_attribute("fpfh", feat).unwrap();
+        pc.set_attribute("ids", ids).unwrap();
+        let names: Vec<_> = pc.attributes().map(|(k, _)| k).collect();
+        assert_eq!(names, ["fpfh", "ids"]);
+        assert!(pc.attribute("missing").is_none());
+    }
+
+    #[test]
+    fn transform_moves_positions_rotates_normals_keeps_colors() {
+        let mut pc = PointCloud::new(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        let normals = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let colors = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        pc.set_attribute(
+            PointCloud::NORMALS,
+            Attribute::F32(Buffer::new(normals, vec![2, 3]).unwrap()),
+        )
+        .unwrap();
+        pc.set_attribute(
+            PointCloud::COLORS,
+            Attribute::F32(Buffer::new(colors.clone(), vec![2, 3]).unwrap()),
+        )
+        .unwrap();
+        pc.transform(&rot_z_90());
+        assert!(close(
+            pc.positions().as_slice().unwrap(),
+            &[1.0, 3.0, 3.0, 1.0, 2.0, 4.0]
+        ));
+        let Some(Attribute::F32(n)) = pc.attribute(PointCloud::NORMALS) else {
+            panic!()
+        };
+        assert!(close(
+            n.as_slice().unwrap(),
+            &[0.0, 1.0, 0.0, -1.0, 0.0, 0.0]
+        ));
+        let Some(Attribute::F32(c)) = pc.attribute(PointCloud::COLORS) else {
+            panic!()
+        };
+        assert!(close(c.as_slice().unwrap(), &colors));
+    }
+
+    #[test]
+    fn transform_rotates_covariances() {
+        let mut pc = PointCloud::new(vec![0.0; 3]).unwrap();
+        // Variance 4 along x and 1 along y, with an xz term to check the row-major layout.
+        let cov = vec![4.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.5, 0.0, 9.0];
+        pc.set_attribute(
+            PointCloud::COVARIANCES,
+            Attribute::F32(Buffer::new(cov, vec![1, 3, 3]).unwrap()),
+        )
+        .unwrap();
+        pc.transform(&rot_z_90());
+        let Some(Attribute::F32(c)) = pc.attribute(PointCloud::COVARIANCES) else {
+            panic!()
+        };
+        // x -> y and y -> -x: the variances swap and the xz term moves to yz.
+        assert!(close(
+            c.as_slice().unwrap(),
+            &[1.0, 0.0, 0.0, 0.0, 4.0, 0.5, 0.0, 0.5, 9.0]
+        ));
+    }
+
+    #[test]
+    fn compose_applies_last_first_in_f64() {
+        let a = rot_z_90();
+        let b = Isometry3::translation(1.0, 0.0, 0.0);
+        let p = compose([&a, &b]) * nalgebra::Point3::origin();
+        assert!(close(p.coords.as_slice(), &[1.0, 3.0, 3.0]));
+        assert_eq!(compose([]), Transform::identity());
+
+        // 10^5 small steps of a full turn end at the identity.
+        let step = Isometry3::rotation(
+            Vector3::new(0.3, 0.4, 0.5).normalize() * (std::f32::consts::TAU / 1e5),
+        );
+        let chain = compose(std::iter::repeat_n(&step, 100_000));
+        assert!(chain.rotation.angle() < 1e-3, "{}", chain.rotation.angle());
+        assert!((chain.rotation.norm() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn matrix_to_transform_validates() {
+        let tf = rot_z_90();
+        let m = tf.cast::<f64>().to_homogeneous();
+        let back = transform_from_matrix(&m).unwrap();
+        assert!(close(
+            back.to_homogeneous().as_slice(),
+            tf.to_homogeneous().as_slice()
+        ));
+
+        let mut bottom = m;
+        bottom[(3, 0)] = 0.1;
+        let mut scaled = m;
+        scaled[(2, 2)] *= 2.0;
+        let mut nan = m;
+        nan[(1, 3)] = f64::NAN;
+        let mirror = Matrix4::new_nonuniform_scaling(&nalgebra::Vector3::new(-1.0, 1.0, 1.0));
+        for bad in [bottom, scaled, nan, mirror] {
+            assert!(
+                matches!(transform_from_matrix(&bad), Err(Error::Transform(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_displays_kind_and_message() {
+        assert_eq!(
+            Error::Offsets("must start at 0".into()).to_string(),
+            "invalid offsets: must start at 0"
+        );
+    }
+}

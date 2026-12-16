@@ -1,3 +1,9 @@
 //! raum: Robust Algorithms for Understanding and Modelling of 3D space.
-//!
-//! Placeholder release; development happens at <https://github.com/hubernikus/raum>.
+
+pub mod core;
+
+pub use crate::core::{
+    Attribute, Buffer, Device, Error, PointCloud, Result, Transform, compose, transform_from_matrix,
+};
+/// The linear algebra crate of [`Transform`], re-exported so callers use the same version.
+pub use nalgebra;
