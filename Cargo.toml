@@ -17,6 +17,10 @@ pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 missing_docs = "deny"
 unsafe_code = "forbid"
 unreachable_pub = "deny"
+unused_qualifications = "deny"
+missing_debug_implementations = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused_lifetimes = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -31,6 +35,14 @@ print_stdout = "deny"
 print_stderr = "deny"
 float_cmp_const = "deny"
 lossy_float_literal = "deny"
+# A silenced lint must say why: #[expect(lint, reason = "...")].
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# Numeric bugs: lost precision (ln(1 + x), sqrt(x^2 + y^2)), swapped operands in
+# component-wise sums and negative remainders in grid and voxel indexing.
+imprecise_flops = "deny"
+suspicious_operation_groupings = "deny"
+modulo_arithmetic = "deny"
 
 [profile.release]
 lto = "thin"
