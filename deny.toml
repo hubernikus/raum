@@ -1,0 +1,30 @@
+[graph]
+all-features = true
+
+# Permissive licences plus MPL-2.0 (file-level copyleft); anything else, copyleft included, is denied.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+unused-allowed-license = "allow"
+
+# No C or C++ in the build, see AGENTS.md.
+[bans]
+# Transitive duplicates (two syn majors) are not worth a failing or noisy lint.
+multiple-versions = "allow"
+deny = [
+    { crate = "cc", reason = "no C/C++ in the build" },
+    { crate = "cmake", reason = "no C/C++ in the build" },
+    { crate = "cxx", reason = "no C/C++ in the build" },
+    { crate = "cxx-build", reason = "no C/C++ in the build" },
+]
