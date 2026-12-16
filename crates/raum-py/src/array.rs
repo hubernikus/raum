@@ -188,6 +188,22 @@ pub(crate) fn count(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
         .map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
 }
 
+/// A new numpy array of `shape` holding a copy of `data`, written with the GIL held.
+///
+/// Unlike [`export`], numpy allocates the memory and Rust only writes it through the buffer
+/// protocol, so no Rust memory is handed to Python.
+pub(crate) fn copy_out<'py, T: Dtype>(
+    py: Python<'py>,
+    data: &[T],
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyAny>> {
+    let arr = py
+        .import("numpy")?
+        .call_method1("empty", (PyTuple::new(py, shape)?, T::NAME))?;
+    PyBuffer::<T>::get(&arr)?.copy_from_slice(py, data)?;
+    Ok(arr)
+}
+
 /// `n` copies of `value`, raising `MemoryError` instead of aborting when they do not fit.
 pub(crate) fn filled<T: Clone>(n: Option<usize>, value: T) -> PyResult<Vec<T>> {
     let too_big = || PyMemoryError::new_err("the result does not fit in memory");
