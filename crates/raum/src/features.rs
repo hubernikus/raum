@@ -143,8 +143,10 @@ pub fn estimate_normals(cloud: &mut PointCloud, search: Search) -> Result<()> {
             return ([0.0; 3], f32::NAN);
         };
         let eig = SymmetricEigen::new(cov);
+        // The raw minimum, as the regularisation picks it, so both agree when rounding
+        // leaves two eigenvalues slightly negative.
+        let i = eig.eigenvalues.imin();
         let lambda = eig.eigenvalues.map(|l| l.max(0.0));
-        let i = lambda.imin();
         let normal = eig.eigenvectors.column(i).normalize().cast::<f32>();
         (normal.into(), to_f32(lambda[i] / lambda.sum()))
     })?

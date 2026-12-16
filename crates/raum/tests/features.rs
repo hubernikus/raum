@@ -605,3 +605,20 @@ fn open3d_and_small_gicp_parity_on_an_anisotropic_wave() {
         orient_normals_towards_points(c, &[[0.0, 0.0, 5.0]]).unwrap();
     });
 }
+
+#[test]
+fn regularized_covariance_flattens_along_the_estimated_normal_of_collinear_points() {
+    // Integer directions keep the points exactly collinear in f32, so two eigenvalues are 0
+    // up to the solver's rounding, with either sign.
+    for code in 1..343_i16 {
+        let dir = [code % 7, code / 7 % 7, code / 49].map(|v| f32::from(v - 3));
+        let points: Vec<_> = (0..6_u8).map(|i| dir.map(|d| d * f32::from(i))).collect();
+        let mut c = cloud(&points);
+        estimate_normals(&mut c, Search::Knn(6)).unwrap();
+        let reg = Some(Regularization::Plane { epsilon: 1e-3 });
+        estimate_covariances(&mut c, Search::Knn(6), reg).unwrap();
+        for (cov, n) in covariances(&c).iter().zip(normals(&c)) {
+            assert!((cov * n - n * 1e-3).amax() < 1e-5, "{dir:?} {n} {cov}");
+        }
+    }
+}
