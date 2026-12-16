@@ -25,7 +25,9 @@ for sha in "${shas[@]}"; do
     find "$dir" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
     # -m gives fresh mtimes, so cargo never reuses an older commit's build for this one.
     git archive "$sha" | tar -x -m -C "$dir"
-    if ! "$dir/dev.sh" make ci </dev/null >&2; then
+    # The full gate whatever the pusher's environment: PYTHON=0 would drop the Python checks
+    # and RAUM_SKIP_IMAGE_BUILD=1 would test with another commit's image.
+    if ! PYTHON=1 RAUM_SKIP_IMAGE_BUILD=0 "$dir/dev.sh" make ci </dev/null >&2; then
         echo "pre-push: make ci failed on $sha (git push --no-verify skips the gate)" >&2
         exit 1
     fi
