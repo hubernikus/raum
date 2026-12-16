@@ -207,6 +207,16 @@ impl KdTree {
         Ok(out)
     }
 
+    /// The nearest neighbor of `query` at a squared distance of at most `max_dist2` square
+    /// metres, written to `out` (cleared, then at most one neighbor) to reuse its allocation.
+    ///
+    /// For hot loops such as the correspondence search of ICP, which bound the search by the
+    /// [`dist2`] to the previous match: the result equals an unbounded search whenever that
+    /// match lies within the bound, ties included. A NaN bound finds nothing.
+    pub fn nearest_into(&self, query: [f32; 3], max_dist2: f32, out: &mut Vec<Neighbor>) {
+        self.search(&self.roots, query, self.knn_k(1), max_dist2, out);
+    }
+
     /// [`KdTree::knn`] for every point of `queries`, in parallel, within its batch segment.
     ///
     /// # Errors
@@ -593,6 +603,13 @@ impl VoxelHash {
             .map_or(&[], |&id| self.voxel_points(id))
     }
 
+    /// The number of `voxel` in the order of [`VoxelHash::iter`], `None` when it is not
+    /// occupied; lets callers keep per-voxel data in a `Vec`.
+    #[must_use]
+    pub fn index(&self, voxel: [i32; 3]) -> Option<usize> {
+        self.ids.get(&voxel).copied()
+    }
+
     /// The occupied voxels with their points, in order of their first point.
     pub fn iter(&self) -> impl Iterator<Item = ([i32; 3], &[u32])> {
         self.keys
@@ -706,6 +723,18 @@ mod tests {
         assert_eq!(ids(&t.radius([0.0; 3], 0.0).unwrap()), [0]);
         assert_eq!(ids(&t.hybrid([0.0; 3], 1.0, 2).unwrap()), [0, 1]);
         assert_eq!(ids(&t.hybrid([0.0; 3], 5.0, 9).unwrap()), [0, 1, 3, 2]);
+        let mut out = vec![Neighbor {
+            index: 7,
+            dist2: 0.0,
+        }];
+        let q = [0.9, 0.0, 0.0];
+        let d = dist2(&PTS[1], &q);
+        t.nearest_into(q, d, &mut out);
+        assert_eq!(ids(&out), [1]);
+        t.nearest_into(q, d.next_down(), &mut out);
+        assert_eq!(out, []);
+        t.nearest_into([0.0; 3], f32::NAN, &mut out);
+        assert_eq!(out, []);
         for bad in [-1.0, f32::NAN] {
             assert!(matches!(t.radius([0.0; 3], bad), Err(Error::Value(_))));
             assert!(matches!(t.hybrid([0.0; 3], bad, 1), Err(Error::Value(_))));
@@ -757,6 +786,8 @@ mod tests {
         assert_eq!(h.points([5, 5, 5]), [] as [u32; 0]);
         let all: Vec<_> = h.iter().map(|(k, _)| k).collect();
         assert_eq!(all, [[0, 0, 0], [1, 0, 0], [-1, 0, 0]]);
+        assert_eq!(h.index([-1, 0, 0]), Some(2));
+        assert_eq!(h.index([5, 5, 5]), None);
         let near: Vec<_> = h
             .neighbors([0, 0, 0])
             .map(|(k, p)| (k, p.to_vec()))
