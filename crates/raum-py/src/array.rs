@@ -189,8 +189,12 @@ pub(crate) fn scalar<T: Dtype>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T
 
 /// The non-negative integer argument `name`, under the rules of [`scalar`].
 pub(crate) fn count(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
-    usize::try_from(scalar::<i64>(obj, name)?)
-        .map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
+    to_count(scalar::<i64>(obj, name)?, name)
+}
+
+/// The integer argument `name` as a count, raising `ValueError` when it is negative.
+pub(crate) fn to_count(v: i64, name: &str) -> PyResult<usize> {
+    usize::try_from(v).map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
 }
 
 /// A new numpy array of `shape` holding a copy of `data`, written with the GIL held.

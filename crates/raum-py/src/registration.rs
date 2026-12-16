@@ -40,11 +40,6 @@ fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
     Ok(out)
 }
 
-/// `v` as a count, raising `ValueError` when it is negative.
-fn count_arg(Num(v): Num<i64>, name: &str) -> PyResult<usize> {
-    usize::try_from(v).map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
-}
-
 #[pymethods]
 impl RegistrationResult {
     /// The float64 `[4, 4]` homogeneous transform, accumulated in float64.
@@ -158,7 +153,7 @@ fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Tr
 fn settings(
     method: &str,
     max_correspondence_distance: Num<f64>,
-    max_iterations: Num<i64>,
+    Num(max_iterations): Num<i64>,
     optimizer: &str,
     kernel: Option<&str>,
     Num(kernel_scale): Num<f64>,
@@ -171,7 +166,7 @@ fn settings(
 ) -> PyResult<Settings> {
     let max_correspondence_distance =
         f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
-    let max_iterations = count_arg(max_iterations, "max_iterations")?;
+    let max_iterations = array::to_count(max_iterations, "max_iterations")?;
     let voxel_size = f32_arg(voxel_size, "voxel_size")?;
     let neighbors = match voxel_neighbors {
         1 => VoxelNeighbors::Center,
@@ -410,7 +405,10 @@ fn preprocess_points(
     voxel_size: Num<f64>,
     knn: Num<i64>,
 ) -> PyResult<PointCloud> {
-    let (voxel_size, knn) = (f32_arg(voxel_size, "voxel_size")?, count_arg(knn, "knn")?);
+    let (voxel_size, knn) = (
+        f32_arg(voxel_size, "voxel_size")?,
+        array::to_count(knn.0, "knn")?,
+    );
     let out = if let Ok(c) = cloud.cast::<PointCloud>() {
         let c = &c.try_borrow()?.0;
         py.detach(|| registration::preprocess(c, voxel_size, knn))

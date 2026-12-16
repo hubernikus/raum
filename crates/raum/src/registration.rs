@@ -58,7 +58,7 @@
 //!   (`Open3D`'s `ICPConvergenceCriteria`, strict `<`, defaults 1e-6), or
 //! - `max_iterations` steps were taken (not converged).
 //!
-//! A zero threshold turns its criterion off. With the defaults, the loop stops at the first
+//! A zero threshold turns its criterion off, even for a step of exactly zero. With the defaults, the loop stops at the first
 //! criterion that holds. [`Registration::iterations`] counts the steps taken, which is
 //! `Open3D`'s number of iterations and one more than `small_gicp`'s `iterations` (the index of
 //! its last iteration). Every reported quantity belongs to the returned transform: the loop
@@ -915,7 +915,9 @@ impl<'a> Problem<'a> {
             let new = self.linearize(&pose, &mut corr);
             let (f0, r0) = self.stats(&sums);
             let (f1, r1) = self.stats(&new);
-            converged = (rot <= st.rotation_eps && trans <= st.translation_eps)
+            // `<=` alone would let a zero threshold accept an exactly zero step.
+            let step_on = st.rotation_eps > 0.0 && st.translation_eps > 0.0;
+            converged = (step_on && rot <= st.rotation_eps && trans <= st.translation_eps)
                 || ((f1 - f0).abs() < st.relative_fitness && (r1 - r0).abs() < st.relative_rmse);
             sums = new;
             if converged {
