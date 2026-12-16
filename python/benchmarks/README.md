@@ -47,6 +47,9 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `icp_symmetric` | raum, Open3D | `corr`, normals of both clouds from `k`; both minimise the symmetric objective, raum Gauss-Newton about the pair midpoints, Open3D its half-angle linearisation |
+| `icp_colored` | raum, Open3D | `corr`, target normals from `k`, voxel means of the colors, `lambda_geometric` 0.968; only pairs with colors (`scan_pair`) |
+| `ndt` | raum, Open3D | voxel side `corr`, the 7 voxels around the point; raum the best voxel within `corr`, Open3D the sum of those within a squared Mahalanobis distance of 9, on a grid shifted by half a voxel (see `raum.registration`) |
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
@@ -54,7 +57,7 @@ raum takes the initial guess as float32.
 
 ## Data
 
-Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart).
+Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart, colored by a smooth texture painted on the room).
 CI uses only these.
 
 Real data is downloaded on first use into `RAUM_BENCH_CACHE` (default `~/.cache/raum-bench`, which `dev.sh` mounts), checked against pinned sha256 sums and converted to `.npz`.

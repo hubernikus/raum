@@ -12,8 +12,8 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmarks.data import Data, voxel_centroids
-from benchmarks.harness import Solve, Timed, need, registration, task
+from benchmarks.data import Data, voxel_centroids, voxel_means
+from benchmarks.harness import Solve, Timed, Unavailable, need, registration, task
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
@@ -406,7 +406,17 @@ def open3d_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
     return setup
 
 
-def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+def colors(d: Data) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Return the source and target voxel means of the colors, as `downsampled` the points."""
+    if d.colors is None or d.target_colors is None or d.target is None:
+        msg = f"{d.name} has no colors"
+        raise Unavailable(msg)
+    return voxel_means(d.points, d.colors, d.voxel_m), voxel_means(
+        d.target, d.target_colors, d.voxel_m
+    )
+
+
+def raum_solver(method: str, **options: Any) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
     """Make a setup running raum's `method` registration with its default criteria.
 
     raum takes no prebuilt tree or voxel map, so the timed call builds them, as Open3D's does.
@@ -416,6 +426,8 @@ def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
         raum = raum_module()
         source, target, corr = downsampled(d)
         src, tgt = raum.PointCloud(source), raum.PointCloud(target)
+        if method == "colored":
+            src.colors, tgt.colors = colors(d)
         for c in (src, tgt):
             c.estimate_normals(knn=KNN_FEATURES)
             c.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=GICP_EPSILON)
@@ -429,6 +441,7 @@ def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
                 init=init,
                 max_iterations=MAX_ITERATIONS,
                 voxel_size=corr,
+                **options,
             )
             return r.transformation
 
@@ -452,3 +465,54 @@ gicp.solver("small_gicp")(small_gicp_solver("GICP"))
 vgicp = registration("vgicp")
 vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
+
+
+def open3d_variant_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+    """Make a setup running Open3D's symmetric, colored ICP or NDT with its defaults.
+
+    Normals of both clouds are built in setup from `KNN_FEATURES` neighbors; NDT gets a voxel
+    side of the correspondence distance, as raum.
+    """
+
+    def setup(d: Data, _threads: int) -> Solve:
+        o3d = need("open3d")
+        reg = o3d.pipelines.registration
+        source, target, corr = downsampled(d)
+        src, tgt = o3d_cloud(source.astype(np.float32)), o3d_cloud(target.astype(np.float32))
+        if kind == "colored":
+            for c, rgb in zip((src, tgt), colors(d), strict=True):
+                c.colors = o3d.utility.Vector3dVector(rgb.astype(np.float64))
+        param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
+        for c in (src, tgt):
+            c.estimate_normals(param)
+        criteria = reg.ICPConvergenceCriteria(max_iteration=MAX_ITERATIONS)
+        option = reg.NormalDistributionsTransformOption(
+            voxel_size=corr, max_iteration=MAX_ITERATIONS
+        )
+
+        def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
+            if kind == "symmetric":
+                r = reg.registration_symmetric_icp(src, tgt, corr, init, criteria=criteria)
+            elif kind == "colored":
+                est = reg.TransformationEstimationForColoredICP()
+                r = reg.registration_colored_icp(src, tgt, corr, init, est, criteria)
+            else:
+                r = reg.registration_ndt(src, tgt, option, init)
+            return np.asarray(r.transformation)
+
+        return solve
+
+    return setup
+
+
+# Symmetric, colored ICP and NDT; Open3D is the only reference of each. NDT searches the 7
+# voxels around the point, Open3D's default.
+icp_symmetric = registration("icp_symmetric")
+icp_symmetric.solver("raum")(raum_solver("symmetric"))
+icp_symmetric.solver("open3d")(open3d_variant_solver("symmetric"))
+icp_colored = registration("icp_colored")
+icp_colored.solver("raum")(raum_solver("colored"))
+icp_colored.solver("open3d")(open3d_variant_solver("colored"))
+ndt = registration("ndt")
+ndt.solver("raum")(raum_solver("ndt", voxel_neighbors=7))
+ndt.solver("open3d")(open3d_variant_solver("ndt"))

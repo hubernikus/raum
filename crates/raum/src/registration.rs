@@ -3,8 +3,9 @@
 // Derived from Open3D 0.20.0 (MIT), https://github.com/isl-org/Open3D cpp/open3d/pipelines/registration.
 // Copyright (c) 2018-2026 www.open3d.org.
 
-//! Local rigid registration: point-to-point ICP, point-to-plane ICP, generalized ICP (GICP)
-//! and voxelized GICP (VGICP), with robust kernels.
+//! Local rigid registration: point-to-point ICP, point-to-plane ICP, generalized ICP (GICP),
+//! voxelized GICP (VGICP), symmetric ICP, colored ICP and the normal distributions transform
+//! (NDT), with robust kernels and degeneracy handling.
 //!
 //! [`icp`] finds the transform `T` that maps the source onto the target (`T * source ≈
 //! target`, `small_gicp`'s `T_target_source`, `Open3D`'s `transformation`), starting from an
@@ -26,6 +27,25 @@
 //!   mean of its points and the mean of their covariances, as `small_gicp`'s
 //!   `GaussianVoxelMap`. A source point corresponds to the voxel among those searched whose
 //!   mean is nearest.
+//! - [`Method::Symmetric`]: Rusinkiewicz 2019's symmetric objective, `m = (n · d)²` with the
+//!   sum of the target normal and the rotated source normal (their difference when opposed,
+//!   unnormalized), as `Open3D`'s `TransformationEstimationSymmetric`. The rotation of each
+//!   linearisation acts about the midpoint of each pair (the paper's half rotation of both
+//!   sides), so steps vanish at `Open3D`'s optimum; the steps themselves are this loop's.
+//! - [`Method::Colored`]: Park et al. 2017, as `Open3D`'s `registration_colored_icp`: two
+//!   residuals per correspondence, `sqrt(λ) n · d` and `sqrt(1 - λ)` times the intensity
+//!   difference to the target's linear intensity model in its tangent plane. Intensity is the
+//!   mean of the color channels; each target point's intensity gradient is fitted to its at
+//!   most 30 neighbours within twice the correspondence distance. The kernel weighs each
+//!   residual on its own, as `Open3D`.
+//! - [`Method::Ndt`]: Magnusson 2009's point-to-distribution distance, `Ω = Σ⁻¹` with the
+//!   sample covariance `Σ` of the target points in a voxel of at least 6 points, its
+//!   eigenvalues raised to 1e-3 of the largest (`Open3D`'s `registration_ndt` defaults). A
+//!   source point corresponds to the voxel with the smallest Mahalanobis distance among those
+//!   searched whose mean lies within the correspondence distance; `Open3D` instead sums every
+//!   searched voxel within a squared Mahalanobis distance of 9, rounds instead of floors the
+//!   voxel coordinates and takes plain least squares. Magnusson's Gaussian score is
+//!   [`Kernel::Welsch`] on the Mahalanobis distance, with `k² = 2 / d₂`.
 //!
 //! Correspondences are the nearest target point (or voxel mean) within
 //! [`Settings::max_correspondence_distance`], inclusive (`dist² <= max²`, as every raum search;
@@ -48,6 +68,15 @@
 //! `(H + λI) δ = -b` is solved by Cholesky; when that fails (`λ = 0` and degenerate geometry),
 //! by the eigendecomposition with the near-zero eigenvalues dropped, which does not move along
 //! unconstrained directions.
+//!
+//! # Degeneracy
+//! With [`Settings::degeneracy_threshold`] `t > 0`, `H` is scaled so that a rotation counts as
+//! the motion of the points at their RMS distance to the centroid, which makes its
+//! eigenvalues comparable across rotation and translation. Eigen-directions with an
+//! eigenvalue of at most `t` times the largest are degenerate (Zhang, Kaess and Singh 2016):
+//! every step is projected onto the others (their solution remapping), so the pose does not
+//! drift along directions the geometry does not constrain, such as along a corridor or within
+//! a plane. [`Registration::degenerate_directions`] counts them at the final pose.
 //!
 //! # Convergence
 //! After each step the correspondences are searched again at the new pose; the loop stops when
@@ -93,6 +122,9 @@ use crate::features::{self, Regularization, Search};
 use crate::filter::voxel_downsample;
 use crate::spatial::{KdTree, Neighbor, VoxelHash, dist2};
 
+mod colored;
+mod ndt;
+
 /// Source points per parallel task of the correspondence search; their sums are added in this
 /// fixed order.
 pub const CHUNK: usize = 512;
@@ -114,6 +146,29 @@ pub enum Method {
         /// The voxels searched for the nearest mean.
         neighbors: VoxelNeighbors,
     },
+    /// Symmetric point-to-plane ICP; needs source and target normals.
+    Symmetric,
+    /// Colored ICP; needs target normals and the colors of both clouds.
+    Colored {
+        /// The weight of the geometric term in `[0, 1]`; the photometric term gets the rest
+        /// (`Open3D`'s `lambda_geometric`, default 0.968).
+        lambda_geometric: f64,
+    },
+    /// Normal distributions transform: point-to-distribution against the Gaussians of the
+    /// target points in each voxel; needs no attributes.
+    Ndt {
+        /// The voxel side in metres.
+        voxel_size: f32,
+        /// The voxels searched for the best Gaussian.
+        neighbors: VoxelNeighbors,
+    },
+}
+
+impl Method {
+    /// Colored ICP with `Open3D`'s default weight.
+    pub const COLORED: Self = Self::Colored {
+        lambda_geometric: 0.968,
+    };
 }
 
 /// The voxels a VGICP correspondence is searched in, `small_gicp`'s search offsets.
@@ -263,6 +318,10 @@ pub struct Settings {
     pub relative_fitness: f64,
     /// ... the inlier RMSE by less than this many metres (`Open3D`).
     pub relative_rmse: f64,
+    /// Directions of the information matrix whose eigenvalue is at most this fraction of the
+    /// largest are degenerate: steps do not move along them, and
+    /// [`Registration::degenerate_directions`] counts them. In `[0, 1)`; 0 turns it off.
+    pub degeneracy_threshold: f64,
 }
 
 impl Default for Settings {
@@ -279,6 +338,7 @@ impl Default for Settings {
             translation_eps: 1e-3,
             relative_fitness: 1e-6,
             relative_rmse: 1e-6,
+            degeneracy_threshold: 0.0,
         }
     }
 }
@@ -306,6 +366,22 @@ impl Settings {
             && !(k.scale().is_finite() && k.scale() > 0.0)
         {
             return Err(bad("the kernel scale (positive, finite)", k.scale()));
+        }
+        if !(0.0..1.0).contains(&self.degeneracy_threshold) {
+            return Err(bad(
+                "degeneracy_threshold (in [0, 1))",
+                self.degeneracy_threshold,
+            ));
+        }
+        if let Method::Colored { lambda_geometric } = self.method
+            && !(0.0..=1.0).contains(&lambda_geometric)
+        {
+            return Err(bad("lambda_geometric (in [0, 1])", lambda_geometric));
+        }
+        if self.degeneracy_threshold > 0.0 && self.optimizer == Optimizer::ClosedForm {
+            return Err(Error::Value(
+                "the closed-form optimizer cannot constrain degenerate directions".into(),
+            ));
         }
         match self.optimizer {
             Optimizer::GaussNewton { lambda } if !(lambda.is_finite() && lambda >= 0.0) => {
@@ -351,7 +427,7 @@ pub struct Registration {
     /// `inliers` divided by the number of source points, as `Open3D`.
     pub fitness: f64,
     /// The root mean square distance of the correspondences in metres, as `Open3D`; 0 without
-    /// correspondences. For VGICP the distance to the voxel mean.
+    /// correspondences. For VGICP and NDT the distance to the voxel mean.
     pub inlier_rmse: f64,
     /// The loss `Σ ρ(sqrt(m))` at the final pose ([`Kernel::loss`]); without a kernel
     /// `Σ m / 2`, `small_gicp`'s `error`.
@@ -368,6 +444,9 @@ pub struct Registration {
     /// The eigenvalues of the translation block `H_tt`, ascending; near zero means a direction
     /// of free sliding, such as along a plane or a corridor.
     pub translation_eigenvalues: Vector3<f64>,
+    /// The number of degenerate directions of `H` at the final pose under
+    /// [`Settings::degeneracy_threshold`]; 0 when that is 0.
+    pub degenerate_directions: usize,
 }
 
 /// The fit of a transform, as `Open3D`'s `EvaluateRegistration`.
@@ -384,8 +463,9 @@ pub struct Evaluation {
 /// Registers each source cloud of the batch to the target cloud of the same batch segment, in
 /// parallel, starting from `init[b]` (or `init[0]` for every segment); one result per segment.
 ///
-/// Reads [`PointCloud::NORMALS`] of the target for point-to-plane and
-/// [`PointCloud::COVARIANCES`] of both clouds for GICP and VGICP. A segment without
+/// Reads [`PointCloud::NORMALS`] of the target for point-to-plane and colored ICP and of both
+/// clouds for symmetric ICP, [`PointCloud::COVARIANCES`] of both clouds for GICP and VGICP, and
+/// [`PointCloud::COLORS`] of both clouds for colored ICP. A segment without
 /// correspondences at the initial pose returns it unchanged and unconverged.
 ///
 /// # Errors
@@ -401,14 +481,15 @@ pub fn icp(
 ) -> Result<Vec<Registration>> {
     settings.validate()?;
     let inits = per_segment(source, target, init)?;
-    let covs = matches!(settings.method, Method::Gicp | Method::Vgicp { .. });
-    let src = View::of(source, false, covs, "source")?;
-    let tgt = View::of(
-        target,
-        settings.method == Method::PointToPlane,
-        covs,
-        "target",
-    )?;
+    let m = settings.method;
+    let covs = matches!(m, Method::Gicp | Method::Vgicp { .. });
+    let colors = matches!(m, Method::Colored { .. });
+    let src = View::of(source, m == Method::Symmetric, covs, colors, "source")?;
+    let tgt_normals = matches!(
+        m,
+        Method::PointToPlane | Method::Symmetric | Method::Colored { .. }
+    );
+    let tgt = View::of(target, tgt_normals, covs, colors, "target")?;
     segments(source, target)
         .zip(inits)
         .collect::<Vec<_>>()
@@ -438,8 +519,8 @@ pub fn evaluate(
     };
     settings.validate()?;
     let tfs = per_segment(source, target, transforms)?;
-    let src = View::of(source, false, false, "source")?;
-    let tgt = View::of(target, false, false, "target")?;
+    let src = View::of(source, false, false, false, "source")?;
+    let tgt = View::of(target, false, false, false, "target")?;
     segments(source, target)
         .zip(tfs)
         .collect::<Vec<_>>()
@@ -514,10 +595,17 @@ struct View<'a> {
     points: &'a [[f32; 3]],
     normals: Option<&'a [[f32; 3]]>,
     covs: Option<&'a [[f32; 9]]>,
+    colors: Option<&'a [[f32; 3]]>,
 }
 
 impl<'a> View<'a> {
-    fn of(cloud: &'a PointCloud, normals: bool, covs: bool, role: &str) -> Result<Self> {
+    fn of(
+        cloud: &'a PointCloud,
+        normals: bool,
+        covs: bool,
+        colors: bool,
+        role: &str,
+    ) -> Result<Self> {
         let f32s = |name: &str, needed: bool| -> Result<Option<&'a [f32]>> {
             match cloud.attribute(name) {
                 Some(Attribute::F32(b)) if needed => Ok(Some(b.as_slice()?)),
@@ -531,6 +619,7 @@ impl<'a> View<'a> {
             points: cloud.positions().as_slice()?.as_chunks().0,
             normals: f32s(PointCloud::NORMALS, normals)?.map(|s| s.as_chunks().0),
             covs: f32s(PointCloud::COVARIANCES, covs)?.map(|s| s.as_chunks().0),
+            colors: f32s(PointCloud::COLORS, colors)?.map(|s| s.as_chunks().0),
         })
     }
 
@@ -538,7 +627,8 @@ impl<'a> View<'a> {
         Self {
             points: &self.points[r.clone()],
             normals: self.normals.map(|n| &n[r.clone()]),
-            covs: self.covs.map(|c| &c[r]),
+            covs: self.covs.map(|c| &c[r.clone()]),
+            colors: self.colors.map(|c| &c[r]),
         }
     }
 }
@@ -549,26 +639,60 @@ enum Target<'a> {
     Points {
         view: View<'a>,
         tree: KdTree,
+        /// The color gradient of each point for colored ICP, else empty.
+        gradients: Vec<Vector3<f64>>,
     },
     Voxels {
         hash: VoxelHash,
         means: Vec<Vector3<f64>>,
+        /// VGICP's mean covariance per voxel, else empty.
         covs: Vec<Matrix3<f64>>,
+        /// NDT's inverse covariance per voxel, else empty.
+        infos: Vec<Matrix3<f64>>,
         offsets: Vec<[i32; 3]>,
     },
 }
 
 impl<'a> Target<'a> {
-    fn new(view: View<'a>, method: Method) -> Result<Self> {
-        let Method::Vgicp {
+    fn new(view: View<'a>, s: &Settings) -> Result<Self> {
+        let (Method::Vgicp {
             voxel_size,
             neighbors,
-        } = method
+        }
+        | Method::Ndt {
+            voxel_size,
+            neighbors,
+        }) = s.method
         else {
             let tree = KdTree::new(view.points)?;
-            return Ok(Self::Points { view, tree });
+            let gradients = match (s.method, view.normals, view.colors) {
+                // Open3D's neighborhood: twice the correspondence distance, at most 30 points.
+                (Method::Colored { .. }, Some(normals), Some(colors)) => colored::gradients(
+                    view.points,
+                    normals,
+                    colors,
+                    &tree,
+                    2.0 * s.max_correspondence_distance,
+                ),
+                _ => Vec::new(),
+            };
+            return Ok(Self::Points {
+                view,
+                tree,
+                gradients,
+            });
         };
         let hash = VoxelHash::new(view.points, voxel_size)?;
+        if let Method::Ndt { .. } = s.method {
+            let (means, infos) = ndt::gaussians(view.points, &hash);
+            return Ok(Self::Voxels {
+                hash,
+                means,
+                covs: Vec::new(),
+                infos,
+                offsets: neighbors.offsets(),
+            });
+        }
         let covs = view.covs.unwrap_or_default();
         let (means, covs) = hash
             .iter()
@@ -592,6 +716,7 @@ impl<'a> Target<'a> {
             hash,
             means,
             covs,
+            infos: Vec::new(),
             offsets: neighbors.offsets(),
         })
     }
@@ -606,7 +731,7 @@ impl<'a> Target<'a> {
         buf: &mut Vec<Neighbor>,
     ) -> Option<u32> {
         match self {
-            Self::Points { view, tree } => {
+            Self::Points { view, tree, .. } => {
                 let q = f32s(q);
                 let max = s.max_correspondence_distance;
                 let bound = view
@@ -619,10 +744,13 @@ impl<'a> Target<'a> {
             Self::Voxels {
                 hash,
                 means,
+                infos,
                 offsets,
                 ..
             } => {
                 let key = hash.voxel_of(f32s(q))?;
+                let max = f64::from(s.max_correspondence_distance);
+                // NDT ranks the voxels within the distance by Mahalanobis distance.
                 let mut best: Option<(f64, usize)> = None;
                 for o in offsets {
                     let k = [
@@ -630,16 +758,19 @@ impl<'a> Target<'a> {
                         key[1].checked_add(o[1])?,
                         key[2].checked_add(o[2])?,
                     ];
-                    if let Some(id) = hash.index(k) {
-                        let d2 = (means[id] - q).norm_squared();
-                        if best.is_none_or(|(b, _)| d2 < b) {
-                            best = Some((d2, id));
-                        }
+                    let Some(id) = hash.index(k) else { continue };
+                    let d = means[id] - q;
+                    let d2 = d.norm_squared();
+                    // Also skips the NaN means of NDT voxels without a Gaussian.
+                    if d2.is_nan() || d2 > max * max {
+                        continue;
+                    }
+                    let score = infos.get(id).map_or(d2, |info| d.dot(&(info * d)));
+                    if best.is_none_or(|(b, _)| score < b) {
+                        best = Some((score, id));
                     }
                 }
-                let (d2, id) = best?;
-                let max = f64::from(s.max_correspondence_distance);
-                (d2 <= max * max).then(|| u32::try_from(id).unwrap_or(NONE))
+                best.map(|(_, id)| u32::try_from(id).unwrap_or(NONE))
             }
         }
     }
@@ -705,6 +836,18 @@ struct Problem<'a> {
     settings: &'a Settings,
     /// The source centroid, the centre of the rotation steps.
     origin: Vector3<f64>,
+    /// The RMS distance of the source points to `origin` in metres (1 when unused or zero),
+    /// which turns rotations into motions for the degeneracy test.
+    radius: f64,
+}
+
+/// One scalar residual `r = aᵀ d + c` of a correspondence with the residual `d` in the source
+/// frame, whose rotation acts about `lever` (relative to the centroid); `c` is folded into `r`.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    lever: Vector3<f64>,
+    a: Vector3<f64>,
+    r: f64,
 }
 
 impl<'a> Problem<'a> {
@@ -722,11 +865,29 @@ impl<'a> Problem<'a> {
             .iter()
             .fold((Vector3::zeros(), 0), |(s, n), (cs, cn)| (s + cs, n + cn));
         let origin = if n == 0 { sum } else { sum / count64(n) };
+        let mut radius = 1.0;
+        if settings.degeneracy_threshold > 0.0 && n > 0 {
+            let parts: Vec<f64> = src
+                .points
+                .par_chunks(CHUNK)
+                .map(|c| {
+                    c.iter()
+                        .filter(finite)
+                        .map(|p| (f64s(p) - origin).norm_squared())
+                        .sum()
+                })
+                .collect();
+            let rms = (parts.iter().sum::<f64>() / count64(n)).sqrt();
+            if rms > 0.0 {
+                radius = rms;
+            }
+        }
         Ok(Self {
             src,
-            tgt: Target::new(tgt, settings.method)?,
+            tgt: Target::new(tgt, settings)?,
             settings,
             origin,
+            radius,
         })
     }
 
@@ -756,11 +917,76 @@ impl<'a> Problem<'a> {
             (Target::Points { view, .. }, _) => (unrotated(&cov64(&view.covs?[j as usize]))
                 + cov64(&self.src.covs?[i]))
             .try_inverse()?,
+            (Target::Voxels { infos, .. }, Method::Ndt { .. }) => {
+                r.transpose() * infos[j as usize] * r
+            }
             (Target::Voxels { covs, .. }, _) => {
                 (unrotated(&covs[j as usize]) + cov64(&self.src.covs?[i])).try_inverse()?
             }
         };
         Some(omega).filter(|m| m.iter().all(|v| v.is_finite()))
+    }
+
+    /// Whether the method's residuals are [`Row`]s instead of `dᵀ Ω d`.
+    fn rows_method(&self) -> bool {
+        matches!(
+            self.settings.method,
+            Method::Symmetric | Method::Colored { .. }
+        )
+    }
+
+    /// The residuals of source `i` (at `local`) matched to target `j` with the residual `res`
+    /// in the source frame under the rotation `rot`; `None` for a non-finite input, so that it
+    /// drops only its own residual.
+    fn rows(
+        &self,
+        i: usize,
+        j: u32,
+        local: &Vector3<f64>,
+        res: &Vector3<f64>,
+        rot: &Matrix3<f64>,
+    ) -> [Option<Row>; 2] {
+        let none = [None, None];
+        let Target::Points {
+            view, gradients, ..
+        } = &self.tgt
+        else {
+            return none;
+        };
+        let j = j as usize;
+        let Some(nq) = view.normals.map(|n| rot.transpose() * f64s(&n[j])) else {
+            return none;
+        };
+        let finite =
+            |row: Row| Some(row).filter(|w| w.r.is_finite() && w.a.iter().all(|v| v.is_finite()));
+        match self.settings.method {
+            Method::Symmetric => {
+                let Some(np) = self.src.normals.map(|n| f64s(&n[i])) else {
+                    return none;
+                };
+                // Open3D's sign flip keeps the sum of opposed normals from cancelling. The
+                // rotation acts about the midpoint of the pair, Rusinkiewicz's half rotation of
+                // each side, so the optimum is Open3D's.
+                let n = if np.dot(&nq) < 0.0 { nq - np } else { nq + np };
+                [
+                    finite(Row {
+                        lever: local + res * 0.5,
+                        a: n,
+                        r: n.dot(res),
+                    }),
+                    None,
+                ]
+            }
+            Method::Colored { lambda_geometric } => {
+                let (Some(cs), Some(ct)) = (self.src.colors, view.colors) else {
+                    return none;
+                };
+                let photometric = colored::intensity(&ct[j]) - colored::intensity(&cs[i]);
+                let g = rot.transpose() * gradients[j];
+                colored::rows(local, res, &nq, &g, photometric, lambda_geometric).map(finite)
+            }
+            _ => none,
+        }
     }
 
     fn weight(&self, m: f64) -> f64 {
@@ -778,6 +1004,7 @@ impl<'a> Problem<'a> {
         let rot_t = rot.transpose();
         let shift = pose.translation.vector;
         let closed = self.settings.optimizer == Optimizer::ClosedForm;
+        let rows = self.rows_method();
         let parts: Vec<Sums> = corr
             .par_chunks_mut(CHUNK)
             .enumerate()
@@ -797,6 +1024,25 @@ impl<'a> Problem<'a> {
                     let res = found - pred;
                     acc.inliers += 1;
                     acc.dist2 += res.norm_squared();
+                    if rows {
+                        let res_src = rot_t * res;
+                        for row in self
+                            .rows(i, j, &local, &res_src, &rot)
+                            .into_iter()
+                            .flatten()
+                        {
+                            let sq = row.r * row.r;
+                            let weight = self.weight(sq);
+                            let mut jac = Vector6::zeros();
+                            jac.fixed_rows_mut::<3>(0)
+                                .copy_from(&row.a.cross(&row.lever));
+                            jac.fixed_rows_mut::<3>(3).copy_from(&(-row.a));
+                            acc.h += jac * jac.transpose() * weight;
+                            acc.b += jac * (row.r * weight);
+                            acc.e += self.loss(sq);
+                        }
+                        continue;
+                    }
                     let Some(omega) = self.omega(i, j, &rot) else {
                         continue;
                     };
@@ -836,6 +1082,7 @@ impl<'a> Problem<'a> {
     /// The loss at `pose` with the correspondences `corr`, for Levenberg-Marquardt.
     fn error(&self, pose: &Isometry3<f64>, corr: &[u32]) -> f64 {
         let rot = pose.rotation.to_rotation_matrix().into_inner();
+        let rows = self.rows_method();
         let parts: Vec<f64> = corr
             .par_chunks(CHUNK)
             .enumerate()
@@ -846,11 +1093,18 @@ impl<'a> Problem<'a> {
                     if j == NONE {
                         continue;
                     }
-                    let (Some(local), Some(omega)) = (self.local(i), self.omega(i, j, &rot)) else {
-                        continue;
-                    };
+                    let Some(local) = self.local(i) else { continue };
                     let res =
                         rot.transpose() * (self.tgt.point(j) - (pose * Point3::from(local)).coords);
+                    if rows {
+                        for row in self.rows(i, j, &local, &res, &rot).into_iter().flatten() {
+                            sum += self.loss(row.r * row.r);
+                        }
+                        continue;
+                    }
+                    let Some(omega) = self.omega(i, j, &rot) else {
+                        continue;
+                    };
                     let sq = res.dot(&(omega * res));
                     sum += self.loss(sq);
                 }
@@ -879,9 +1133,10 @@ impl<'a> Problem<'a> {
         lambda: &mut f64,
     ) -> Option<(Isometry3<f64>, f64, f64)> {
         let increment = |delta: &Vector6<f64>| {
+            let delta = self.constrain(&s.h, delta);
             let rot = delta.fixed_rows::<3>(0).norm();
             let trans = delta.fixed_rows::<3>(3).norm();
-            (pose * se3_exp(delta), rot, trans)
+            (pose * se3_exp(&delta), rot, trans)
         };
         match self.settings.optimizer {
             Optimizer::GaussNewton { lambda } => Some(increment(&solve(&s.h, &s.b, lambda)?)),
@@ -910,6 +1165,51 @@ impl<'a> Problem<'a> {
                 Some((next, d.rotation.angle(), d.translation.vector.norm()))
             }
         }
+    }
+
+    /// The eigendecomposition of `H` with rotations scaled to the motion of the points at
+    /// [`Problem::radius`], `D H D` with `D = diag(I / radius, I)`, so that rotation and
+    /// translation eigenvalues compare; with `D` and the largest degenerate eigenvalue.
+    fn scaled_eigen(
+        &self,
+        h: &Matrix6<f64>,
+    ) -> (Vector6<f64>, SymmetricEigen<f64, nalgebra::U6>, f64) {
+        let inv = 1.0 / self.radius;
+        let d = Vector6::new(inv, inv, inv, 1.0, 1.0, 1.0);
+        let dm = Matrix6::from_diagonal(&d);
+        let eig = SymmetricEigen::new(dm * h * dm);
+        let tol = eig.eigenvalues.max() * self.settings.degeneracy_threshold;
+        (d, eig, tol)
+    }
+
+    /// `delta` without its components along degenerate directions, Zhang et al. 2016's
+    /// solution remapping: the projection onto the eigenvectors of the scaled `H` above the
+    /// threshold.
+    fn constrain(&self, h: &Matrix6<f64>, delta: &Vector6<f64>) -> Vector6<f64> {
+        if self.settings.degeneracy_threshold == 0.0 {
+            return *delta;
+        }
+        let (d, eig, tol) = self.scaled_eigen(h);
+        let scaled = delta.component_div(&d);
+        let mut out = Vector6::zeros();
+        for (k, &value) in eig.eigenvalues.iter().enumerate() {
+            if value > tol {
+                let v = eig.eigenvectors.column(k);
+                out += v * v.dot(&scaled);
+            }
+        }
+        out.component_mul(&d)
+    }
+
+    fn degenerate_directions(&self, h: &Matrix6<f64>) -> usize {
+        if self.settings.degeneracy_threshold == 0.0 {
+            return 0;
+        }
+        let (_, eig, tol) = self.scaled_eigen(h);
+        eig.eigenvalues
+            .iter()
+            .filter(|&&v| v <= tol || v.is_nan())
+            .count()
     }
 
     fn solve(&self, init: Isometry3<f64>) -> Registration {
@@ -962,6 +1262,7 @@ impl<'a> Problem<'a> {
             information: a_inv.transpose() * sums.h * a_inv,
             rotation_eigenvalues,
             translation_eigenvalues,
+            degenerate_directions: self.degenerate_directions(&sums.h),
         }
     }
 }

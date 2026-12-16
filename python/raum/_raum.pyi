@@ -109,8 +109,12 @@ class RegistrationResult:
     def rotation_eigenvalues(self) -> NDArray[np.float64]: ...
     @property
     def translation_eigenvalues(self) -> NDArray[np.float64]: ...
+    @property
+    def degenerate_directions(self) -> int: ...
 
-type _Method = Literal["point_to_point", "point_to_plane", "gicp", "vgicp"]
+type _Method = Literal[
+    "point_to_point", "point_to_plane", "gicp", "vgicp", "symmetric", "colored", "ndt"
+]
 type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
 type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]
 
@@ -131,6 +135,8 @@ def icp(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> RegistrationResult: ...
 def icp_batch(
     source: PointCloud,
@@ -149,6 +155,8 @@ def icp_batch(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> list[RegistrationResult]: ...
 def evaluate_registration(
     source: PointCloud,
