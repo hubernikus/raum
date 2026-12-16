@@ -842,22 +842,27 @@ fn non_finite_target_features_drop_their_correspondence() {
     }
 }
 
-/// A step of exactly zero, here on a cloud matched to itself, does not converge when the
-/// thresholds are zero.
+/// A step of exactly zero, here on a cloud matched to itself, does not converge when either
+/// step threshold is zero: one zero turns the whole step criterion off.
 #[test]
 fn zero_thresholds_never_converge_on_a_zero_step() {
     let corners: Vec<f32> = (0..8)
         .flat_map(|i| [0, 1, 2].map(|d| if i >> d & 1 == 1 { 1.0 } else { -1.0 }))
         .collect();
     let c = PointCloud::new(corners).unwrap();
-    let off = Settings {
-        rotation_eps: 0.0,
-        translation_eps: 0.0,
-        relative_fitness: 0.0,
-        relative_rmse: 0.0,
-        max_iterations: 3,
-        ..Settings::default()
-    };
-    let r = run(&c, &c, &off);
-    assert_eq!((r.iterations, r.converged), (3, false), "{r:?}");
+    let d = Settings::default();
+    for (rotation_eps, translation_eps) in
+        [(0.0, 0.0), (0.0, d.translation_eps), (d.rotation_eps, 0.0)]
+    {
+        let off = Settings {
+            rotation_eps,
+            translation_eps,
+            relative_fitness: 0.0,
+            relative_rmse: 0.0,
+            max_iterations: 3,
+            ..Settings::default()
+        };
+        let r = run(&c, &c, &off);
+        assert_eq!((r.iterations, r.converged), (3, false), "{off:?} {r:?}");
+    }
 }
