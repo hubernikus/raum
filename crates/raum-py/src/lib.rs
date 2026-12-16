@@ -174,6 +174,7 @@ impl KdTree {
 
     /// All points within radius `r` of each `[Q, 3]` query, as flat indices and squared
     /// distances plus `[Q + 1]` offsets: query `i` found `indices[offsets[i]:offsets[i + 1]]`.
+    /// Points at exactly `r` are included (`d2 <= r * r`, with `r` as float32), as in scipy.
     fn radius<'py>(
         &self,
         py: Python<'py>,
@@ -199,7 +200,7 @@ impl KdTree {
     }
 
     /// The at most `k` nearest points within radius `r` of each `[Q, 3]` query, padded like
-    /// `knn`.
+    /// `knn`. Points at exactly `r` are included, as in `radius`.
     fn hybrid<'py>(
         &self,
         py: Python<'py>,
