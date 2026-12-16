@@ -92,7 +92,8 @@ def test_inputs_are_copied() -> None:
     normals[:] = 1.0
     assert (pc.positions == 0.0).all()
     assert (pc.attribute("normals") == 0.0).all()
-    assert address(pc.positions) not in {address(pts), address(pc.positions)}
+    first, second = pc.positions, pc.positions
+    assert address(first) not in {address(pts), address(second)}
 
 
 def test_array_likes_and_conversions() -> None:
