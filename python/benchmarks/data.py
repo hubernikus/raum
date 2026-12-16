@@ -5,6 +5,7 @@ pinned sha256 and converted once to a `.npz` there; nothing is stored in the rep
 """
 
 import hashlib
+import importlib
 import os
 import shutil
 import tarfile
@@ -222,8 +223,8 @@ def member(archive: Path, name: str) -> Path:
 
 def ply(path: Path) -> NDArray[np.float32]:
     """Read the vertex positions of a PLY file with Open3D, so raum never loads its inputs."""
-    import open3d as o3d  # noqa: PLC0415 -- only real datasets need it
-
+    # Imported here, as only real datasets need it, and by name, as only the bench image has it.
+    o3d = importlib.import_module("open3d")
     return np.asarray(o3d.io.read_point_cloud(path).points, dtype=np.float32)
 
 

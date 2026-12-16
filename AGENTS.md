@@ -19,8 +19,12 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 ## Environment
 - Run everything in the dev container: `./dev.sh make <target>`, or `./dev.sh` for a shell.
 - `PYTHON=0 ./dev.sh make <target>` skips the Python bindings.
-- `Dockerfile` is the only image, used for development and CI.
-- Python tools are listed in the `dev` group of `pyproject.toml`.
+- `Dockerfile` has two targets.
+  `dev` is slim (toolchain and Python tools); GitHub CI tests pull requests with it, and the tests that need a reference library skip there.
+  `bench` adds the reference libraries (Open3D, small_gicp, torch and the others); `./dev.sh`, and so the pre-push hook, and the nightly use it.
+- In the bench image `RAUM_FAIL_ON_SKIP=1` makes any skipped test fail the run (`python/tests/conftest.py`), so parity cannot stop running unnoticed.
+- `RAUM_IMAGE_TARGET=dev ./dev.sh ...` runs in the slim image, as GitHub CI does.
+- Python tools are listed in the `dev` group of `pyproject.toml`, reference libraries in the `bench` group.
 - Compiled crates are cached by sccache on the `raum-sccache` Docker volume, shared by every worktree and container.
 - `./dev.sh make bench` times raum against the reference libraries; see `python/benchmarks/README.md`.
 
@@ -33,7 +37,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
   A pull request whose head is behind main still runs the `ci` job, since it tests the merge.
   Without a `gh` token for the repository owner, nothing is posted and remote CI runs in full.
 - `TRUST_PRE_PUSH: false` in `.github/workflows/ci.yaml` turns the skip off.
-- The nightly workflow runs the full gate, every release build without publishing, `cargo deny check advisories` and the benchmarks on synthetic data on main; it never skips.
+- The nightly workflow runs the full gate in the bench image (no test may skip), every release build without publishing, `cargo deny check advisories` and the benchmarks on synthetic data on main; it never skips.
 
 ## Linting
 - `make lint` must pass: rustfmt, clippy pedantic with `-D warnings`, rustdoc, cargo-deny, ruff (all rules), ty (all rules as errors).

@@ -74,6 +74,8 @@ def test_peak_memory() -> None:
 
 def test_runs_every_task(tmp_path: Path) -> None:
     """Every task runs every library on tiny synthetic data, none skipped."""
+    for lib in ("open3d", "small_gicp", "scipy"):
+        pytest.importorskip(lib, reason="the reference libraries are in the bench image only")
     out = tmp_path / "bench"
     cmd = [sys.executable, "-m", "benchmarks", "--points", "3000", "--repeat", "1"]
     cmd += ["--warmup", "0", "--threads", "1", "--out", str(out)]

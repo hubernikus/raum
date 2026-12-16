@@ -1,5 +1,8 @@
-# Development image, also used by CI. Source is mounted at /work, not copied.
-FROM ubuntu:noble
+# Development images. Source is mounted at /work, not copied.
+# Target dev: the toolchain and Python tools, what GitHub CI tests pull requests with.
+# Target bench: dev plus the reference libraries (Open3D, small_gicp, torch, ...) for the parity
+# tests and python/benchmarks; dev.sh, the pre-push hook and the nightly use it.
+FROM ubuntu:noble AS base
 
 ARG RUST_VERSION=1.100.1
 ARG CARGO_DENY_VERSION=0.22.3
@@ -22,13 +25,6 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     git \
     python3-dev \
     python3-venv \
-    && rm -rf /var/lib/apt/lists/*
-
-# Shared libraries the Open3D wheel loads, for the parity tests and python/benchmarks.
-RUN apt-get update && apt-get install --no-install-recommends -y \
-    libegl1 \
-    libgl1 \
-    libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 # Prebuilt, checksummed binaries: compiling cargo-deny took minutes of every image build.
@@ -60,17 +56,33 @@ RUN curl -sSf https://sh.rustup.rs \
     && mkdir -p /opt/rust/cargo/registry \
     && chmod -R a+rwX /opt/rust
 
-# torch, for the DLPack interop tests, comes from its CPU-only index (PyPI's x86_64 wheel pulls
-# in CUDA) in a layer of its own, before the dev group, so a change there does not refetch it.
-# umask 0 makes the venv writable by the host uid; a chmod -R would copy torch into a new layer.
-ARG TORCH_VERSION=2.15.0
+# umask 0 here and in each pip layer below makes the venv writable by the host uid; a chmod -R
+# would copy every installed file into another layer.
 RUN umask 0 \
     && python3 -m venv /opt/venv \
-    && pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
-        torch==${TORCH_VERSION}+cpu
+    && pip install --no-cache-dir --upgrade pip
 
+WORKDIR /work
+
+FROM base AS dev
 COPY pyproject.toml /tmp/pyproject.toml
 RUN umask 0 && pip install --no-cache-dir --group /tmp/pyproject.toml:dev
 
-WORKDIR /work
+# From base, not dev, so that editing pyproject.toml does not refetch torch.
+FROM base AS bench
+# Shared libraries the Open3D wheel loads.
+RUN apt-get update && apt-get install --no-install-recommends -y \
+    libegl1 \
+    libgl1 \
+    libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+# torch, for the DLPack interop tests, comes from its CPU-only index (PyPI's x86_64 wheel pulls
+# in CUDA).
+ARG TORCH_VERSION=2.15.0
+RUN umask 0 && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+    torch==${TORCH_VERSION}+cpu
+COPY pyproject.toml /tmp/pyproject.toml
+RUN umask 0 && pip install --no-cache-dir --group /tmp/pyproject.toml:dev \
+    --group /tmp/pyproject.toml:bench
+# python/tests/conftest.py fails the run on any skipped test, so parity cannot stop silently.
+ENV RAUM_FAIL_ON_SKIP=1
