@@ -452,3 +452,119 @@ gicp.solver("small_gicp")(small_gicp_solver("GICP"))
 vgicp = registration("vgicp")
 vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
+
+
+# Region segmentation. Euclidean clusters are the connected components of the radius graph, so
+# scipy's components are the exact reference and Open3D's and scikit-learn's DBSCAN with one
+# minimum point compute the same; region growing has no Python reference (PCL is C++ only) and
+# is scored against the faces of the synthetic room.
+REGION_MIN_SIZE = 100
+# PCL's default 30 degrees grows across the room's 1 cm noisy corners (ARI 0.45, as PCL's own
+# algorithm does on the same normals); 10 degrees separates the faces.
+REGION_ANGLE_DEG = 10.0
+BALL_CENTER_M = (5.0, 4.0, 1.0)
+ROOM_M = (10.0, 8.0, 3.0)
+ROOM_FACE_M = 0.05
+
+
+def cluster_tolerance_m(d: Data) -> float:
+    """Return half the median distance to the 30th neighbor: joins surfaces, not outliers."""
+    return radius_m(d) / 2
+
+
+def components(d: Data) -> tuple[int, NDArray[np.int32]]:
+    """Return scipy's connected components of the radius graph of `d`, as (count, labels)."""
+    spatial, csgraph = need("scipy.spatial"), need("scipy.sparse.csgraph")
+    n = len(d.points)
+    pairs = spatial.cKDTree(d.points).query_pairs(cluster_tolerance_m(d), output_type="ndarray")
+    graph = need("scipy.sparse").coo_matrix(
+        (np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n)
+    )
+    return csgraph.connected_components(graph, directed=False)
+
+
+def labels_of(result: Any) -> NDArray[np.int64]:  # noqa: ANN401 -- any library's labels
+    """Return the labels of a raum, Open3D, scikit-learn or scipy result."""
+    if hasattr(result, "labels_"):  # scikit-learn
+        return result.labels_
+    if isinstance(result, tuple):  # scipy's (count, labels)
+        return result[1]
+    return np.asarray(result)
+
+
+def cluster_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's labels
+    """Return the ARI against scipy's components and the number of clusters."""
+    metrics = need("sklearn.metrics")
+    labels = labels_of(result)
+    reference = components(d)[1]
+    return {
+        "ari": float(metrics.adjusted_rand_score(reference, labels)),
+        "clusters": float(len(np.unique(labels[labels >= 0]))),
+    }
+
+
+euclidean = task("euclidean_clusters", metrics=cluster_metrics)
+
+
+@euclidean.impl("raum")
+def _euclidean_raum(d: Data, _threads: int) -> Timed:
+    raum, tol = raum_module(), cluster_tolerance_m(d)
+    cloud = raum.PointCloud(d.points)
+    return Timed(lambda: raum.segment.euclidean_clusters(cloud, tol))
+
+
+@euclidean.impl("scipy")
+def _euclidean_scipy(d: Data, _threads: int) -> Timed:
+    need("scipy.sparse.csgraph")
+    return Timed(lambda: components(d))
+
+
+@euclidean.impl("open3d")
+def _euclidean_o3d(d: Data, _threads: int) -> Timed:
+    cloud, tol = o3d_cloud(d.points), cluster_tolerance_m(d)
+    return Timed(lambda: cloud.cluster_dbscan(tol, 1))
+
+
+@euclidean.impl("scikit-learn")
+def _euclidean_sklearn(d: Data, threads: int) -> Timed:
+    cluster, tol = need("sklearn.cluster"), cluster_tolerance_m(d)
+    return Timed(lambda: cluster.DBSCAN(eps=tol, min_samples=1, n_jobs=threads).fit(d.points))
+
+
+def room_faces(points: NDArray[np.float32]) -> NDArray[np.int64]:
+    """Label each point of the synthetic room by its nearest wall or the ball, -1 beyond 5 cm."""
+    p = points.astype(np.float64)
+    dist = [np.abs(p[:, axis] - offset) for axis in range(3) for offset in (0.0, ROOM_M[axis])]
+    dist.append(np.abs(np.linalg.norm(p - BALL_CENTER_M, axis=1) - 1.0))
+    dist = np.column_stack(dist)
+    return np.where(dist.min(axis=1) <= ROOM_FACE_M, dist.argmin(axis=1), -1)
+
+
+def region_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- raum's labels
+    """Return the number of regions and, on the room, the ARI against its faces.
+
+    The ARI is over the points near a face; unassigned points count as one more region.
+    """
+    labels = np.asarray(result)
+    out = {"regions": float(labels.max() + 1), "unassigned": float(np.mean(labels < 0))}
+    if d.name == "scan":
+        truth = room_faces(d.points)
+        near = truth >= 0
+        out["ari"] = float(need("sklearn.metrics").adjusted_rand_score(truth[near], labels[near]))
+    return out
+
+
+region = task("region_growing", metrics=region_metrics)
+
+
+@region.impl("raum")
+def _region_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    # PCL takes the normals as input too.
+    cloud.estimate_normals(knn=KNN_FEATURES)
+    return Timed(
+        lambda: raum.segment.region_growing(
+            cloud, angle_deg=REGION_ANGLE_DEG, min_size=REGION_MIN_SIZE
+        )
+    )
