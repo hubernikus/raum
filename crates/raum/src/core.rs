@@ -17,6 +17,8 @@ pub enum Error {
     Offsets(String),
     /// A matrix is not a rigid transform.
     Transform(String),
+    /// A parameter or value is outside its valid range.
+    Value(String),
 }
 
 impl fmt::Display for Error {
@@ -26,6 +28,7 @@ impl fmt::Display for Error {
             Self::Dtype(m) => ("dtype", m),
             Self::Offsets(m) => ("offsets", m),
             Self::Transform(m) => ("transform", m),
+            Self::Value(m) => ("value", m),
         };
         write!(f, "invalid {kind}: {msg}")
     }
