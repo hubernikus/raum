@@ -45,8 +45,8 @@ if ! GH_TOKEN=$(gh auth token -u "$owner" 2>/dev/null); then
 fi
 export GH_TOKEN
 log=$(git rev-parse --git-dir)/pre-push.log
-# The commits reach GitHub only after this hook returns.
-nohup setsid bash -c '
+# The commits reach GitHub only after this hook returns; timeout bounds a stalled gh call.
+nohup setsid timeout 1h bash -c '
     repo=$1; shift
     for sha; do
         for _ in $(seq 120); do
