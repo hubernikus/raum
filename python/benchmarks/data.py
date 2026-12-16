@@ -19,6 +19,8 @@ from numpy.typing import NDArray
 
 CACHE = Path(os.environ.get("RAUM_BENCH_CACHE", Path.home() / ".cache" / "raum-bench"))
 SEED = 0
+# Per blocking socket operation, so a stalled server fails the run instead of hanging it.
+TIMEOUT_S = 60
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,10 @@ def fetch(d: Download) -> Path:
         if not d.url.startswith(("https://", "http://")):
             msg = f"refusing to fetch {d.url}"
             raise ValueError(msg)
-        with urllib.request.urlopen(d.url) as r, part.open("wb") as f:  # noqa: S310 -- the scheme is checked above
+        with (
+            urllib.request.urlopen(d.url, timeout=TIMEOUT_S) as r,  # noqa: S310 -- scheme checked above
+            part.open("wb") as f,
+        ):
             shutil.copyfileobj(r, f)
         part.rename(path)
     if (got := sha256(path)) != d.sha256:
@@ -198,8 +203,10 @@ def member(archive: Path, name: str) -> Path:
     """Extract the file `name` of a tar or zip `archive` next to it, under its base name."""
     out = archive.parent / Path(name).name
     if not out.exists():
+        # Through a temporary name, so an interrupted extraction is never taken as the file.
+        part = out.with_name(f"{out.name}.part")
         if archive.suffix == ".zip":
-            with zipfile.ZipFile(archive) as z, z.open(name) as src, out.open("wb") as dst:
+            with zipfile.ZipFile(archive) as z, z.open(name) as src, part.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
         else:
             with tarfile.open(archive) as t:
@@ -207,8 +214,9 @@ def member(archive: Path, name: str) -> Path:
                 if src is None:
                     msg = f"{name} is not a file in {archive}"
                     raise ValueError(msg)
-                with src, out.open("wb") as dst:
+                with src, part.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
+        part.rename(out)
     return out
 
 
