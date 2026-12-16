@@ -53,3 +53,11 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 ## Unsafe
 - `unsafe` is forbidden (`unsafe_code = "forbid"`).
   If a change seems to need it, stop and ask the user.
+- One owner-approved exception (2026-12-16): `export` in `crates/raum-py/src/array.rs` hands a Rust `Vec`'s address to numpy through `__array_interface__`.
+  It has no `unsafe` keyword but is unsafe in effect; it saves a full copy (about 28% faster kNN from Python, half the peak memory).
+  Any change must keep these invariants:
+  - after the handover, Rust never reads, writes or moves the buffer;
+  - the buffer is freed only when numpy drops `Owner`;
+  - Python cannot construct `Owner`;
+  - the dtype and shape description is checked.
+- Any new use of this pattern, or any change to it, needs the owner's confirmation.
