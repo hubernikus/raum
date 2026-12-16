@@ -1,0 +1,690 @@
+//! Spatial search: a kd-tree for exact nearest-neighbor queries and a sparse voxel hash.
+//!
+//! Both store `u32` indices into the positions they were built from, never copies of
+//! attributes, and both skip points with a NaN or infinite coordinate: such points are never
+//! returned.
+
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
+use crate::core::{Error, PointCloud, Result};
+
+/// A point found by a [`KdTree`] query.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Neighbor {
+    /// The index of the point in the positions the tree was built from.
+    pub index: u32,
+    /// The squared Euclidean distance to the query, in square metres.
+    pub dist2: f32,
+}
+
+/// The neighbors of many queries: query `i` found `indices[offsets[i]..offsets[i + 1]]`, at the
+/// squared distances `dist2[offsets[i]..offsets[i + 1]]`, ordered as [`KdTree`] describes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NeighborLists {
+    /// The start of each query's neighbors, `[Q + 1]`.
+    pub offsets: Vec<usize>,
+    /// Point indices into the positions the tree was built from.
+    pub indices: Vec<u32>,
+    /// Squared distances in square metres.
+    pub dist2: Vec<f32>,
+}
+
+impl NeighborLists {
+    /// The number of queries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Whether there are no queries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The indices and squared distances found for query `i`, `None` when out of range.
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<(&[u32], &[f32])> {
+        let range = *self.offsets.get(i)?..*self.offsets.get(i + 1)?;
+        Some((&self.indices[range.clone()], &self.dist2[range]))
+    }
+}
+
+const LEAF_SIZE: usize = 32;
+const LEAF: u32 = u32::MAX;
+/// Queries per parallel task: enough to amortise scheduling, few enough to balance load.
+const CHUNK: usize = 256;
+
+/// An inner node splits at `split` along `dim`; its left child follows it, `a` is its right
+/// child. A leaf (`dim == LEAF`) holds the points `a..b`.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    split: f32,
+    dim: u32,
+    a: u32,
+    b: u32,
+}
+
+/// A kd-tree over 3D points for exact k-nearest-neighbor, radius and hybrid search.
+///
+/// Results are [`Neighbor`]s: indices into the positions the tree was built from and
+/// squared distances in square metres.
+///
+/// Every query returns its neighbors ordered by increasing squared distance, ties broken by
+/// increasing index. Exactly the same points are found as by a brute-force search with this
+/// order, independent of the tree layout and the number of threads: kNN keeps the `k` first
+/// points of that order.
+///
+/// Radius search includes points at exactly the radius (`dist2 <= r * r`).
+/// A query with a NaN or infinite coordinate finds nothing.
+///
+/// # Batches
+/// A tree built [from a batched cloud](KdTree::from_cloud) holds one subtree per batch
+/// segment. The batched queries ([`KdTree::knn_batch`] and the others) take a query cloud with
+/// the same number of segments and search query segment `b` only within point segment `b`.
+/// The single-query methods search all segments.
+#[derive(Debug, Clone)]
+pub struct KdTree {
+    points: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    nodes: Vec<Node>,
+    roots: Vec<u32>,
+}
+
+impl KdTree {
+    /// A tree over `positions` in metres, as one segment.
+    ///
+    /// # Errors
+    /// [`Error::Shape`] when there are more than `u32::MAX` points.
+    pub fn new(positions: &[[f32; 3]]) -> Result<Self> {
+        Self::build(positions, &[0, positions.len()])
+    }
+
+    /// A tree over the positions of `cloud`, one segment per cloud of the batch.
+    ///
+    /// # Errors
+    /// As [`KdTree::new`].
+    pub fn from_cloud(cloud: &PointCloud) -> Result<Self> {
+        Self::build(cloud.positions().as_slice()?.as_chunks().0, cloud.offsets())
+    }
+
+    fn build(positions: &[[f32; 3]], offsets: &[usize]) -> Result<Self> {
+        if u32::try_from(positions.len()).is_err() {
+            return Err(Error::Shape(format!(
+                "{} points do not fit u32 indices",
+                positions.len()
+            )));
+        }
+        let mut items = Vec::with_capacity(positions.len());
+        let mut nodes = Vec::new();
+        let mut roots = Vec::with_capacity(offsets.len() - 1);
+        for w in offsets.windows(2) {
+            let start = items.len();
+            items.extend(
+                (w[0]..w[1])
+                    .filter(|&i| positions[i].iter().all(|v| v.is_finite()))
+                    .map(|i| (positions[i], i)),
+            );
+            roots.push(build_node(&mut nodes, &mut items[start..], start));
+        }
+        let (points, indices) = items.into_iter().map(|(p, i)| (p, index_u32(i))).unzip();
+        Ok(Self {
+            points,
+            indices,
+            nodes,
+            roots,
+        })
+    }
+
+    /// The number of points in the tree, without skipped non-finite points.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Whether the tree holds no points.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// The number of batch segments.
+    #[must_use]
+    pub fn segments(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The `k` nearest neighbors of `query`, fewer when the tree holds fewer points.
+    #[must_use]
+    pub fn knn(&self, query: [f32; 3], k: usize) -> Vec<Neighbor> {
+        let mut out = Vec::new();
+        self.search(&self.roots, query, self.knn_k(k), f32::INFINITY, &mut out);
+        out
+    }
+
+    /// All neighbors of `query` within radius `r` in metres.
+    ///
+    /// # Errors
+    /// [`Error::Value`] when `r` is negative or NaN.
+    pub fn radius(&self, query: [f32; 3], r: f32) -> Result<Vec<Neighbor>> {
+        let mut out = Vec::new();
+        self.search(&self.roots, query, UNBOUNDED, radius2(r)?, &mut out);
+        Ok(out)
+    }
+
+    /// The at most `k` nearest neighbors of `query` within radius `r` in metres.
+    ///
+    /// # Errors
+    /// As [`KdTree::radius`].
+    pub fn hybrid(&self, query: [f32; 3], r: f32, k: usize) -> Result<Vec<Neighbor>> {
+        let mut out = Vec::new();
+        self.search(&self.roots, query, self.knn_k(k), radius2(r)?, &mut out);
+        Ok(out)
+    }
+
+    /// [`KdTree::knn`] for every point of `queries`, in parallel, within its batch segment.
+    ///
+    /// # Errors
+    /// [`Error::Offsets`] when `queries` has another number of segments than the tree.
+    pub fn knn_batch(&self, queries: &PointCloud, k: usize) -> Result<NeighborLists> {
+        self.search_batch(queries, self.knn_k(k), f32::INFINITY)
+    }
+
+    /// [`KdTree::radius`] for every point of `queries`, in parallel, within its batch segment.
+    ///
+    /// # Errors
+    /// As [`KdTree::radius`] and [`KdTree::knn_batch`].
+    pub fn radius_batch(&self, queries: &PointCloud, r: f32) -> Result<NeighborLists> {
+        self.search_batch(queries, UNBOUNDED, radius2(r)?)
+    }
+
+    /// [`KdTree::hybrid`] for every point of `queries`, in parallel, within its batch segment.
+    ///
+    /// # Errors
+    /// As [`KdTree::radius`] and [`KdTree::knn_batch`].
+    pub fn hybrid_batch(&self, queries: &PointCloud, r: f32, k: usize) -> Result<NeighborLists> {
+        self.search_batch(queries, self.knn_k(k), radius2(r)?)
+    }
+
+    /// `k` capped at the number of points, so that it never means [`UNBOUNDED`] or reserves
+    /// more than needed.
+    fn knn_k(&self, k: usize) -> usize {
+        k.min(self.len())
+    }
+
+    fn search_batch(&self, queries: &PointCloud, k: usize, r2: f32) -> Result<NeighborLists> {
+        if queries.batch_size() != self.segments() {
+            return Err(Error::Offsets(format!(
+                "{} query segments for {} tree segments",
+                queries.batch_size(),
+                self.segments()
+            )));
+        }
+        let qs: &[[f32; 3]] = queries.positions().as_slice()?.as_chunks().0;
+        let qoff = queries.offsets();
+        let parts: Vec<_> = qs
+            .par_chunks(CHUNK)
+            .enumerate()
+            .map(|(c, chunk)| {
+                let first = c * CHUNK;
+                let mut seg = qoff.partition_point(|&o| o <= first) - 1;
+                let mut counts = Vec::with_capacity(chunk.len());
+                let mut indices = Vec::with_capacity(chunk.len() * k.min(64));
+                let mut dist2 = Vec::with_capacity(indices.capacity());
+                let mut out = Vec::new();
+                for (j, &q) in chunk.iter().enumerate() {
+                    while qoff[seg + 1] <= first + j {
+                        seg += 1;
+                    }
+                    self.search(&self.roots[seg..=seg], q, k, r2, &mut out);
+                    counts.push(out.len());
+                    indices.extend(out.iter().map(|n| n.index));
+                    dist2.extend(out.iter().map(|n| n.dist2));
+                }
+                (counts, indices, dist2)
+            })
+            .collect();
+        let total = parts.iter().map(|p| p.1.len()).sum();
+        let mut lists = NeighborLists {
+            offsets: Vec::with_capacity(qs.len() + 1),
+            indices: Vec::with_capacity(total),
+            dist2: Vec::with_capacity(total),
+        };
+        lists.offsets.push(0);
+        for (counts, indices, dist2) in parts {
+            for c in counts {
+                lists
+                    .offsets
+                    .push(lists.offsets[lists.offsets.len() - 1] + c);
+            }
+            lists.indices.extend(indices);
+            lists.dist2.extend(dist2);
+        }
+        Ok(lists)
+    }
+
+    /// Writes the neighbors of `q` in the subtrees `roots` to `out`, ordered.
+    fn search(&self, roots: &[u32], q: [f32; 3], k: usize, r2: f32, out: &mut Vec<Neighbor>) {
+        out.clear();
+        if k == 0 || !q.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let mut res = Results { k, worst: r2, out };
+        for &root in roots {
+            self.descend(root, &q, &mut [0.0; 3], &mut res);
+        }
+        if k == UNBOUNDED {
+            res.out
+                .sort_unstable_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.index.cmp(&b.index)));
+        }
+    }
+
+    /// Searches the subtree `node`; `off` holds the per-axis distances from `q` to the cell.
+    ///
+    /// The cell bound sums the squared offsets in the order [`dist2`] does, and each offset is
+    /// at most the rounded coordinate difference to any point in the cell, so the bound never
+    /// exceeds a point's computed distance: pruning is exact in f32, not only in real numbers.
+    fn descend(&self, node: u32, q: &[f32; 3], off: &mut [f32; 3], res: &mut Results<'_>) {
+        let n = self.nodes[node as usize];
+        if n.dim == LEAF {
+            let range = n.a as usize..n.b as usize;
+            for (p, &index) in self.points[range.clone()].iter().zip(&self.indices[range]) {
+                let d2 = dist2(p, q);
+                if d2 <= res.worst {
+                    res.push(Neighbor { index, dist2: d2 });
+                }
+            }
+            return;
+        }
+        let d = n.dim as usize;
+        let diff = q[d] - n.split;
+        let (near, far) = if diff < 0.0 {
+            (node + 1, n.a)
+        } else {
+            (n.a, node + 1)
+        };
+        self.descend(near, q, off, res);
+        let old = off[d];
+        off[d] = diff.abs();
+        // `<=`, not `<`: a point at the worst distance may still win the tie on its index.
+        if off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= res.worst {
+            self.descend(far, q, off, res);
+        }
+        off[d] = old;
+    }
+}
+
+/// The `k` of a search without a count limit.
+const UNBOUNDED: usize = usize::MAX;
+
+/// The neighbors found so far, sorted unless `k` is [`UNBOUNDED`].
+struct Results<'a> {
+    k: usize,
+    /// The largest squared distance a new neighbor may have: the radius until `k` are found,
+    /// then the distance of the `k`-th.
+    worst: f32,
+    out: &'a mut Vec<Neighbor>,
+}
+
+impl Results<'_> {
+    /// Adds `n`, which must not be farther than `worst`.
+    fn push(&mut self, n: Neighbor) {
+        if self.k == UNBOUNDED {
+            self.out.push(n);
+            return;
+        }
+        if self.out.len() == self.k {
+            if !before(n, self.out[self.k - 1]) {
+                return;
+            }
+            self.out.pop();
+        }
+        let at = self.out.partition_point(|&m| before(m, n));
+        self.out.insert(at, n);
+        if self.out.len() == self.k {
+            self.worst = self.out[self.k - 1].dist2;
+        }
+    }
+}
+
+/// Whether `a` comes before `b` in the result order: closer, or as close with a lower index.
+fn before(a: Neighbor, b: Neighbor) -> bool {
+    (a.dist2, a.index) < (b.dist2, b.index)
+}
+
+/// The squared distance between `a` and `b`, the one formula every search uses.
+#[must_use]
+pub fn dist2(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn radius2(r: f32) -> Result<f32> {
+    if r.is_nan() || r < 0.0 {
+        return Err(Error::Value(format!(
+            "radius must be non-negative, not {r}"
+        )));
+    }
+    Ok(r * r)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "callers check that point counts fit u32"
+)]
+fn index_u32(i: usize) -> u32 {
+    i as u32
+}
+
+/// Builds the subtree over `items`, which start at `start` in the tree's point order, and
+/// returns its node index. Splits at the median of the widest axis, so the depth is
+/// `log2(N / LEAF_SIZE)` and the build O(N log N).
+fn build_node(nodes: &mut Vec<Node>, items: &mut [([f32; 3], usize)], start: usize) -> u32 {
+    let id = index_u32(nodes.len());
+    if items.len() <= LEAF_SIZE {
+        nodes.push(Node {
+            split: 0.0,
+            dim: LEAF,
+            a: index_u32(start),
+            b: index_u32(start + items.len()),
+        });
+        return id;
+    }
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for (p, _) in &*items {
+        for d in 0..3 {
+            lo[d] = lo[d].min(p[d]);
+            hi[d] = hi[d].max(p[d]);
+        }
+    }
+    let dim = (0..3)
+        .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+        .unwrap_or(0);
+    let mid = items.len() / 2;
+    items.select_nth_unstable_by(mid, |a, b| a.0[dim].total_cmp(&b.0[dim]));
+    nodes.push(Node {
+        split: items[mid].0[dim],
+        dim: index_u32(dim),
+        a: 0,
+        b: 0,
+    });
+    let (left, right) = items.split_at_mut(mid);
+    build_node(nodes, left, start);
+    nodes[id as usize].a = build_node(nodes, right, start + mid);
+    id
+}
+
+/// A sparse hash from integer voxel coordinates to the indices of the points inside.
+///
+/// Voxel `[i, j, k]` holds the points with `floor(x / voxel_size) == i` and likewise for y
+/// and z, computed in f64 so that far-away points are not merged into coarser voxels.
+/// Voxel coordinates are `i32`, so points must lie within `±2^31 * voxel_size` of the
+/// origin, e.g. ±21 474 km at 1 cm voxels.
+///
+/// Voxels are numbered in the order of their first point, and each voxel lists its points by
+/// increasing index.
+#[derive(Debug, Clone)]
+pub struct VoxelHash {
+    voxel_size: f32,
+    ids: HashMap<[i32; 3], usize>,
+    keys: Vec<[i32; 3]>,
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+}
+
+impl VoxelHash {
+    /// The voxels of side `voxel_size` in metres occupied by `positions` in metres.
+    ///
+    /// # Errors
+    /// [`Error::Value`] when `voxel_size` is not positive and finite or a finite point lies
+    /// outside the voxel coordinate range; [`Error::Shape`] when there are more than
+    /// `u32::MAX` points.
+    pub fn new(positions: &[[f32; 3]], voxel_size: f32) -> Result<Self> {
+        if !voxel_size.is_finite() || voxel_size <= 0.0 {
+            return Err(Error::Value(format!(
+                "voxel size must be positive and finite, not {voxel_size}"
+            )));
+        }
+        if u32::try_from(positions.len()).is_err() {
+            return Err(Error::Shape(format!(
+                "{} points do not fit u32 indices",
+                positions.len()
+            )));
+        }
+        let mut ids = HashMap::new();
+        let mut keys = Vec::new();
+        let mut point_voxel = Vec::with_capacity(positions.len());
+        for p in positions {
+            let Some(key) = voxel_key(*p, voxel_size) else {
+                if p.iter().all(|v| v.is_finite()) {
+                    return Err(Error::Value(format!(
+                        "point {p:?} is outside the voxel range at voxel size {voxel_size}"
+                    )));
+                }
+                point_voxel.push(None);
+                continue;
+            };
+            let id = *ids.entry(key).or_insert_with(|| {
+                keys.push(key);
+                keys.len() - 1
+            });
+            point_voxel.push(Some(id));
+        }
+        let mut offsets = vec![0; keys.len() + 1];
+        for &id in point_voxel.iter().flatten() {
+            offsets[id + 1] += 1;
+        }
+        for v in 1..offsets.len() {
+            offsets[v] += offsets[v - 1];
+        }
+        let mut fill = offsets.clone();
+        let mut indices = vec![0; offsets[keys.len()]];
+        for (i, v) in point_voxel.iter().enumerate() {
+            if let Some(id) = *v {
+                indices[fill[id]] = index_u32(i);
+                fill[id] += 1;
+            }
+        }
+        Ok(Self {
+            voxel_size,
+            ids,
+            keys,
+            offsets,
+            indices,
+        })
+    }
+
+    /// The voxel side in metres.
+    #[must_use]
+    pub fn voxel_size(&self) -> f32 {
+        self.voxel_size
+    }
+
+    /// The number of occupied voxels.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether no voxel is occupied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// The voxel containing `p`, `None` when `p` is not finite or outside the range.
+    #[must_use]
+    pub fn voxel_of(&self, p: [f32; 3]) -> Option<[i32; 3]> {
+        voxel_key(p, self.voxel_size)
+    }
+
+    /// The indices of the points in `voxel`, empty when it is not occupied.
+    #[must_use]
+    pub fn points(&self, voxel: [i32; 3]) -> &[u32] {
+        self.ids
+            .get(&voxel)
+            .map_or(&[], |&id| self.voxel_points(id))
+    }
+
+    /// The occupied voxels with their points, in order of their first point.
+    pub fn iter(&self) -> impl Iterator<Item = ([i32; 3], &[u32])> {
+        self.keys
+            .iter()
+            .enumerate()
+            .map(|(id, &key)| (key, self.voxel_points(id)))
+    }
+
+    /// The occupied voxels among the 27 around and including `voxel`, with their points,
+    /// ordered by z, then y, then x offset.
+    pub fn neighbors(&self, voxel: [i32; 3]) -> impl Iterator<Item = ([i32; 3], &[u32])> {
+        (-1..=1)
+            .flat_map(|dz| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| [dx, dy, dz])))
+            .filter_map(move |o: [i32; 3]| {
+                let key = [
+                    voxel[0].checked_add(o[0])?,
+                    voxel[1].checked_add(o[1])?,
+                    voxel[2].checked_add(o[2])?,
+                ];
+                let &id = self.ids.get(&key)?;
+                Some((key, self.voxel_points(id)))
+            })
+    }
+
+    fn voxel_points(&self, id: usize) -> &[u32] {
+        &self.indices[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is an integer checked to be within i32"
+)]
+fn voxel_key(p: [f32; 3], voxel_size: f32) -> Option<[i32; 3]> {
+    let mut key = [0; 3];
+    for d in 0..3 {
+        let v = (f64::from(p[d]) / f64::from(voxel_size)).floor();
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v) {
+            return None;
+        }
+        key[d] = v as i32;
+    }
+    Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PTS: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [f32::NAN, 0.0, 0.0],
+    ];
+
+    fn ids(ns: &[Neighbor]) -> Vec<u32> {
+        ns.iter().map(|n| n.index).collect()
+    }
+
+    #[test]
+    fn knn_orders_by_distance_then_index_and_skips_nan_points() {
+        let t = KdTree::new(&PTS).unwrap();
+        assert_eq!(t.len(), 4);
+        assert!(!t.is_empty());
+        assert_eq!(t.segments(), 1);
+        let n = t.knn([0.9, 0.0, 0.0], 10);
+        assert_eq!(ids(&n), [1, 3, 0, 2]);
+        assert!((n[0].dist2 - 0.01).abs() < 1e-6);
+        assert_eq!(ids(&t.knn([0.9, 0.0, 0.0], 1)), [1]);
+        assert_eq!(t.knn([0.0; 3], 0), []);
+        assert_eq!(t.knn([f32::NAN, 0.0, 0.0], 3), []);
+    }
+
+    #[test]
+    fn radius_is_inclusive_and_hybrid_caps_count() {
+        let t = KdTree::new(&PTS).unwrap();
+        assert_eq!(ids(&t.radius([0.0; 3], 1.0).unwrap()), [0, 1, 3]);
+        assert_eq!(ids(&t.radius([0.0; 3], 0.0).unwrap()), [0]);
+        assert_eq!(ids(&t.hybrid([0.0; 3], 1.0, 2).unwrap()), [0, 1]);
+        assert_eq!(ids(&t.hybrid([0.0; 3], 5.0, 9).unwrap()), [0, 1, 3, 2]);
+        for bad in [-1.0, f32::NAN] {
+            assert!(matches!(t.radius([0.0; 3], bad), Err(Error::Value(_))));
+            assert!(matches!(t.hybrid([0.0; 3], bad, 1), Err(Error::Value(_))));
+        }
+    }
+
+    #[test]
+    fn batches_search_their_own_segment() {
+        let cloud =
+            PointCloud::batched(vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0], vec![0, 1, 2]).unwrap();
+        let t = KdTree::from_cloud(&cloud).unwrap();
+        assert_eq!(t.segments(), 2);
+        let q = PointCloud::batched(vec![9.0, 0.0, 0.0, 1.0, 0.0, 0.0], vec![0, 1, 2]).unwrap();
+        let knn = t.knn_batch(&q, 5).unwrap();
+        assert_eq!(knn.len(), 2);
+        assert!(!knn.is_empty());
+        assert_eq!(knn.get(0).unwrap().0, [0]);
+        assert_eq!(knn.get(1).unwrap().0, [1]);
+        assert!(knn.get(2).is_none());
+        assert_eq!(t.radius_batch(&q, 1.0).unwrap().indices, Vec::<u32>::new());
+        assert_eq!(t.hybrid_batch(&q, 9.0, 1).unwrap().indices, [0, 1]);
+        assert_eq!(ids(&t.knn([9.0, 0.0, 0.0], 1)), [1]);
+        let single = PointCloud::new(vec![0.0; 3]).unwrap();
+        assert!(matches!(t.knn_batch(&single, 1), Err(Error::Offsets(_))));
+        assert!(matches!(t.radius_batch(&q, -1.0), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn dist2_sums_squares() {
+        assert!((dist2(&[1.0, 2.0, 3.0], &[0.0, 0.0, 1.0]) - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn voxel_hash_groups_points() {
+        let pts = [
+            [0.05, 0.05, 0.05],
+            [0.15, 0.05, 0.05],
+            [0.06, 0.01, 0.09],
+            [-0.05, 0.0, 0.0],
+            [f32::INFINITY, 0.0, 0.0],
+        ];
+        let h = VoxelHash::new(&pts, 0.1).unwrap();
+        assert!((h.voxel_size() - 0.1).abs() < 1e-9);
+        assert_eq!(h.len(), 3);
+        assert!(!h.is_empty());
+        assert_eq!(h.voxel_of(pts[3]), Some([-1, 0, 0]));
+        assert_eq!(h.voxel_of(pts[4]), None);
+        assert_eq!(h.points([0, 0, 0]), [0, 2]);
+        assert_eq!(h.points([5, 5, 5]), [] as [u32; 0]);
+        let all: Vec<_> = h.iter().map(|(k, _)| k).collect();
+        assert_eq!(all, [[0, 0, 0], [1, 0, 0], [-1, 0, 0]]);
+        let near: Vec<_> = h
+            .neighbors([0, 0, 0])
+            .map(|(k, p)| (k, p.to_vec()))
+            .collect();
+        assert_eq!(
+            near,
+            [
+                ([-1, 0, 0], vec![3]),
+                ([0, 0, 0], vec![0, 2]),
+                ([1, 0, 0], vec![1])
+            ]
+        );
+        assert_eq!(h.neighbors([i32::MAX, 0, 0]).count(), 0);
+    }
+
+    #[test]
+    fn voxel_hash_checks_size_and_range() {
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(VoxelHash::new(&[], bad), Err(Error::Value(_))));
+        }
+        let far = [[1.5e9, 0.0, 0.0]];
+        assert!(matches!(VoxelHash::new(&far, 0.5), Err(Error::Value(_))));
+        let h = VoxelHash::new(&[[-1.0e9, 0.0, 0.0]], 0.5).unwrap();
+        assert_eq!(h.voxel_of([-1.0e9, 0.0, 0.0]), Some([-2_000_000_000, 0, 0]));
+        assert!(VoxelHash::new(&[], 1.0).unwrap().is_empty());
+    }
+}
