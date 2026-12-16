@@ -1,6 +1,6 @@
 # Benchmarks
 
-raum against its reference libraries (Open3D, small_gicp, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
+raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
 
 ## Run
 
@@ -47,6 +47,8 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `fpfh` | raum, Open3D | voxel centroids with raum's normals from `k`, hybrid search of at most 100 neighbors within 5 `voxel`; raum counts points at exactly the radius, Open3D does not |
+| `feature_matching` | raum, KISS-Matcher | Faster-PFH of both voxel-centroid clouds (normals within 3 `voxel`, histograms within 5) and mutual matching with KISS-Matcher's ratio test; KISS-Matcher's `match` also prunes the matches (ROBIN) inside the timed call. Datasets with voxels below 5 mm are scaled by 10 for both, as KISS-Matcher refuses them. Reported: correspondences and the fraction within 2 voxels under the ground truth |
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.

@@ -21,7 +21,17 @@ import benchmarks.tasks  # noqa: F401 -- registers the tasks
 from benchmarks.data import REAL, SYNTHETIC, load
 from benchmarks.harness import TASKS, THREADS_ALL, measure
 
-LIBS = ["raum", "numpy", "open3d", "open3d-cpu", "small_gicp", "scipy", "scikit-learn", "torch"]
+LIBS = [
+    "raum",
+    "numpy",
+    "open3d",
+    "open3d-cpu",
+    "small_gicp",
+    "kiss-matcher",
+    "scipy",
+    "scikit-learn",
+    "torch",
+]
 TIMEOUT_S = 3600
 HEADER = "| lib | threads | median ms | best ms | x raum | CPU/wall | peak MB | load | notes |"
 
