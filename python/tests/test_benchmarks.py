@@ -62,7 +62,8 @@ def test_peak_memory() -> None:
     t = task("test_allocate")
     t.impl("numpy")(lambda _d, _threads: Timed(lambda: np.ones(25_000_000)))
     try:
-        spec = {"task": t.name, "lib": "numpy", "dataset": "sphere", "points": 100, "threads": 1}
+        spec = {"task": t.name, "lib": "numpy", "dataset": "sphere", "synthetic_points": 100}
+        spec["threads"] = 1
         peak = measure(spec | {"mode": "memory"})["peak_mb"]
         timing = measure(spec | {"mode": "time", "repeat": 2, "warmup": 0})
     finally:

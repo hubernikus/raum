@@ -256,11 +256,6 @@ def _outliers_o3d(d: Data, _threads: int) -> Timed:
     return Timed(lambda: cloud.remove_statistical_outlier(KNN_FEATURES, OUTLIER_STD))
 
 
-def file_mb(path: Path) -> dict[str, float]:
-    """Report the size of a written file, since libraries choose different field types."""
-    return {"file_mb": path.stat().st_size / 2**20}
-
-
 def io_tasks(ext: str) -> None:
     """Register reading and writing a cloud of positions in binary `ext` format.
 
@@ -269,11 +264,11 @@ def io_tasks(ext: str) -> None:
     """
     read, write = task(f"{ext}_read"), task(f"{ext}_write")
     out = CACHE / "io" / f"cloud.{ext}"
-    out.parent.mkdir(parents=True, exist_ok=True)
 
     def source(d: Data) -> Path:
         raum = raum_module()
         path = out.with_name(f"source.{ext}")
+        path.parent.mkdir(parents=True, exist_ok=True)
         raum.io.write(path, raum.PointCloud(d.points))
         return path
 
@@ -287,8 +282,9 @@ def io_tasks(ext: str) -> None:
         path, o3d = source(d), need("open3d")
         return Timed(lambda: o3d.io.read_point_cloud(path))
 
+    # Libraries choose different field types, so the file size shows what was written.
     def written(_result: object, _d: Data) -> dict[str, float]:
-        return file_mb(out)
+        return {"file_mb": out.stat().st_size / 2**20}
 
     write.metrics = written
 
@@ -296,11 +292,13 @@ def io_tasks(ext: str) -> None:
     def _(d: Data, _threads: int) -> Timed:
         raum = raum_module()
         cloud = raum.PointCloud(d.points)
+        out.parent.mkdir(parents=True, exist_ok=True)
         return Timed(lambda: raum.io.write(out, cloud))
 
     @write.impl("open3d")
     def _(d: Data, _threads: int) -> Timed:
         o3d, cloud = need("open3d"), o3d_cloud(d.points)
+        out.parent.mkdir(parents=True, exist_ok=True)
         return Timed(lambda: o3d.io.write_point_cloud(out, cloud))
 
 

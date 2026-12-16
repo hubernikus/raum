@@ -184,7 +184,7 @@ def measure(spec: dict[str, Any]) -> dict[str, Any]:
     inherits its parent's peak in it.
     """
     t = TASKS[spec["task"]]
-    d = load(spec["dataset"], spec["points"])
+    d = load(spec["dataset"], spec["synthetic_points"])
     try:
         timed = t.impls[spec["lib"]](d, spec["threads"])
     except Unavailable as e:

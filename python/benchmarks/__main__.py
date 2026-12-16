@@ -210,7 +210,7 @@ def main() -> int:
                         "task": task_name,
                         "lib": lib,
                         "dataset": dataset,
-                        "points": args.points,
+                        "synthetic_points": args.points,
                         "threads": n,
                         "cpu": fastest_cpu(),
                         "repeat": args.repeat,
