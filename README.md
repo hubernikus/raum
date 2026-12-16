@@ -15,6 +15,8 @@ These modules exist; everything else is planned.
 - `features`: normals, curvature, covariances, normal orientation.
 - `filter`: voxel downsampling, outlier removal, cropping.
 - `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
+- `segment::sac`: RANSAC fitting of planes, spheres, cylinders, cones and tori, alone or one after another.
+- `segment::sac`: RANSAC fitting of planes, spheres, cylinders, cones and tori, alone or one after another.
 
 ## Python
 

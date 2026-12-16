@@ -129,6 +129,119 @@ def scan_pair(n: int) -> Data:
     return Data("scan_pair", transform(np.linalg.inv(t), source), 0.1, target, t)
 
 
+# Primitive scenes of the segmentation tasks, with raum.segment's parameter layout.
+PRIMITIVES: dict[str, list[float]] = {
+    "plane": [0.0, 0.6, 0.8, -0.5],
+    "sphere": [0.5, -0.2, 1.0, 0.7],
+    "cylinder": [0.2, 0.1, 0.0, 0.0, 0.6, 0.8, 0.4],
+    "cone": [0.1, 0.2, -0.5, 0.6, 0.0, 0.8, 0.5],
+    "torus": [0.3, -0.1, 0.2, 0.0, 0.6, 0.8, 1.0, 0.25],
+}
+
+
+@dataclass(frozen=True)
+class Scene:
+    """Points of one primitive followed by outliers; the first `surface` points are its inliers."""
+
+    kind: str
+    params: NDArray[np.float64]
+    points: NDArray[np.float32]
+    surface: int
+
+
+def _frame(axis: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return two unit vectors perpendicular to the unit `axis` and to each other."""
+    e1 = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])  # noqa: PLR2004 -- any non-parallel helper
+    e1 /= np.linalg.norm(e1)
+    return e1, np.cross(axis, e1)
+
+
+def primitive_scene(kind: str, n: int, noise_m: float = 0.002, outliers: float = 0.25) -> Scene:
+    """Return a scene of `n` points of the primitive `kind` of PRIMITIVES, then outliers.
+
+    The points have Gaussian noise `noise_m` along the normal; `outliers * n` uniform points
+    in the 4 m cube around the origin follow. Plane: a 2 m square; cylinder: 2 m long; cone:
+    0.5 to 2 m from the apex; sphere and torus: whole.
+    """
+    rng = np.random.default_rng(SEED)
+    q = np.array(PRIMITIVES[kind])
+    u, v = rng.random(n)[:, None], rng.random(n)[:, None]
+    turn = 2 * np.pi * u
+    if kind == "plane":
+        e1, e2 = _frame(q[:3])
+        normal = np.broadcast_to(q[:3], (n, 3))
+        pts = -q[3] * q[:3] + (2 * u - 1) * e1 + (2 * v - 1) * e2
+    elif kind == "sphere":
+        z = 2 * u - 1
+        ring = np.sqrt(1 - z**2)
+        normal = np.hstack([ring * np.cos(2 * np.pi * v), ring * np.sin(2 * np.pi * v), z])
+        pts = q[:3] + q[3] * normal
+    else:
+        e1, e2 = _frame(q[3:6])
+        radial = np.cos(turn) * e1 + np.sin(turn) * e2
+        if kind == "cylinder":
+            normal = radial
+            pts = q[:3] + q[6] * radial + (2 * v - 1) * q[3:6]
+        elif kind == "cone":
+            s, c = np.sin(q[6]), np.cos(q[6])
+            normal = c * radial - s * q[3:6]
+            pts = q[:3] + (0.5 + 1.5 * v) * (c * q[3:6] + s * radial)
+        else:
+            tube = 2 * np.pi * v
+            normal = np.cos(tube) * radial + np.sin(tube) * q[3:6]
+            pts = q[:3] + q[6] * radial + q[7] * normal
+    pts = pts + rng.normal(0, noise_m, (n, 1)) * normal
+    noise = rng.uniform(-2, 2, (int(outliers * n), 3))
+    return Scene(kind, q, np.vstack([pts, noise]).astype(np.float32), n)
+
+
+def _angle_deg(a: NDArray[np.float64], b: NDArray[np.float64], *, signed: bool = False) -> float:
+    cos = float(np.dot(a, b) / np.linalg.norm(a) / np.linalg.norm(b))
+    return float(np.degrees(np.arccos(np.clip(cos if signed else abs(cos), -1.0, 1.0))))
+
+
+def _line_distance(p: NDArray[np.float64], q: NDArray[np.float64], d: NDArray[np.float64]) -> float:
+    """Return the distance from `p` to the line through `q` along `d`."""
+    return float(np.linalg.norm(np.cross(p - q, d)) / np.linalg.norm(d))
+
+
+def primitive_errors(scene: Scene, params: NDArray[np.float64]) -> dict[str, float]:
+    """Return the parameter errors of the estimate `params` of the scene's primitive.
+
+    Angles between axes in degrees (a cone's axis signed, the others up to sign), distances and
+    radii in meters: plane normal angle and offset; sphere center and radius; cylinder axis
+    angle, axis distance from the true axis point and radius; cone apex, axis angle and
+    half-angle; torus center, axis angle and both radii.
+    """
+    p, q = np.asarray(params, dtype=np.float64), scene.params
+    if scene.kind == "plane":
+        sign = 1.0 if np.dot(p[:3], q[:3]) >= 0 else -1.0
+        return {"angle_deg": _angle_deg(p[:3], q[:3]), "offset_m": abs(sign * p[3] - q[3])}
+    if scene.kind == "sphere":
+        return {"center_m": float(np.linalg.norm(p[:3] - q[:3])), "radius_m": abs(p[3] - q[3])}
+    out = {"angle_deg": _angle_deg(p[3:6], q[3:6], signed=scene.kind == "cone")}
+    if scene.kind == "cylinder":
+        out |= {"axis_m": _line_distance(q[:3], p[:3], p[3:6]), "radius_m": abs(p[6] - q[6])}
+    elif scene.kind == "cone":
+        out |= {
+            "apex_m": float(np.linalg.norm(p[:3] - q[:3])),
+            "half_angle_deg": float(np.degrees(abs(p[6] - q[6]))),
+        }
+    else:
+        out |= {
+            "center_m": float(np.linalg.norm(p[:3] - q[:3])),
+            "major_m": abs(p[6] - q[6]),
+            "minor_m": abs(p[7] - q[7]),
+        }
+    return out
+
+
+def inlier_f1(scene: Scene, inliers: NDArray[np.int64]) -> float:
+    """Return the F1 score of `inliers` against the scene's surface points."""
+    hits = int(np.count_nonzero(np.asarray(inliers) < scene.surface))
+    return 2 * hits / (len(inliers) + scene.surface) if len(inliers) else 0.0
+
+
 @dataclass(frozen=True)
 class Download:
     """A file to fetch and the sha256 it must have."""

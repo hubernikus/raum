@@ -33,6 +33,7 @@ bench = [
     "kiss-matcher==1.0.2; platform_machine == 'x86_64'",
     "scipy==1.18.1",
     "scikit-learn==1.10.0",
+    "pyransac3d==0.7.0",
 ]
 
 [tool.maturin]
