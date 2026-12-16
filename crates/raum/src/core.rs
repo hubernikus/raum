@@ -580,6 +580,43 @@ mod tests {
     }
 
     #[test]
+    fn matrix_check_accepts_rounded_rotations_rejects_shear_and_inversion() {
+        let tf: Transform =
+            Isometry3::new(Vector3::new(0.1, -2.0, 5.0), Vector3::new(0.3, -1.1, 2.0));
+        assert!(transform_from_matrix(&tf.to_homogeneous()).is_ok());
+        let mut shear = Matrix4::identity();
+        shear[(0, 1)] = 1e-3;
+        let inversion = Matrix4::new_nonuniform_scaling(&Vector3::new(-1.0, -1.0, -1.0));
+        for bad in [shear, inversion] {
+            assert!(
+                matches!(transform_from_matrix(&bad), Err(Error::Transform(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn covariance_layout_is_row_major() {
+        let mut pc = PointCloud::new(vec![0.0; 3]).unwrap();
+        // Only entry (0, 1) is set; symmetric matrices cannot tell the layouts apart.
+        let cov = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        pc.set_attribute(
+            PointCloud::COVARIANCES,
+            Attribute::F32(Buffer::new(cov, vec![1, 3, 3]).unwrap()),
+        )
+        .unwrap();
+        pc.transform(&rot_z_90());
+        let Some(Attribute::F32(c)) = pc.attribute(PointCloud::COVARIANCES) else {
+            panic!()
+        };
+        // R e_x e_y^T R^T = e_y (-e_x)^T: only entry (1, 0) = -1.
+        assert!(close(
+            c.as_slice().unwrap(),
+            &[0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ));
+    }
+
+    #[test]
     fn error_displays_kind_and_message() {
         assert_eq!(
             Error::Offsets("must start at 0".into()).to_string(),
