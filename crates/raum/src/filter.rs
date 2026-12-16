@@ -48,8 +48,9 @@ pub struct VoxelPoints {
 ///   is zero or every normal is NaN (`Open3D` also skips NaN normals but does not renormalise);
 /// - every other f32 attribute, [`PointCloud::COLORS`] and [`PointCloud::COVARIANCES`]
 ///   included, the element-wise mean in f64, as `Open3D`. Averaged covariances keep the
-///   surface shape of the neighbourhoods they were estimated from; GICP pipelines usually
-///   re-estimate them on the downsampled cloud anyway;
+///   surface shape of the neighbourhoods they were estimated from but are not the covariance
+///   of the merged points, which would add the spread of the points around the centroid;
+///   GICP pipelines usually re-estimate them on the downsampled cloud anyway;
 /// - every i32 attribute, [`PointCloud::LABELS`] included, the most frequent row, ties going
 ///   to the lexicographically smallest row, so a label row that occurs in no input point is
 ///   never invented.
