@@ -28,3 +28,7 @@ harness = false
 [[bench]]
 name = "features"
 harness = false
+
+[[bench]]
+name = "filter"
+harness = false
