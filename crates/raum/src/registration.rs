@@ -58,8 +58,10 @@
 //!   (`Open3D`'s `ICPConvergenceCriteria`, strict `<`, defaults 1e-6), or
 //! - `max_iterations` steps were taken (not converged).
 //!
-//! A zero threshold turns its criterion off. With the defaults, the loop stops at the first
-//! criterion that holds. [`Registration::iterations`] counts the steps taken, which is
+//! A zero threshold turns off the whole criterion it belongs to, so `rotation_eps = 0` also
+//! ignores `translation_eps`. That follows from `Open3D`'s strict `<` and holds for the step
+//! criterion too, even for a step of exactly zero, which `small_gicp`'s `<=` would accept.
+//! With the defaults, the loop stops at the first criterion that holds. [`Registration::iterations`] counts the steps taken, which is
 //! `Open3D`'s number of iterations and one more than `small_gicp`'s `iterations` (the index of
 //! its last iteration). Every reported quantity belongs to the returned transform: the loop
 //! always ends with a correspondence search at the final pose, one more than `small_gicp` runs.
@@ -915,7 +917,9 @@ impl<'a> Problem<'a> {
             let new = self.linearize(&pose, &mut corr);
             let (f0, r0) = self.stats(&sums);
             let (f1, r1) = self.stats(&new);
-            converged = (rot <= st.rotation_eps && trans <= st.translation_eps)
+            // `<=` alone would let a zero threshold accept an exactly zero step.
+            let step_on = st.rotation_eps > 0.0 && st.translation_eps > 0.0;
+            converged = (step_on && rot <= st.rotation_eps && trans <= st.translation_eps)
                 || ((f1 - f0).abs() < st.relative_fitness && (r1 - r0).abs() < st.relative_rmse);
             sums = new;
             if converged {
