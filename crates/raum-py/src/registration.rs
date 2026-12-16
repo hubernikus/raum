@@ -1,0 +1,400 @@
+//! Python bindings of `raum::registration`, re-exported by `raum.registration`.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+use raum::nalgebra::Matrix4;
+use raum::registration::{self, Kernel, Method, Optimizer, Registration, Settings, VoxelNeighbors};
+use raum::{Transform, transform_from_matrix};
+
+use crate::{PointCloud, array, py_err};
+
+/// The result of `icp`: the transform mapping the source onto the target, with the statistics
+/// of `small_gicp` and `Open3D`, all at the final transform.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct RegistrationResult(Registration);
+
+/// A float64 numpy array of `shape` from row-major `data`.
+fn f64_array<'py>(py: Python<'py>, data: &[f64], shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    py.import("numpy")?
+        .call_method1("array", (data.to_vec(),))?
+        .call_method1("reshape", (PyTuple::new(py, shape)?,))
+}
+
+#[pymethods]
+impl RegistrationResult {
+    /// The float64 `[4, 4]` homogeneous transform, accumulated in float64.
+    #[getter]
+    fn transformation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let m = self.0.pose.to_homogeneous().transpose();
+        f64_array(py, m.as_slice(), &[4, 4])
+    }
+
+    /// Whether a convergence criterion held before `max_iterations`.
+    #[getter]
+    fn converged(&self) -> bool {
+        self.0.converged
+    }
+
+    /// The number of steps taken (`small_gicp`'s `iterations` plus one).
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.0.iterations
+    }
+
+    /// The number of source points with a correspondence.
+    #[getter]
+    fn num_inliers(&self) -> usize {
+        self.0.inliers
+    }
+
+    /// `num_inliers` divided by the number of source points, as `Open3D`.
+    #[getter]
+    fn fitness(&self) -> f64 {
+        self.0.fitness
+    }
+
+    /// The root mean square correspondence distance in metres, as `Open3D`.
+    #[getter]
+    fn inlier_rmse(&self) -> f64 {
+        self.0.inlier_rmse
+    }
+
+    /// The weighted error, as `small_gicp`'s `error`.
+    #[getter]
+    fn error(&self) -> f64 {
+        self.0.error
+    }
+
+    /// The float64 `[6, 6]` information matrix `H`, rotation first, about the source origin,
+    /// as `small_gicp`'s `H`.
+    #[getter]
+    fn information<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        f64_array(py, self.0.information.transpose().as_slice(), &[6, 6])
+    }
+
+    /// The ascending float64 eigenvalues of the rotation information with the translation
+    /// free; one near zero relative to the others marks an unconstrained rotation.
+    #[getter]
+    fn rotation_eigenvalues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        f64_array(py, self.0.rotation_eigenvalues.as_slice(), &[3])
+    }
+
+    /// The ascending float64 eigenvalues of the translation block of `H`; one near zero
+    /// relative to the others marks a direction of free sliding.
+    #[getter]
+    fn translation_eigenvalues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        f64_array(py, self.0.translation_eigenvalues.as_slice(), &[3])
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RegistrationResult(converged={}, iterations={}, fitness={}, inlier_rmse={})",
+            if self.0.converged { "True" } else { "False" },
+            self.0.iterations,
+            self.0.fitness,
+            self.0.inlier_rmse
+        )
+    }
+}
+
+/// The transforms of `init`: identity when `None`, else a `[4, 4]` matrix, or `[B, 4, 4]` when
+/// `batched`.
+fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Transform>> {
+    let Some(init) = init else {
+        return Ok(vec![Transform::identity()]);
+    };
+    let (data, shape) = array::copy::<f32>(&array::cast::<f32>(&array::ndarray(init)?, "init")?)?;
+    let ok = match shape[..] {
+        [4, 4] => true,
+        [_, 4, 4] => batched,
+        _ => false,
+    };
+    if !ok {
+        let want = if batched {
+            "(4, 4) or (B, 4, 4)"
+        } else {
+            "(4, 4)"
+        };
+        return Err(PyValueError::new_err(format!(
+            "expected init of shape {want}, got {shape:?}"
+        )));
+    }
+    data.as_chunks::<16>()
+        .0
+        .iter()
+        .map(|m| transform_from_matrix(&Matrix4::from_row_slice(m)).map_err(|e| py_err(&e)))
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the keyword arguments of icp, one per setting"
+)]
+fn settings(
+    method: &str,
+    max_correspondence_distance: f32,
+    max_iterations: usize,
+    optimizer: &str,
+    kernel: Option<&str>,
+    kernel_scale: f64,
+    rotation_epsilon: f64,
+    translation_epsilon: f64,
+    relative_fitness: f64,
+    relative_rmse: f64,
+    voxel_size: f32,
+    voxel_neighbors: usize,
+) -> PyResult<Settings> {
+    let neighbors = match voxel_neighbors {
+        1 => VoxelNeighbors::Center,
+        7 => VoxelNeighbors::Faces,
+        27 => VoxelNeighbors::Cube,
+        n => {
+            return Err(PyValueError::new_err(format!(
+                "voxel_neighbors must be 1, 7 or 27, not {n}"
+            )));
+        }
+    };
+    let method = match method {
+        "point_to_point" => Method::PointToPoint,
+        "point_to_plane" => Method::PointToPlane,
+        "gicp" => Method::Gicp,
+        "vgicp" => Method::Vgicp {
+            voxel_size,
+            neighbors,
+        },
+        m => {
+            return Err(PyValueError::new_err(format!(
+                "unknown method {m:?}; use point_to_point, point_to_plane, gicp or vgicp"
+            )));
+        }
+    };
+    let optimizer = match optimizer {
+        "gauss_newton" => Optimizer::GAUSS_NEWTON,
+        "levenberg_marquardt" => Optimizer::LEVENBERG_MARQUARDT,
+        "closed_form" => Optimizer::ClosedForm,
+        o => {
+            return Err(PyValueError::new_err(format!(
+                "unknown optimizer {o:?}; use gauss_newton, levenberg_marquardt or closed_form"
+            )));
+        }
+    };
+    let kernel = match kernel {
+        None => None,
+        Some("huber") => Some(Kernel::Huber(kernel_scale)),
+        Some("cauchy") => Some(Kernel::Cauchy(kernel_scale)),
+        Some("geman_mcclure") => Some(Kernel::GemanMcClure(kernel_scale)),
+        Some("tukey") => Some(Kernel::Tukey(kernel_scale)),
+        Some("welsch") => Some(Kernel::Welsch(kernel_scale)),
+        Some(k) => {
+            return Err(PyValueError::new_err(format!(
+                "unknown kernel {k:?}; use huber, cauchy, geman_mcclure, tukey or welsch"
+            )));
+        }
+    };
+    Ok(Settings {
+        method,
+        optimizer,
+        kernel,
+        max_correspondence_distance,
+        max_iterations,
+        rotation_eps: rotation_epsilon,
+        translation_eps: translation_epsilon,
+        relative_fitness,
+        relative_rmse,
+    })
+}
+
+fn run(
+    py: Python<'_>,
+    source: &PointCloud,
+    target: &PointCloud,
+    init: &[Transform],
+    settings: &Settings,
+) -> PyResult<Vec<Registration>> {
+    let (source, target) = (&source.0, &target.0);
+    py.detach(|| registration::icp(source, target, init, settings))
+        .map_err(|e| py_err(&e))
+}
+
+fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
+    if cloud.0.batch_size() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{name} is a batch of {} clouds; use icp_batch",
+            cloud.0.batch_size()
+        )));
+    }
+    Ok(())
+}
+
+/// Registers `source` to `target`: the result's `transformation` maps the source onto the
+/// target, starting from the `[4, 4]` `init` (identity by default).
+///
+/// `method` is `point_to_point`, `point_to_plane` (needs target normals), `gicp` or `vgicp`
+/// (need covariances of both clouds, e.g. from `preprocess_points` or
+/// `estimate_covariances(knn=..., plane_epsilon=1e-3)`); `vgicp` searches the voxel map of
+/// side `voxel_size` metres in the 1, 7 or 27 `voxel_neighbors`. Correspondences lie within
+/// `max_correspondence_distance` metres, inclusive. `optimizer` is `gauss_newton`,
+/// `levenberg_marquardt` (`small_gicp`'s default) or `closed_form` (point-to-point only, as
+/// `Open3D`). `kernel` is `huber`, `cauchy`, `geman_mcclure`, `tukey` or `welsch` with scale
+/// `kernel_scale` in the units of the residual distance. The loop stops after
+/// `max_iterations` steps, when a step rotates by at most `rotation_epsilon` radians and
+/// translates by at most `translation_epsilon` metres (`small_gicp`), or when fitness and
+/// RMSE change by less than `relative_fitness` and `relative_rmse` (`Open3D`); 0 turns a
+/// criterion off. Runs without the GIL.
+#[pyfunction]
+#[pyo3(signature = (
+    source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
+    max_iterations = 30, optimizer = "gauss_newton", kernel = None, kernel_scale = 1.0,
+    rotation_epsilon = 0.1_f64.to_radians(), translation_epsilon = 1e-3, relative_fitness = 1e-6,
+    relative_rmse = 1e-6, voxel_size = 1.0, voxel_neighbors = 1
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keyword arguments, one per setting"
+)]
+fn icp(
+    py: Python<'_>,
+    source: &PointCloud,
+    target: &PointCloud,
+    max_correspondence_distance: f32,
+    method: &str,
+    init: Option<&Bound<'_, PyAny>>,
+    max_iterations: usize,
+    optimizer: &str,
+    kernel: Option<&str>,
+    kernel_scale: f64,
+    rotation_epsilon: f64,
+    translation_epsilon: f64,
+    relative_fitness: f64,
+    relative_rmse: f64,
+    voxel_size: f32,
+    voxel_neighbors: usize,
+) -> PyResult<RegistrationResult> {
+    single(source, "source")?;
+    single(target, "target")?;
+    let s = settings(
+        method,
+        max_correspondence_distance,
+        max_iterations,
+        optimizer,
+        kernel,
+        kernel_scale,
+        rotation_epsilon,
+        translation_epsilon,
+        relative_fitness,
+        relative_rmse,
+        voxel_size,
+        voxel_neighbors,
+    )?;
+    let init = transforms(init, false)?;
+    let mut out = run(py, source, target, &init, &s)?;
+    Ok(RegistrationResult(out.remove(0)))
+}
+
+/// `icp` for batches: cloud `b` of `source` registers to cloud `b` of `target`, in parallel,
+/// starting from `init[b]` of a `[B, 4, 4]` init or from one `[4, 4]` init for all; one
+/// result per cloud. Raises `ValueError` when the batch sizes differ.
+#[pyfunction]
+#[pyo3(signature = (
+    source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
+    max_iterations = 30, optimizer = "gauss_newton", kernel = None, kernel_scale = 1.0,
+    rotation_epsilon = 0.1_f64.to_radians(), translation_epsilon = 1e-3, relative_fitness = 1e-6,
+    relative_rmse = 1e-6, voxel_size = 1.0, voxel_neighbors = 1
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keyword arguments, one per setting"
+)]
+fn icp_batch(
+    py: Python<'_>,
+    source: &PointCloud,
+    target: &PointCloud,
+    max_correspondence_distance: f32,
+    method: &str,
+    init: Option<&Bound<'_, PyAny>>,
+    max_iterations: usize,
+    optimizer: &str,
+    kernel: Option<&str>,
+    kernel_scale: f64,
+    rotation_epsilon: f64,
+    translation_epsilon: f64,
+    relative_fitness: f64,
+    relative_rmse: f64,
+    voxel_size: f32,
+    voxel_neighbors: usize,
+) -> PyResult<Vec<RegistrationResult>> {
+    let s = settings(
+        method,
+        max_correspondence_distance,
+        max_iterations,
+        optimizer,
+        kernel,
+        kernel_scale,
+        rotation_epsilon,
+        translation_epsilon,
+        relative_fitness,
+        relative_rmse,
+        voxel_size,
+        voxel_neighbors,
+    )?;
+    let init = transforms(init, true)?;
+    Ok(run(py, source, target, &init, &s)?
+        .into_iter()
+        .map(RegistrationResult)
+        .collect())
+}
+
+/// `(fitness, inlier_rmse)` of the `[4, 4]` `transformation` (identity by default) applied to
+/// `source`, with correspondences within `max_correspondence_distance` metres, inclusive, as
+/// `Open3D`'s `evaluate_registration`. Runs without the GIL.
+#[pyfunction]
+#[pyo3(signature = (source, target, max_correspondence_distance, transformation = None))]
+fn evaluate_registration(
+    py: Python<'_>,
+    source: &PointCloud,
+    target: &PointCloud,
+    max_correspondence_distance: f32,
+    transformation: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(f64, f64)> {
+    single(source, "source")?;
+    single(target, "target")?;
+    let tf = transforms(transformation, false)?;
+    let (source, target) = (&source.0, &target.0);
+    let e = py
+        .detach(|| registration::evaluate(source, target, &tf, max_correspondence_distance))
+        .map_err(|e| py_err(&e))?;
+    Ok((e[0].fitness, e[0].inlier_rmse))
+}
+
+/// `small_gicp`'s `preprocess_points`: a new cloud downsampled to one point per voxel of side
+/// `voxel_size` metres, with normals and plane-regularised covariances (epsilon 1e-3) from the
+/// `knn` nearest neighbours, ready for every `icp` method. Takes a `PointCloud` or `[N, 3]`
+/// positions. Runs without the GIL.
+#[pyfunction]
+#[pyo3(signature = (cloud, voxel_size, *, knn = 10))]
+fn preprocess_points(
+    py: Python<'_>,
+    cloud: &Bound<'_, PyAny>,
+    voxel_size: f32,
+    knn: usize,
+) -> PyResult<PointCloud> {
+    let out = if let Ok(c) = cloud.cast::<PointCloud>() {
+        let c = &c.try_borrow()?.0;
+        py.detach(|| registration::preprocess(c, voxel_size, knn))
+    } else {
+        let data = array::read::<f32>(cloud, "cloud", &[None, Some(3)])?;
+        let c = raum::PointCloud::new(data).map_err(|e| py_err(&e))?;
+        py.detach(|| registration::preprocess(&c, voxel_size, knn))
+    };
+    out.map(PointCloud).map_err(|e| py_err(&e))
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RegistrationResult>()?;
+    m.add_function(wrap_pyfunction!(icp, m)?)?;
+    m.add_function(wrap_pyfunction!(icp_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_registration, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess_points, m)?)
+}

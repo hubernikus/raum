@@ -20,7 +20,7 @@ cloud: raum works without the GIL and torch ignores read-only flags, so a shared
 could be written by another thread while raum reads it.
 """
 
-from raum import io
+from raum import io, registration
 from raum._raum import KdTree, PointCloud
 
-__all__ = ["KdTree", "PointCloud", "io"]
+__all__ = ["KdTree", "PointCloud", "io", "registration"]
