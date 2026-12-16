@@ -84,7 +84,7 @@ impl RegistrationResult {
         self.0.inlier_rmse
     }
 
-    /// The weighted error, as `small_gicp`'s `error`.
+    /// The robust loss at the final transform; without a kernel `small_gicp`'s `error`.
     #[getter]
     fn error(&self) -> f64 {
         self.0.error

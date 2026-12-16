@@ -68,8 +68,10 @@
 //! A [`Kernel`] weights each correspondence by `w(sqrt(m))` (iteratively reweighted least
 //! squares): the point distance for point-to-point, the plane distance for point-to-plane (as
 //! `Open3D`) and the Mahalanobis distance for GICP and VGICP. The scale is in the units of that
-//! distance. The error minimised by Levenberg-Marquardt is `Σ w m / 2`, as `small_gicp`'s
-//! `RobustFactor`.
+//! distance. Levenberg-Marquardt accepts a step when the loss `Σ ρ(sqrt(m))` does not grow,
+//! where `ρ' = w r` ([`Kernel::loss`]), so that `b` is its gradient; without a kernel this is
+//! `Σ m / 2`, `small_gicp`'s error. `small_gicp`'s `RobustFactor` compares `Σ w m / 2`
+//! instead, which redescending kernels lower by pushing inliers out of their scale.
 //!
 //! # Determinism
 //! Correspondences and normal equations are computed in parallel over fixed chunks of
@@ -212,6 +214,20 @@ impl Kernel {
         }
     }
 
+    /// The loss `ρ(r)` with `ρ(0) = 0` and `ρ'(r) = r w(r)`, the error a step must not raise.
+    #[must_use]
+    pub fn loss(self, r: f64) -> f64 {
+        let r = r.abs();
+        match self {
+            Self::Huber(k) if r <= k => 0.5 * r * r,
+            Self::Huber(k) => k * (r - 0.5 * k),
+            Self::Cauchy(k) => 0.5 * k * k * (r / k).powi(2).ln_1p(),
+            Self::GemanMcClure(k) => 0.5 * r * r / (1.0 + (r / k).powi(2)),
+            Self::Tukey(k) => k * k / 6.0 * (1.0 - (1.0 - (r / k).min(1.0).powi(2)).powi(3)),
+            Self::Welsch(k) => -0.5 * k * k * (-(r / k).powi(2)).exp_m1(),
+        }
+    }
+
     fn scale(self) -> f64 {
         match self {
             Self::Huber(k)
@@ -335,7 +351,8 @@ pub struct Registration {
     /// The root mean square distance of the correspondences in metres, as `Open3D`; 0 without
     /// correspondences. For VGICP the distance to the voxel mean.
     pub inlier_rmse: f64,
-    /// The weighted error `Σ w m / 2` at the final pose, as `small_gicp`'s `error`.
+    /// The loss `Σ ρ(sqrt(m))` at the final pose ([`Kernel::loss`]); without a kernel
+    /// `Σ m / 2`, `small_gicp`'s `error`.
     pub error: f64,
     /// The information matrix `H` (Gauss-Newton Hessian) at the final pose, rotation first, for
     /// a perturbation about the source origin, as `small_gicp`'s `H`.
@@ -744,6 +761,10 @@ impl<'a> Problem<'a> {
         self.settings.kernel.map_or(1.0, |k| k.weight(m.sqrt()))
     }
 
+    fn loss(&self, m: f64) -> f64 {
+        self.settings.kernel.map_or(0.5 * m, |k| k.loss(m.sqrt()))
+    }
+
     /// Correspondences (written to `corr`, `NONE` where there is none) and normal equations
     /// at the local pose `pose`.
     fn linearize(&self, pose: &Isometry3<f64>, corr: &mut [u32]) -> Sums {
@@ -781,7 +802,7 @@ impl<'a> Problem<'a> {
                     jac.fixed_view_mut::<3, 3>(0, 3).copy_from(&(-rot));
                     acc.h += (jac.transpose() * omega * jac) * weight;
                     acc.b += (jac.transpose() * o_res) * weight;
-                    acc.e += 0.5 * weight * sq;
+                    acc.e += self.loss(sq);
                     if closed {
                         let rel = found - shift;
                         acc.w += weight;
@@ -796,7 +817,7 @@ impl<'a> Problem<'a> {
         parts.iter().fold(Sums::zero(), Sums::add)
     }
 
-    /// The weighted error at `pose` with the correspondences `corr`, for Levenberg-Marquardt.
+    /// The loss at `pose` with the correspondences `corr`, for Levenberg-Marquardt.
     fn error(&self, pose: &Isometry3<f64>, corr: &[u32]) -> f64 {
         let rot = pose.rotation.to_rotation_matrix().into_inner();
         let parts: Vec<f64> = corr
@@ -814,7 +835,7 @@ impl<'a> Problem<'a> {
                     };
                     let res = self.tgt.point(j) - (pose * Point3::from(local)).coords;
                     let sq = res.dot(&(omega * res));
-                    sum += 0.5 * self.weight(sq) * sq;
+                    sum += self.loss(sq);
                 }
                 sum
             })
@@ -1079,6 +1100,28 @@ mod tests {
         assert!((Kernel::GemanMcClure(2.0).weight(2.0) - 0.25).abs() < 1e-12);
         assert!(Kernel::Tukey(1.0).weight(1.5).abs() < 1e-12);
         assert!((Kernel::Welsch(1.0).weight(1.0) - (-1.0_f64).exp()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn kernel_losses_have_the_weights_as_derivative() {
+        for k in [
+            Kernel::Huber(0.7),
+            Kernel::Cauchy(0.7),
+            Kernel::GemanMcClure(0.7),
+            Kernel::Tukey(0.7),
+            Kernel::Welsch(0.7),
+        ] {
+            assert_eq!(k.loss(0.0), 0.0, "{k:?}");
+            for r in [0.1, 0.5, 0.69, 0.71, 1.3, 4.0] {
+                let h = 1e-6;
+                let slope = (k.loss(r + h) - k.loss(r - h)) / (2.0 * h);
+                assert!((slope - r * k.weight(r)).abs() < 1e-8, "{k:?} at {r}");
+                assert!(k.loss(r) <= 0.5 * r * r + 1e-15, "{k:?} at {r}");
+            }
+        }
+        assert!((Kernel::Huber(1.0).loss(3.0) - 2.5).abs() < 1e-15);
+        assert!((Kernel::Tukey(1.0).loss(2.0) - 1.0 / 6.0).abs() < 1e-15);
+        assert!((Kernel::Welsch(2.0).loss(1e9) - 2.0).abs() < 1e-15);
     }
 
     #[test]

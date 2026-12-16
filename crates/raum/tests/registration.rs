@@ -769,3 +769,33 @@ fn parity_with_small_gicp_and_open3d() {
         }
     }
 }
+
+/// Levenberg-Marquardt accepts steps by the robust loss, not by `Σ w m / 2`: four points
+/// moved by 0.999 m against a Tukey scale of 1 m, where moving closer raises `w m` but lowers
+/// the loss, reach the exact translation instead of stopping at the start.
+#[test]
+fn levenberg_marquardt_descends_the_robust_loss() {
+    let src = [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0];
+    // 1023/1024: every moved coordinate is exact in f32, so the motion is a pure translation.
+    let shift = 1023.0_f32 / 1024.0;
+    let tgt: Vec<f32> = src
+        .chunks(3)
+        .flat_map(|p| [p[0] + shift, p[1], p[2]])
+        .collect();
+    let (source, target) = (
+        PointCloud::new(src.to_vec()).unwrap(),
+        PointCloud::new(tgt).unwrap(),
+    );
+    let s = Settings {
+        optimizer: Optimizer::LEVENBERG_MARQUARDT,
+        kernel: Some(Kernel::Tukey(1.0)),
+        max_correspondence_distance: 2.0,
+        ..settings(Method::PointToPoint, Optimizer::LEVENBERG_MARQUARDT)
+    };
+    let r = run(&source, &target, &s);
+    let t = r.pose.translation.vector;
+    assert!(r.converged, "{r:?}");
+    assert!((t - Vector3::new(f64::from(shift), 0.0, 0.0)).norm() < 1e-6, "{t}");
+    assert!(r.pose.rotation.angle() < 1e-9);
+    assert!(r.error < 1e-12);
+}
