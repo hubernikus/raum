@@ -24,6 +24,13 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
+# Shared libraries the Open3D wheel loads, for the parity tests and python/benchmarks.
+RUN apt-get update && apt-get install --no-install-recommends -y \
+    libegl1 \
+    libgl1 \
+    libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Prebuilt, checksummed binaries: compiling cargo-deny took minutes of every image build.
 RUN set -e; \
     arch=$(uname -m); \
@@ -53,10 +60,17 @@ RUN curl -sSf https://sh.rustup.rs \
     && mkdir -p /opt/rust/cargo/registry \
     && chmod -R a+rwX /opt/rust
 
-COPY pyproject.toml /tmp/pyproject.toml
-RUN python3 -m venv /opt/venv \
+# torch, for the DLPack interop tests, comes from its CPU-only index (PyPI's x86_64 wheel pulls
+# in CUDA) in a layer of its own, before the dev group, so a change there does not refetch it.
+# umask 0 makes the venv writable by the host uid; a chmod -R would copy torch into a new layer.
+ARG TORCH_VERSION=2.15.0
+RUN umask 0 \
+    && python3 -m venv /opt/venv \
     && pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --group /tmp/pyproject.toml:dev \
-    && chmod -R a+rwX /opt/venv
+    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch==${TORCH_VERSION}+cpu
+
+COPY pyproject.toml /tmp/pyproject.toml
+RUN umask 0 && pip install --no-cache-dir --group /tmp/pyproject.toml:dev
 
 WORKDIR /work

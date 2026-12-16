@@ -59,11 +59,11 @@ def test_open3d_parity(tmp_path: Path, name: str) -> None:
     pc = raum.io.read(DATA / "open3d_binary.ply")
     ours = tmp_path / name
     raum.io.write(ours, pc)
-    theirs = o3d.io.read_point_cloud(str(ours))
+    theirs = o3d.io.read_point_cloud(ours)
     np.testing.assert_array_equal(np.asarray(theirs.points, dtype=np.float32), POSITIONS)
     np.testing.assert_array_equal(np.asarray(theirs.normals, dtype=np.float32), NORMALS)
     np.testing.assert_allclose(np.asarray(theirs.colors), COLORS, atol=1e-7)
     for compressed in [False, True]:
         path = tmp_path / f"o3d_{name}"
-        o3d.io.write_point_cloud(str(path), theirs, compressed=compressed)
+        o3d.io.write_point_cloud(path, theirs, compressed=compressed)
         np.testing.assert_array_equal(raum.io.read(path).positions, POSITIONS)

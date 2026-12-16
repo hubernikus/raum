@@ -16,7 +16,21 @@ dynamic = ["version"]
 Repository = "https://github.com/hubernikus/raum"
 
 [dependency-groups]
-dev = ["numpy", "maturin>=1,<2", "pytest>=8", "ruff>=0.14", "ty>=0.0.1"]
+dev = [
+    "numpy",
+    "maturin>=1,<2",
+    "pytest>=8",
+    "ruff>=0.14",
+    "ty>=0.0.1",
+    # Reference libraries for the parity tests and python/benchmarks. open3d-cpu is the same
+    # package without CUDA (a quarter of the size) but has only x86_64 wheels.
+    "open3d-cpu==0.20.0; platform_machine == 'x86_64'",
+    "open3d==0.20.0; platform_machine != 'x86_64'",
+    "small-gicp==1.0.1",
+    "kiss-matcher==1.0.2; platform_machine == 'x86_64'",
+    "scipy==1.18.1",
+    "scikit-learn==1.10.0",
+]
 
 [tool.maturin]
 manifest-path = "crates/raum-py/Cargo.toml"
