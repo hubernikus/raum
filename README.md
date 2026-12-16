@@ -14,6 +14,7 @@ These modules exist; everything else is planned.
 - `spatial`: kd-tree search.
 - `features`: normals, curvature, covariances, normal orientation.
 - `filter`: voxel downsampling, outlier removal, cropping.
+- `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
 
 ## Python
 
@@ -33,6 +34,12 @@ batch = raum.PointCloud.from_clouds([cloud, cloud])  # batch.offsets == [0, 1000
 cloud.estimate_normals(knn=16)  # or radius=0.05, or both; also sets cloud.attribute("curvature")
 cloud.orient_normals_towards_camera_location([0.0, 0.0, 2.0])  # [B, 3] for one per cloud of a batch
 cloud.estimate_covariances(knn=20, plane_epsilon=1e-3)  # regularised for generalized ICP
+
+from raum.registration import icp, preprocess_points
+
+src, tgt = preprocess_points(pts, 0.05), preprocess_points(pts + 0.01, 0.05)  # downsampled, with features
+result = icp(src, tgt, max_correspondence_distance=0.1, method="gicp")  # or point_to_point, point_to_plane, vgicp
+result.transformation, result.fitness, result.inlier_rmse  # float64 [4, 4] maps the source onto the target
 ```
 
 Feature methods change the cloud in place, as in Open3D, and hold it exclusively while they run without the GIL.
