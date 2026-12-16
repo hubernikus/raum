@@ -550,7 +550,7 @@ fn evaluate_reports_fitness_and_rmse() {
     // Inclusive: the point at exactly 0.3 m (as f32) counts.
     assert_eq!(e.inliers, 2);
     assert!((e.fitness - 2.0 / 3.0).abs() < 1e-12);
-    assert!((e.inlier_rmse - ((0.01 + 0.09) / 2.0_f64).sqrt()).abs() < 1e-6);
+    assert!((e.inlier_rmse - f64::midpoint(0.01, 0.09).sqrt()).abs() < 1e-6);
     let moved = evaluate(&src, &tgt, &[Isometry3::translation(0.1, 0.0, 0.0)], 0.05).unwrap()[0];
     assert_eq!(moved.inliers, 1);
     assert!(moved.inlier_rmse < 1e-6);
