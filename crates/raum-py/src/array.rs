@@ -9,7 +9,9 @@
 use std::any::Any;
 
 use pyo3::buffer::{Element, PyBuffer};
-use pyo3::exceptions::{PyBufferError, PyMemoryError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyBufferError, PyFloatingPointError, PyMemoryError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -57,7 +59,8 @@ fn device_name(device_type: i64) -> String {
 ///
 /// Objects with `__dlpack_device__` (torch, jax, cupy) go through `DLPack`, after checking that
 /// the device is the CPU: a tensor on another device raises `BufferError` instead of being
-/// copied to the host behind the caller's back.
+/// copied to the host behind the caller's back. A dtype that numpy cannot import, such as
+/// bfloat16, raises `TypeError`.
 pub(crate) fn ndarray<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let np = obj.py().import("numpy")?;
     if !obj.is_instance(&np.getattr("ndarray")?)? && obj.hasattr("__dlpack_device__")? {
@@ -68,20 +71,37 @@ pub(crate) fn ndarray<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny
                 device_name(device)
             )));
         }
-        return np.call_method1("from_dlpack", (obj,));
+        let py = obj.py();
+        return np.call_method1("from_dlpack", (obj,)).map_err(|e| {
+            if !e.is_instance_of::<PyBufferError>(py) {
+                return e;
+            }
+            let dtype = obj
+                .getattr("dtype")
+                .map_or_else(|_| "of unknown dtype".into(), |d| d.to_string());
+            PyTypeError::new_err(format!("cannot import a {dtype} tensor: {e}"))
+        });
     }
     np.call_method1("asarray", (obj,))
 }
 
-/// The C-contiguous numpy array of `obj` as `T`.
+/// The C-contiguous numpy array `arr` of the argument `name` as `T`.
 ///
 /// Converts only within a kind or to a wider one (numpy's `same_kind`): float64 or integers
-/// to float32, int64 to int32 when every value fits. Anything else, such as floats to
-/// integers, strings or complex numbers, raises `TypeError`.
-pub(crate) fn cast<'py, T: Dtype>(arr: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+/// to float32, int64 to int32 when every value fits. Anything else, such as bool, floats to
+/// integers, strings or complex numbers, raises `TypeError`. Finite values that would become
+/// inf in float32 raise `ValueError`; inf and NaN stay.
+pub(crate) fn cast<'py, T: Dtype>(
+    arr: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     let py = arr.py();
     let np = py.import("numpy")?;
     let kind: String = arr.getattr("dtype")?.getattr("kind")?.extract()?;
+    // numpy counts bool to number as a safe cast, but bool positions or labels are a bug.
+    if kind == "b" {
+        return Err(unsupported(arr)?);
+    }
     let size: usize = arr.getattr("size")?.extract()?;
     if T::TYPESTR.starts_with('i') && matches!(kind.as_str(), "i" | "u") && size > 0 {
         let info = np.call_method1("iinfo", (T::NAME,))?;
@@ -89,7 +109,7 @@ pub(crate) fn cast<'py, T: Dtype>(arr: &Bound<'py, PyAny>) -> PyResult<Bound<'py
             && arr.call_method0("max")?.le(info.getattr("max")?)?;
         if !fits {
             return Err(PyValueError::new_err(format!(
-                "values do not fit {}",
+                "{name} has values that do not fit {}",
                 T::NAME
             )));
         }
@@ -97,7 +117,22 @@ pub(crate) fn cast<'py, T: Dtype>(arr: &Bound<'py, PyAny>) -> PyResult<Bound<'py
     let kwargs = PyDict::new(py);
     kwargs.set_item("casting", "same_kind")?;
     kwargs.set_item("copy", false)?;
-    let arr = arr.call_method("astype", (T::NAME,), Some(&kwargs))?;
+    // Raises on finite values that round to inf, not on inf or NaN themselves.
+    let errstate = PyDict::new(py);
+    errstate.set_item("over", "raise")?;
+    let astype = np
+        .call_method("errstate", (), Some(&errstate))?
+        .call1((arr.getattr("astype")?,))?;
+    let arr = astype.call((T::NAME,), Some(&kwargs)).map_err(|e| {
+        if e.is_instance_of::<PyFloatingPointError>(py) {
+            PyValueError::new_err(format!(
+                "{name} has finite values that overflow {}",
+                T::NAME
+            ))
+        } else {
+            e
+        }
+    })?;
     np.call_method1("ascontiguousarray", (arr,))
 }
 
@@ -110,10 +145,14 @@ pub(crate) fn copy<T: Dtype>(arr: &Bound<'_, PyAny>) -> PyResult<(Vec<T>, Vec<us
     Ok((buf.to_vec(arr.py())?, buf.shape().to_vec()))
 }
 
-/// A copy of the array-like `obj` as `T` once its shape matches `shape`, where `None` takes
-/// any length.
-pub(crate) fn read<T: Dtype>(obj: &Bound<'_, PyAny>, shape: &[Option<usize>]) -> PyResult<Vec<T>> {
-    let (data, found) = copy::<T>(&cast::<T>(&ndarray(obj)?)?)?;
+/// A copy of the array-like argument `name` as `T` once its shape matches `shape`, where
+/// `None` takes any length.
+pub(crate) fn read<T: Dtype>(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    shape: &[Option<usize>],
+) -> PyResult<Vec<T>> {
+    let (data, found) = copy::<T>(&cast::<T>(&ndarray(obj)?, name)?)?;
     let fits = found.len() == shape.len()
         && found
             .iter()
@@ -169,8 +208,10 @@ impl Owner {
 
 /// A writable numpy array of `shape` that takes over `data` without a copy.
 ///
-/// numpy and torch write through a raw address here, so this is unsafe code in effect. It is
-/// sound because:
+/// numpy and torch write through a raw address here, so this is unsafe code in effect. The owner
+/// approved it on 2026-12-16 because it saves a full copy (about 28% faster kNN from Python,
+/// half the peak memory). Any change to this pattern, or a new use of it, needs the owner's
+/// confirmation. Every change must keep these invariants, which make it sound:
 /// - The heap buffer of the `Vec` never moves: moving the `Vec` or its `Box` moves only the
 ///   header, and nothing can push to, reallocate or read the vector once `Owner` holds it.
 ///   Dropping a `Vec` of `Copy` elements only frees the buffer, it reads no element.

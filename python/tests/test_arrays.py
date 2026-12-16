@@ -211,3 +211,64 @@ def test_torch_round_trip() -> None:
     assert tidx[0].tolist() == [7, 1]
     t[:] = 0
     np.testing.assert_array_equal(pc.positions[1], [3.0, 4.0, 5.0])
+
+
+def test_float32_overflow_raises_naming_the_argument() -> None:
+    """Finite values that round to inf in float32 raise; inf and NaN pass through."""
+    f32_max = float(np.finfo(np.float32).max)
+    first_inf = f32_max + 2.0**103  # half an ulp above the largest float32 rounds to inf
+    pc = raum.PointCloud(np.zeros((1, 3)))
+    for bad in [1e39, -1e39, first_inf]:
+        row = np.array([[bad, 0.0, 0.0]])
+        with pytest.raises(ValueError, match=r"positions .* overflow float32"):
+            raum.PointCloud(row)
+        with pytest.raises(ValueError, match="normals"):
+            pc.normals = row
+        with pytest.raises(ValueError, match="score"):
+            pc.set_attribute("score", row.astype(np.longdouble))
+    largest = np.nextafter(first_inf, 0.0)
+    special = np.array([[np.inf, -np.inf, np.nan], [largest, 0.0, 0.0]])
+    out = raum.PointCloud(special).positions
+    np.testing.assert_array_equal(out[0], special[0])
+    assert out[1, 0] == f32_max
+    assert pc.attributes == {}
+
+
+def test_bool_arrays_raise_type_error() -> None:
+    """Bool is never read as a number, whatever the argument."""
+    flags = np.zeros((2, 3), dtype=bool)
+    pc = raum.PointCloud(np.zeros((2, 3)))
+    for call in [
+        lambda: raum.PointCloud(flags),
+        lambda: raum.PointCloud(np.zeros((2, 3)), normals=flags),
+        lambda: raum.PointCloud(np.zeros((2, 3)), colors=flags),
+        lambda: raum.PointCloud(np.zeros((2, 3)), covariances=np.zeros((2, 3, 3), dtype=bool)),
+        lambda: raum.PointCloud(np.zeros((2, 3)), labels=[True, False]),
+        lambda: raum.PointCloud.batched(np.zeros((2, 3)), np.array([False, True])),
+        lambda: pc.set_attribute("mask", flags[:, 0]),
+        lambda: pc.transform(np.eye(4, dtype=bool)),
+        lambda: raum.KdTree(flags),
+        lambda: raum.KdTree(pc).knn(flags, 1),
+    ]:
+        with pytest.raises(TypeError, match="bool"):
+            call()
+
+
+def test_dlpack_dtypes_numpy_lacks_raise_type_error() -> None:
+    """A bfloat16 tensor raises TypeError naming its dtype, not BufferError."""
+    torch = pytest.importorskip("torch")
+    t = torch.zeros(2, 3, dtype=torch.bfloat16)
+    pc = raum.PointCloud(np.zeros((2, 3)))
+    for call in [lambda: raum.PointCloud(t), lambda: pc.set_attribute("x", t)]:
+        with pytest.raises(TypeError, match="bfloat16"):
+            call()
+    with pytest.raises(TypeError, match="bool"):
+        raum.PointCloud(torch.zeros(2, 3, dtype=torch.bool))
+
+
+def test_large_integers_are_not_float32_overflow() -> None:
+    """Integers near the int64 and uint64 limits are finite in float32 and convert."""
+    for big in [np.array([[2**63 - 1, 0, 0]]), np.array([[2**64 - 1, 0, 0]], dtype=np.uint64)]:
+        out = raum.PointCloud(big).positions
+        assert np.isfinite(out).all()
+        assert out[0, 0] == np.float32(big[0, 0])
