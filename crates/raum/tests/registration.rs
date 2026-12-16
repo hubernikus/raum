@@ -799,3 +799,38 @@ fn levenberg_marquardt_descends_the_robust_loss() {
     assert!(r.pose.rotation.angle() < 1e-9);
     assert!(r.error < 1e-12);
 }
+
+/// A NaN normal or covariance in the target drops only its own correspondence: every method
+/// still recovers the transform.
+#[test]
+fn non_finite_target_features_drop_their_correspondence() {
+    let mut rng = Rng(100);
+    let points = box_points(&mut rng, 2000, [1.0, 0.7, 0.4]);
+    let source = with_features(cloud(&points, &Isometry3::identity(), 0.0, &mut rng));
+    let mut target = with_features(cloud(&points, &truth(), 0.0, &mut rng));
+    for (name, width) in [(PointCloud::NORMALS, 3), (PointCloud::COVARIANCES, 9)] {
+        let Some(raum::Attribute::F32(b)) = target.attribute(name) else {
+            panic!("{name}")
+        };
+        let shape = b.shape().to_vec();
+        let mut data = b.as_slice().unwrap().to_vec();
+        for i in (0..2000).step_by(97) {
+            data[i * width] = f32::NAN;
+        }
+        let poisoned = raum::Buffer::new(data, shape).unwrap();
+        target.set_attribute(name, raum::Attribute::F32(poisoned)).unwrap();
+    }
+    for (method, optimizer) in methods() {
+        let r = run(&source, &target, &settings(method, optimizer));
+        let (rot, trans) = errors(&r, &truth());
+        let tol = if matches!(method, Method::Vgicp { .. }) {
+            (0.5, 0.01)
+        } else {
+            (1e-3, 1e-5)
+        };
+        assert!(
+            rot < tol.0 && trans < tol.1,
+            "{method:?} {optimizer:?}: {rot}° {trans} m"
+        );
+    }
+}

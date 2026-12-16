@@ -738,23 +738,24 @@ impl<'a> Problem<'a> {
     }
 
     /// The information matrix of the correspondence of source `i` to target `j` under the
-    /// rotation `r`, `None` when the combined covariance is singular.
+    /// rotation `r`, `None` when the combined covariance is singular or an input not finite, so
+    /// that one bad normal or covariance drops its correspondence instead of the whole step.
     fn omega(&self, i: usize, j: u32, r: &Matrix3<f64>) -> Option<Matrix3<f64>> {
         let rotated = |c: &[f32; 9]| r * cov64(c) * r.transpose();
-        let combined = match (&self.tgt, self.settings.method) {
+        let omega = match (&self.tgt, self.settings.method) {
             (_, Method::PointToPoint) => return Some(Matrix3::identity()),
             (Target::Points { view, .. }, Method::PointToPlane) => {
                 let n = f64s(&view.normals?[j as usize]);
-                return Some(n * n.transpose());
+                n * n.transpose()
             }
             (Target::Points { view, .. }, _) => {
-                cov64(&view.covs?[j as usize]) + rotated(&self.src.covs?[i])
+                (cov64(&view.covs?[j as usize]) + rotated(&self.src.covs?[i])).try_inverse()?
             }
-            (Target::Voxels { covs, .. }, _) => covs[j as usize] + rotated(&self.src.covs?[i]),
+            (Target::Voxels { covs, .. }, _) => {
+                (covs[j as usize] + rotated(&self.src.covs?[i])).try_inverse()?
+            }
         };
-        combined
-            .try_inverse()
-            .filter(|m| m.iter().all(|v| v.is_finite()))
+        Some(omega).filter(|m| m.iter().all(|v| v.is_finite()))
     }
 
     fn weight(&self, m: f64) -> f64 {
