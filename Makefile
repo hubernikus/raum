@@ -5,7 +5,7 @@ PYTHON ?= 1
 MATURIN_TARGET := CARGO_TARGET_DIR=target/maturin
 NO_PY := $(if $(filter 0,$(PYTHON)),--exclude raum-py,)
 
-.PHONY: build wheel fmt lint test ci
+.PHONY: build wheel fmt lint test ci hooks
 
 build:
 	cargo build --workspace --all-targets --all-features $(NO_PY)
@@ -38,4 +38,13 @@ ifneq ($(PYTHON),0)
 	$(MATURIN_TARGET) pytest
 endif
 
+# Warnings fail every build of the gate, tests and doctests included.
+# Non-incremental builds of the workspace crates can be served from sccache.
+ci: export RUSTFLAGS := -D warnings
+ci: export RUSTDOCFLAGS := -D warnings
+ci: export CARGO_INCREMENTAL := 0
 ci: lint test
+
+# On the host, not in the container: the pre-push hook runs this gate on every pushed commit.
+hooks:
+	git config core.hooksPath .githooks

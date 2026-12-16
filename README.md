@@ -34,6 +34,9 @@ Getters such as `cloud.positions` return independent copies.
 
 `./dev.sh make ci` lints and tests the Rust crate and the Python package in the dev container (needs Docker).
 
+`make hooks` (on the host) enables a pre-push hook that runs the same gate on every pushed commit.
+Skip it with `git push --no-verify` or `RAUM_SKIP_PRE_PUSH=1 git push`.
+
 ## License
 
 Licensed under either of

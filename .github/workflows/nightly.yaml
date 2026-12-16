@@ -1,0 +1,20 @@
+name: nightly
+# The full CI gate, never skipped after a pre-push pass, every release build without
+# publishing, and the advisory database check, on main.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+      statuses: read
+    with:
+      advisories: true
+  build:
+    uses: ./.github/workflows/build.yaml
+    permissions:
+      contents: read

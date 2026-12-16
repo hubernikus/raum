@@ -12,7 +12,7 @@ import raum
 
 def address(a: np.ndarray) -> int:
     """Return the address of the first element."""
-    return a.__array_interface__["data"][0]
+    return int(a.__array_interface__["data"][0])
 
 
 def owner_address(a: np.ndarray) -> int:

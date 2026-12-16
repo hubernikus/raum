@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Runs the CI gate (./dev.sh make ci) on every commit pushed to a branch, in a clean export
+# of that commit, and blocks the push if it fails. Enable once per clone: make hooks.
+# Skip with `git push --no-verify` or RAUM_SKIP_PRE_PUSH=1; remote CI then runs in full.
+# After a pass, a detached job waits until the commit is on GitHub and gives it the commit
+# status "pre-push", which lets remote CI skip its heavy job for exactly that commit.
+set -euo pipefail
+if [ "${RAUM_SKIP_PRE_PUSH:-0}" = 1 ]; then
+    echo "pre-push: skipped (RAUM_SKIP_PRE_PUSH=1), remote CI runs in full" >&2
+    exit 0
+fi
+shas=()
+while read -r _ sha ref _; do
+    # Deletions need no gate, and tags are built by the release workflow.
+    [[ $sha =~ ^0+$ || $ref != refs/heads/* ]] && continue
+    [[ " ${shas[*]} " == *" $sha "* ]] || shas+=("$sha")
+done
+[ ${#shas[@]} -gt 0 ] || exit 0
+
+# Kept between pushes so target/ stays warm; everything else is replaced by the commit.
+dir=$(git rev-parse --show-toplevel)/target/pre-push
+for sha in "${shas[@]}"; do
+    echo "pre-push: ./dev.sh make ci on $sha" >&2
+    mkdir -p "$dir"
+    find "$dir" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+    # -m gives fresh mtimes, so cargo never reuses an older commit's build for this one.
+    git archive "$sha" | tar -x -m -C "$dir"
+    # The full gate whatever the pusher's environment: PYTHON=0 would drop the Python checks
+    # and RAUM_SKIP_IMAGE_BUILD=1 would test with another commit's image.
+    if ! PYTHON=1 RAUM_SKIP_IMAGE_BUILD=0 "$dir/dev.sh" make ci </dev/null >&2; then
+        echo "pre-push: make ci failed on $sha (git push --no-verify skips the gate)" >&2
+        exit 1
+    fi
+done
+
+# owner/name from https://, ssh:// and scp-like URLs, host aliases included.
+url=${2%/}
+url=${url%.git}
+owner=${url%[:/]*}
+owner=${owner##*[:/]}
+repo=$owner/${url##*[:/]}
+if ! GH_TOKEN=$(gh auth token -u "$owner" 2>/dev/null); then
+    echo "pre-push: passed; no GitHub token for $owner, so remote CI runs in full" >&2
+    exit 0
+fi
+export GH_TOKEN
+log=$(git rev-parse --git-dir)/pre-push.log
+# The commits reach GitHub only after this hook returns; timeout bounds a stalled gh call.
+nohup setsid timeout 1h bash -c '
+    repo=$1; shift
+    for sha; do
+        for _ in $(seq 120); do
+            if gh api "repos/$repo/commits/$sha" --silent 2>/dev/null; then
+                gh api -X POST "repos/$repo/statuses/$sha" --silent -f state=success \
+                    -f context=pre-push -f description="./dev.sh make ci passed locally" \
+                    && echo "$(date -Is) $repo $sha marked"
+                continue 2
+            fi
+            sleep 5
+        done
+        echo "$(date -Is) $repo $sha not on GitHub after 10 min, not marked"
+    done' _ "$repo" "${shas[@]}" >>"$log" 2>&1 </dev/null &
+echo "pre-push: passed; marking ${shas[*]} on $repo once pushed (log: $log)" >&2

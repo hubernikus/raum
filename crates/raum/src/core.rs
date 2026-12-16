@@ -718,7 +718,7 @@ mod tests {
         scaled[(2, 2)] *= 2.0;
         let mut nan = m;
         nan[(1, 3)] = f32::NAN;
-        let mirror = Matrix4::new_nonuniform_scaling(&nalgebra::Vector3::new(-1.0, 1.0, 1.0));
+        let mirror = Matrix4::new_nonuniform_scaling(&Vector3::new(-1.0, 1.0, 1.0));
         for bad in [bottom, scaled, nan, mirror] {
             assert!(
                 matches!(transform_from_matrix(&bad), Err(Error::Transform(_))),
