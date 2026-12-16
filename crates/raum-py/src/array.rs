@@ -28,6 +28,11 @@ impl Dtype for f32 {
     const TYPESTR: &'static str = "f4";
 }
 
+impl Dtype for f64 {
+    const NAME: &'static str = "float64";
+    const TYPESTR: &'static str = "f8";
+}
+
 impl Dtype for i32 {
     const NAME: &'static str = "int32";
     const TYPESTR: &'static str = "i4";

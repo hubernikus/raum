@@ -2,7 +2,6 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 use raum::nalgebra::Matrix4;
 use raum::registration::{self, Kernel, Method, Optimizer, Registration, Settings, VoxelNeighbors};
 use raum::{Transform, transform_from_matrix};
@@ -15,11 +14,35 @@ use crate::{PointCloud, array, py_err};
 #[derive(Debug)]
 struct RegistrationResult(Registration);
 
-/// A float64 numpy array of `shape` from row-major `data`.
-fn f64_array<'py>(py: Python<'py>, data: &[f64], shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
-    py.import("numpy")?
-        .call_method1("array", (data.to_vec(),))?
-        .call_method1("reshape", (PyTuple::new(py, shape)?,))
+/// A number argument under the rules of [`array::scalar`], as every binding takes numbers: a
+/// bool raises `TypeError`, which pyo3 prefixes with the argument name.
+#[derive(Debug, Clone, Copy)]
+struct Num<T>(T);
+
+impl<'py, T: array::Dtype> FromPyObject<'_, 'py> for Num<T> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        array::scalar(&obj, "the number").map(Self)
+    }
+}
+
+/// `v` as f32, raising `ValueError` when a finite `v` overflows float32.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "overflow is checked; the rest rounds as float32 storage does"
+)]
+fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
+    let out = v as f32;
+    if v.is_finite() && !out.is_finite() {
+        return Err(PyValueError::new_err(format!("{name} overflows float32")));
+    }
+    Ok(out)
+}
+
+/// `v` as a count, raising `ValueError` when it is negative.
+fn count_arg(Num(v): Num<i64>, name: &str) -> PyResult<usize> {
+    usize::try_from(v).map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
 }
 
 #[pymethods]
@@ -28,7 +51,7 @@ impl RegistrationResult {
     #[getter]
     fn transformation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let m = self.0.pose.to_homogeneous().transpose();
-        f64_array(py, m.as_slice(), &[4, 4])
+        array::copy_out(py, m.as_slice(), &[4, 4])
     }
 
     /// Whether a convergence criterion held before `max_iterations`.
@@ -71,21 +94,21 @@ impl RegistrationResult {
     /// as `small_gicp`'s `H`.
     #[getter]
     fn information<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        f64_array(py, self.0.information.transpose().as_slice(), &[6, 6])
+        array::copy_out(py, self.0.information.transpose().as_slice(), &[6, 6])
     }
 
     /// The ascending float64 eigenvalues of the rotation information with the translation
     /// free; one near zero relative to the others marks an unconstrained rotation.
     #[getter]
     fn rotation_eigenvalues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        f64_array(py, self.0.rotation_eigenvalues.as_slice(), &[3])
+        array::copy_out(py, self.0.rotation_eigenvalues.as_slice(), &[3])
     }
 
     /// The ascending float64 eigenvalues of the translation block of `H`; one near zero
     /// relative to the others marks a direction of free sliding.
     #[getter]
     fn translation_eigenvalues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        f64_array(py, self.0.translation_eigenvalues.as_slice(), &[3])
+        array::copy_out(py, self.0.translation_eigenvalues.as_slice(), &[3])
     }
 
     fn __repr__(&self) -> String {
@@ -134,18 +157,22 @@ fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Tr
 )]
 fn settings(
     method: &str,
-    max_correspondence_distance: f32,
-    max_iterations: usize,
+    max_correspondence_distance: Num<f64>,
+    max_iterations: Num<i64>,
     optimizer: &str,
     kernel: Option<&str>,
-    kernel_scale: f64,
-    rotation_epsilon: f64,
-    translation_epsilon: f64,
-    relative_fitness: f64,
-    relative_rmse: f64,
-    voxel_size: f32,
-    voxel_neighbors: usize,
+    Num(kernel_scale): Num<f64>,
+    Num(rotation_epsilon): Num<f64>,
+    Num(translation_epsilon): Num<f64>,
+    Num(relative_fitness): Num<f64>,
+    Num(relative_rmse): Num<f64>,
+    voxel_size: Num<f64>,
+    Num(voxel_neighbors): Num<i64>,
 ) -> PyResult<Settings> {
+    let max_correspondence_distance =
+        f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
+    let max_iterations = count_arg(max_iterations, "max_iterations")?;
+    let voxel_size = f32_arg(voxel_size, "voxel_size")?;
     let neighbors = match voxel_neighbors {
         1 => VoxelNeighbors::Center,
         7 => VoxelNeighbors::Faces,
@@ -246,9 +273,10 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(signature = (
     source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
-    max_iterations = 30, optimizer = "gauss_newton", kernel = None, kernel_scale = 1.0,
-    rotation_epsilon = 0.1_f64.to_radians(), translation_epsilon = 1e-3, relative_fitness = 1e-6,
-    relative_rmse = 1e-6, voxel_size = 1.0, voxel_neighbors = 1
+    max_iterations = Num(30), optimizer = "gauss_newton", kernel = None,
+    kernel_scale = Num(1.0), rotation_epsilon = Num(0.1_f64.to_radians()),
+    translation_epsilon = Num(1e-3), relative_fitness = Num(1e-6), relative_rmse = Num(1e-6),
+    voxel_size = Num(1.0), voxel_neighbors = Num(1)
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -258,19 +286,19 @@ fn icp(
     py: Python<'_>,
     source: &PointCloud,
     target: &PointCloud,
-    max_correspondence_distance: f32,
+    max_correspondence_distance: Num<f64>,
     method: &str,
     init: Option<&Bound<'_, PyAny>>,
-    max_iterations: usize,
+    max_iterations: Num<i64>,
     optimizer: &str,
     kernel: Option<&str>,
-    kernel_scale: f64,
-    rotation_epsilon: f64,
-    translation_epsilon: f64,
-    relative_fitness: f64,
-    relative_rmse: f64,
-    voxel_size: f32,
-    voxel_neighbors: usize,
+    kernel_scale: Num<f64>,
+    rotation_epsilon: Num<f64>,
+    translation_epsilon: Num<f64>,
+    relative_fitness: Num<f64>,
+    relative_rmse: Num<f64>,
+    voxel_size: Num<f64>,
+    voxel_neighbors: Num<i64>,
 ) -> PyResult<RegistrationResult> {
     single(source, "source")?;
     single(target, "target")?;
@@ -299,9 +327,10 @@ fn icp(
 #[pyfunction]
 #[pyo3(signature = (
     source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
-    max_iterations = 30, optimizer = "gauss_newton", kernel = None, kernel_scale = 1.0,
-    rotation_epsilon = 0.1_f64.to_radians(), translation_epsilon = 1e-3, relative_fitness = 1e-6,
-    relative_rmse = 1e-6, voxel_size = 1.0, voxel_neighbors = 1
+    max_iterations = Num(30), optimizer = "gauss_newton", kernel = None,
+    kernel_scale = Num(1.0), rotation_epsilon = Num(0.1_f64.to_radians()),
+    translation_epsilon = Num(1e-3), relative_fitness = Num(1e-6), relative_rmse = Num(1e-6),
+    voxel_size = Num(1.0), voxel_neighbors = Num(1)
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -311,19 +340,19 @@ fn icp_batch(
     py: Python<'_>,
     source: &PointCloud,
     target: &PointCloud,
-    max_correspondence_distance: f32,
+    max_correspondence_distance: Num<f64>,
     method: &str,
     init: Option<&Bound<'_, PyAny>>,
-    max_iterations: usize,
+    max_iterations: Num<i64>,
     optimizer: &str,
     kernel: Option<&str>,
-    kernel_scale: f64,
-    rotation_epsilon: f64,
-    translation_epsilon: f64,
-    relative_fitness: f64,
-    relative_rmse: f64,
-    voxel_size: f32,
-    voxel_neighbors: usize,
+    kernel_scale: Num<f64>,
+    rotation_epsilon: Num<f64>,
+    translation_epsilon: Num<f64>,
+    relative_fitness: Num<f64>,
+    relative_rmse: Num<f64>,
+    voxel_size: Num<f64>,
+    voxel_neighbors: Num<i64>,
 ) -> PyResult<Vec<RegistrationResult>> {
     let s = settings(
         method,
@@ -355,15 +384,16 @@ fn evaluate_registration(
     py: Python<'_>,
     source: &PointCloud,
     target: &PointCloud,
-    max_correspondence_distance: f32,
+    max_correspondence_distance: Num<f64>,
     transformation: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(f64, f64)> {
+    let max_dist = f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
     single(source, "source")?;
     single(target, "target")?;
     let tf = transforms(transformation, false)?;
     let (source, target) = (&source.0, &target.0);
     let e = py
-        .detach(|| registration::evaluate(source, target, &tf, max_correspondence_distance))
+        .detach(|| registration::evaluate(source, target, &tf, max_dist))
         .map_err(|e| py_err(&e))?;
     Ok((e[0].fitness, e[0].inlier_rmse))
 }
@@ -373,13 +403,14 @@ fn evaluate_registration(
 /// `knn` nearest neighbours, ready for every `icp` method. Takes a `PointCloud` or `[N, 3]`
 /// positions. Runs without the GIL.
 #[pyfunction]
-#[pyo3(signature = (cloud, voxel_size, *, knn = 10))]
+#[pyo3(signature = (cloud, voxel_size, *, knn = Num(10)))]
 fn preprocess_points(
     py: Python<'_>,
     cloud: &Bound<'_, PyAny>,
-    voxel_size: f32,
-    knn: usize,
+    voxel_size: Num<f64>,
+    knn: Num<i64>,
 ) -> PyResult<PointCloud> {
+    let (voxel_size, knn) = (f32_arg(voxel_size, "voxel_size")?, count_arg(knn, "knn")?);
     let out = if let Ok(c) = cloud.cast::<PointCloud>() {
         let c = &c.try_borrow()?.0;
         py.detach(|| registration::preprocess(c, voxel_size, knn))

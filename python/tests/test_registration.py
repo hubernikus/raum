@@ -133,6 +133,14 @@ def test_bad_input_raises(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None
             icp(src, tgt, max_correspondence_distance=0.5, **kwargs)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="normals"):
         icp(src, bare, max_correspondence_distance=0.5, method="point_to_plane")
+    with pytest.raises(ValueError, match="max_iterations must not be negative"):
+        icp(src, tgt, max_correspondence_distance=0.5, max_iterations=-1)
+    with pytest.raises(ValueError, match="max_correspondence_distance overflows float32"):
+        evaluate_registration(src, tgt, 1e40)
+    with pytest.raises(TypeError, match="bool"):
+        icp(src, tgt, max_correspondence_distance=True)
+    with pytest.raises(TypeError, match="bool"):
+        preprocess_points(src, 0.1, knn=True)
 
 
 def test_preprocess_points() -> None:
