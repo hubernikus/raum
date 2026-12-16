@@ -1,9 +1,11 @@
 name: release
 # Builds the wheels, the sdist and the crate on a v* tag, then publishes them to PyPI and
 # crates.io with trusted publishing from the release environment.
+# The nightly workflow calls it to build everything; the publish jobs run only on a pushed v* tag.
 on:
   push:
     tags: ["v*"]
+  workflow_call:
 permissions: {}
 env:
   MATURIN_VERSION: v1.16.0
@@ -33,7 +35,8 @@ jobs:
           rust=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile)
           echo "version $version, rust $rust"
           [ -n "$rust" ] || { echo "::error::no RUST_VERSION in Dockerfile"; exit 1; }
-          [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG does not match the version $version"; exit 1; }
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$TAG" = "v$version" ] \
+            || { echo "::error::tag $TAG does not match the version $version"; exit 1; }
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
   # abi3: one wheel per platform covers every supported Python.
@@ -129,6 +132,7 @@ jobs:
 
   pypi:
     needs: [wheels, sdist, crate]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -145,6 +149,7 @@ jobs:
 
   crates-io:
     needs: [version, wheels, sdist, crate]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: release
