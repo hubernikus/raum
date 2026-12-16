@@ -28,6 +28,8 @@ SOR_K, SOR_STD = 10, 0.5
 RADIUS_MIN, RADIUS = 4, 0.15
 BOX_MIN, BOX_MAX = [0.2, 0.1, 0.3], [0.8, 0.9, 0.7]
 OBB_CENTER, OBB_AXIS_ANGLE, OBB_EXTENT = [0.5, 0.5, 0.5], [0.3, -0.5, 0.8], [0.6, 0.4, 0.8]
+# Inputs must stay this far from every decision boundary, where f32 and f64 rounding differ.
+MARGIN, OBB_MARGIN = 1e-6, 1e-4
 
 
 class Rng:
@@ -50,6 +52,13 @@ class Rng:
         return np.array(
             [[lo + scale * self.unit() for _ in range(width)] for _ in range(n)], np.float32
         ).astype(np.float64)
+
+
+def check_clear(gaps: np.ndarray, margin: float, what: str) -> None:
+    """Fail when a gap to a decision boundary is within `margin`."""
+    if np.abs(gaps).min() <= margin:
+        msg = f"{what} lies within {margin} of its decision boundary"
+        raise ValueError(msg)
 
 
 def voxel_inputs() -> tuple[np.ndarray, ...]:
@@ -91,7 +100,9 @@ def voxel_fixture() -> bytes:
         ]
     )
     sg = small_gicp.voxelgrid_sampling(points, VOXEL).points()[:, :3]
-    assert len(sg) == m
+    if len(sg) != m:
+        msg = f"Open3D has {m} voxels, small_gicp {len(sg)}"
+        raise ValueError(msg)
     return o3d_rows.astype("<f4").tobytes() + sg.astype("<f4").tobytes()
 
 
@@ -100,17 +111,17 @@ def masks_fixture() -> bytes:
     points = outlier_inputs()
     pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
     dist = np.linalg.norm(points[:, None] - points[None], axis=2)
-    assert np.abs(dist - RADIUS).min() > 1e-6
+    check_clear(dist - RADIUS, MARGIN, "a distance")
 
     mean = np.sort(dist, axis=1)[:, :SOR_K].mean(axis=1)
     threshold = mean.mean() + SOR_STD * mean.std(ddof=1)
-    assert np.abs(mean - threshold).min() > 1e-6
+    check_clear(mean - threshold, MARGIN, "a mean distance")
 
     rotation = o3d.geometry.get_rotation_matrix_from_axis_angle(OBB_AXIS_ANGLE)
     local = np.abs((points - OBB_CENTER) @ rotation) - np.array(OBB_EXTENT) / 2
-    assert np.abs(local).min() > 1e-4
-    assert np.abs(points - BOX_MIN).min() > 1e-6
-    assert np.abs(points - BOX_MAX).min() > 1e-6
+    check_clear(local, OBB_MARGIN, "a point")
+    check_clear(points - BOX_MIN, MARGIN, "a point")
+    check_clear(points - BOX_MAX, MARGIN, "a point")
 
     aabb = o3d.geometry.AxisAlignedBoundingBox(BOX_MIN, BOX_MAX)
     obb = o3d.geometry.OrientedBoundingBox(OBB_CENTER, rotation, OBB_EXTENT)
