@@ -12,6 +12,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 - Adding new tests needs no permission.
 - Every new Rust function gets a unit test in its module or an integration test in `crates/raum/tests/`.
 - Every new Python binding gets a test in `python/tests/` and a signature in `python/raum/_raum.pyi`.
+  `python/tests/test_stubs.py` fails when the stub and the compiled module disagree.
 - Parity tests against a reference are authoritative on Linux x86_64 in the dev container.
   Other platforms may differ in rounding and tie order; that is no reason to skip or loosen a parity test.
 
@@ -20,11 +21,25 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 - `PYTHON=0 ./dev.sh make <target>` skips the Python bindings.
 - `Dockerfile` is the only image, used for development and CI.
 - Python tools are listed in the `dev` group of `pyproject.toml`.
+- Compiled crates are cached by sccache on the `raum-sccache` Docker volume, shared by every worktree and container.
+
+## Pre-push hook
+- Enable it once per clone, on the host: `make hooks` (sets `core.hooksPath` to `.githooks`).
+- `git push` then runs `./dev.sh make ci` on a clean export of every pushed branch commit, in `target/pre-push`, and blocks the push if it fails.
+  Tags and branch deletions are not checked.
+- Skip it with `git push --no-verify` or `RAUM_SKIP_PRE_PUSH=1 git push`; remote CI then runs in full.
+- After a pass, the hook gives the commit the GitHub status `pre-push` once the push has landed, and remote CI skips its `ci` job for exactly that commit.
+  A pull request whose head is behind main still runs the `ci` job, since it tests the merge.
+  Without a `gh` token for the repository owner, nothing is posted and remote CI runs in full.
+- `TRUST_PRE_PUSH: false` in `.github/workflows/ci.yaml` turns the skip off.
+- The nightly workflow runs the full gate, every release build without publishing and `cargo deny check advisories` on main; it never skips.
 
 ## Linting
-- `make lint` must pass: rustfmt, clippy pedantic with `-D warnings`, rustdoc, cargo-deny, ruff (all rules), ty.
+- `make lint` must pass: rustfmt, clippy pedantic with `-D warnings`, rustdoc, cargo-deny, ruff (all rules), ty (all rules as errors).
+- `make ci` builds everything, tests included, with `RUSTFLAGS=-D warnings`.
 - Fix lints instead of silencing them.
-- An `#[allow]` or `# noqa` needs a comment stating why.
+- Silence a Rust lint only with `#[expect(lint, reason = "...")]`; `#[allow]` is denied.
+  A `# noqa` needs a comment stating why.
 
 ## Code
 - f32 for storage and API.

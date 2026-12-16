@@ -1,0 +1,132 @@
+name: build
+# Builds the wheels, the sdist and the crate. release.yaml publishes what it builds; nightly.yaml
+# calls it too, and holds no publishing permission, so nothing it builds can be published.
+on:
+  workflow_call:
+    outputs:
+      rust:
+        description: The Rust version from the Dockerfile.
+        value: ${{ jobs.version.outputs.rust }}
+permissions: {}
+env:
+  MATURIN_VERSION: v1.16.0
+  SMOKE_TEST: |
+    import numpy as np
+    import raum
+    pc = raum.PointCloud(np.zeros((2, 3), dtype=np.float32))
+    pc.transform(np.eye(4))
+    assert len(pc) == 2 and pc.positions.shape == (2, 3)
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.read.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        name: Read the versions and check the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          rust=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile)
+          echo "version $version, rust $rust"
+          [ -n "$rust" ] || { echo "::error::no RUST_VERSION in Dockerfile"; exit 1; }
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$TAG" = "v$version" ] \
+            || { echo "::error::tag $TAG does not match the version $version"; exit 1; }
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
+  # abi3: one wheel per platform covers every supported Python.
+  wheels:
+    needs: version
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: auto }
+          - { os: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
+          # The deployment targets are rustc's minimums for these targets.
+          - { os: macos-15-intel, target: x86_64-apple-darwin, macos: "10.12" }
+          - { os: macos-latest, target: aarch64-apple-darwin, macos: "11.0" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ needs.version.outputs.rust }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist
+      - name: Smoke test
+        shell: bash
+        # numpy comes from the index; raum only from the built wheel.
+        run: |
+          python -m pip install numpy
+          python -m pip install --no-index --find-links dist raum
+          python -c "$SMOKE_TEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: sdist
+          args: --out dist
+      # Building from the sdist proves it is complete.
+      - name: Build and smoke test the sdist
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.version.outputs.rust }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          python -m pip install dist/*.tar.gz
+          python -c "$SMOKE_TEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # Packaging builds the crate from the packaged sources before anything is published.
+  crate:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.version.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo package --locked -p raum
