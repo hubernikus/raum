@@ -6,7 +6,8 @@
 //! # Invalid neighbourhoods
 //! A neighbourhood with fewer than 3 points, or whose points all coincide, defines no
 //! surface. Its point gets the identity covariance (1 m² in every direction: no information,
-//! as in `Open3D` and `small_gicp`), the normal `[0, 0, 0]` (which contributes nothing to a
+//! as in `Open3D`; `small_gicp` already gives it below 5 points and regularises coincident
+//! points instead), the normal `[0, 0, 0]` (which contributes nothing to a
 //! point-to-plane residual and is skipped by the orientation functions) and the curvature NaN
 //! (which fails every threshold comparison). A point with a NaN or infinite coordinate finds
 //! no neighbours, so it is invalid too, and it is never anyone's neighbour.
@@ -220,6 +221,11 @@ pub fn orient_normals_towards_direction(cloud: &mut PointCloud, direction: [f32;
 /// first flipped to a non-negative z, so closed surfaces end up with outward normals.
 /// Points with the normal `[0, 0, 0]` are left out. The result does not depend on the number
 /// of threads.
+///
+/// `Open3D`'s `orient_normals_consistent_tangent_plane` also adds the Euclidean minimum
+/// spanning tree of a Delaunay tetrahedralisation to the graph, so its graph is always
+/// connected and it propagates from a single seed (the lowest point, oriented to negative z).
+/// Here, components that no `k`-nearest-neighbour edge joins are oriented independently.
 ///
 /// # Errors
 /// [`Error::Value`] when the cloud has no normals or `k` is 0.
