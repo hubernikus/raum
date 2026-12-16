@@ -29,6 +29,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
   Tags and branch deletions are not checked.
 - Skip it with `git push --no-verify` or `RAUM_SKIP_PRE_PUSH=1 git push`; remote CI then runs in full.
 - After a pass, the hook gives the commit the GitHub status `pre-push` once the push has landed, and remote CI skips its `ci` job for exactly that commit.
+  A pull request whose head is behind main still runs the `ci` job, since it tests the merge.
   Without a `gh` token for the repository owner, nothing is posted and remote CI runs in full.
 - `TRUST_PRE_PUSH: false` in `.github/workflows/ci.yaml` turns the skip off.
 - The nightly workflow runs the full gate, every release build without publishing and `cargo deny check advisories` on main; it never skips.
