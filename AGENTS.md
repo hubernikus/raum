@@ -1,0 +1,55 @@
+# raum
+
+Robust Algorithms for Understanding and Modelling of 3D space.
+Core crate `crates/raum`, Python bindings `crates/raum-py` (PyO3, maturin) exposed as the `raum` package in `python/`.
+raum is a redesign, not a port: design the API and algorithms for raum, do not translate a reference function by function.
+Reference implementations (Open3D, PCL, small_gicp and the others in the plan) are benchmarks and parity targets.
+
+## Tests
+- Running tests is always allowed: `./dev.sh make test`.
+- Never change or delete an existing test without explicit permission from the user.
+- A failing test means the code is wrong until the user says otherwise; fix the code, not the test.
+- Adding new tests needs no permission.
+- Every new Rust function gets a unit test in its module or an integration test in `crates/raum/tests/`.
+- Every new Python binding gets a test in `python/tests/` and a signature in `python/raum/_raum.pyi`.
+- Parity tests against a reference are authoritative on Linux x86_64 in the dev container.
+  Other platforms may differ in rounding and tie order; that is no reason to skip or loosen a parity test.
+
+## Environment
+- Run everything in the dev container: `./dev.sh make <target>`, or `./dev.sh` for a shell.
+- `PYTHON=0 ./dev.sh make <target>` skips the Python bindings.
+- `Dockerfile` is the only image, used for development and CI.
+- Python tools are listed in the `dev` group of `pyproject.toml`.
+
+## Linting
+- `make lint` must pass: rustfmt, clippy pedantic with `-D warnings`, rustdoc, cargo-deny, ruff (all rules), ty.
+- Fix lints instead of silencing them.
+- An `#[allow]` or `# noqa` needs a comment stating why.
+
+## Code
+- f32 for storage and API.
+  f64 only inside sensitive kernels (GJK/EPA simplex, ICP and covariance accumulation, pose chaining).
+- Lengths are metres; make other units explicit in names (`_deg`, `_mm`).
+- New modules sit next to `core`; `lib.rs` stays a short list of `pub mod` lines and re-exports.
+
+## No C or C++
+- No C or C++ sources in the repo, no `cc`/`cxx`/`cmake` build steps and no dependency that compiles C or C++.
+- `deny.toml` bans the C/C++ build crates.
+- Reference libraries written in C++ are only used from outside the repo, for example through their published Python packages, for benchmarks.
+
+## Licenses
+- raum is `MIT OR Apache-2.0`.
+- Dependencies are limited to permissive licences plus MPL-2.0; `cargo deny check licenses` enforces it.
+- Code derived from another project is allowed only under the rules in the plan (permissive sources with attribution, MPL-2.0 in separate files, GPL/LGPL sources by clean-room reimplementation from the papers only).
+- Every derived file starts with a provenance header:
+
+  ```rust
+  // Derived from <project> <version> (<licence>), <upstream path or URL>.
+  // Copyright (c) <years> <holders>.
+  ```
+
+- Each derived project also gets an entry in `THIRD_PARTY_NOTICES` with its full licence text; the notices ship in the crate and the wheels.
+
+## Unsafe
+- `unsafe` is forbidden (`unsafe_code = "forbid"`).
+  If a change seems to need it, stop and ask the user.

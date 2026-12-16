@@ -1,0 +1,12 @@
+Third-party notices for raum.
+
+raum contains no code derived from other projects yet.
+
+Each project that code in raum is derived from gets one entry in this format:
+
+------------------------------------------------------------------------------
+<project> <version>, <upstream URL>
+License: <SPDX identifier>
+Files: <paths in this repository>
+
+<copyright lines and full licence text, verbatim from upstream>

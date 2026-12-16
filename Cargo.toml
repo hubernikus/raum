@@ -1,11 +1,36 @@
-[package]
-name = "raum"
+[workspace]
+resolver = "3"
+members = ["crates/raum", "crates/raum-py"]
+
+[workspace.package]
 version = "0.0.0"
 edition = "2024"
-description = "Robust Algorithms for Understanding and Modelling of 3D space"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hubernikus/raum"
-readme = "README.md"
-keywords = ["point-cloud", "geometry", "registration", "collision", "3d"]
-categories = ["computer-vision", "mathematics", "science::robotics"]
-include = ["src/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[workspace.dependencies]
+nalgebra = "0.35.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+float_cmp_const = "deny"
+lossy_float_literal = "deny"
+
+[profile.release]
+lto = "thin"

@@ -4,7 +4,14 @@ Robust Algorithms for Understanding and Modelling of 3D space.
 
 A Rust library with Python bindings for point clouds, meshes, registration, segmentation, surface reconstruction and collision and distance queries.
 
-Status: not yet usable.
+## Status
+
+Early development, not yet usable.
+The `core` module (columnar point clouds, batches, rigid transforms) exists; everything else is planned.
+
+## Build
+
+`./dev.sh make ci` lints and tests the Rust crate and the Python package in the dev container (needs Docker).
 
 ## License
 

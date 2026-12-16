@@ -1,0 +1,51 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The key covers the whole build context (.dockerignore admits only pyproject.toml).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: image
+        with:
+          path: ${{ runner.temp }}/raum-dev.tar
+          key: image-${{ runner.os }}-${{ hashFiles('Dockerfile', '.dockerignore', 'pyproject.toml') }}
+      - name: Load the dev image
+        if: steps.image.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/raum-dev.tar"
+      - name: Build and save the dev image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: |
+          docker build -t raum-dev .
+          docker save -o "$RUNNER_TEMP/raum-dev.tar" raum-dev
+      # Dockerfile pins the toolchain and OS, so its hash keys them.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ hashFiles('Dockerfile') }}-
+      # Backs dev.sh's named registry volume with a cacheable host directory.
+      - name: Bind the cargo registry volume
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-registry"
+          docker volume create --driver local --opt type=none --opt o=bind \
+            --opt device="$RUNNER_TEMP/cargo-registry" raum-cargo-registry
+      - name: Lint and test in the dev container
+        env:
+          RAUM_SKIP_IMAGE_BUILD: 1
+        run: ./dev.sh make ci
