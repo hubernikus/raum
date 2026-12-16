@@ -38,4 +38,9 @@ ifneq ($(PYTHON),0)
 	$(MATURIN_TARGET) pytest
 endif
 
+# Warnings fail every build of the gate, tests and doctests included.
+# Non-incremental builds of the workspace crates can be served from sccache.
+ci: export RUSTFLAGS := -D warnings
+ci: export RUSTDOCFLAGS := -D warnings
+ci: export CARGO_INCREMENTAL := 0
 ci: lint test
