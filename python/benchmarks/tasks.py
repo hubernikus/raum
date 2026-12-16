@@ -17,6 +17,9 @@ from benchmarks.harness import Solve, Timed, need, registration, task
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
+# Smallest eigenvalue of generalized ICP's plane model (eigenvalues epsilon, 1, 1); the default
+# of small_gicp and Open3D.
+GICP_EPSILON = 1e-3
 
 
 def raum_module() -> Any:  # noqa: ANN401 -- matches need()
@@ -177,14 +180,14 @@ def _cov_o3d(d: Data, _threads: int) -> Timed:
     return Timed(lambda: cloud.estimate_covariances(param))
 
 
-# small_gicp regularises every covariance to the plane model (eigenvalues 1e-3, 1, 1).
+# small_gicp regularises every covariance to the plane model.
 covariances_gicp = task("covariances_gicp")
 
 
 @covariances_gicp.impl("raum")
 def _cov_gicp_raum(d: Data, _threads: int) -> Timed:
     cloud = raum_module().PointCloud(d.points)
-    return Timed(lambda: cloud.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=1e-3))
+    return Timed(lambda: cloud.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=GICP_EPSILON))
 
 
 @covariances_gicp.impl("small_gicp")
@@ -375,8 +378,13 @@ def open3d_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
         param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
         criteria = reg.ICPConvergenceCriteria(max_iteration=MAX_ITERATIONS)
         if kind == "gicp":
-            src.estimate_covariances(param)
-            tgt.estimate_covariances(param)
+            # Open3D uses given covariances as they are and builds the plane model only from
+            # normals, inside the timed call; build it here, as small_gicp's setup does.
+            for c in (src, tgt):
+                c.estimate_normals(param)
+                n = np.asarray(c.normals)
+                nnt = n[:, :, None] * n[:, None, :]
+                c.covariances = o3d.utility.Matrix3dVector(np.eye(3) - (1 - GICP_EPSILON) * nnt)
             estimation, run = (
                 reg.TransformationEstimationForGeneralizedICP(),
                 reg.registration_generalized_icp,
