@@ -334,7 +334,8 @@ def load(name: str, n: int) -> Data:
 def rigid(t: NDArray[np.float64]) -> NDArray[np.float64]:
     """Return `t` with its rotation block projected onto the nearest rotation.
 
-    3DMatch's gt.log rotations are orthonormal only to 1.3e-5, which raum rejects as a pose.
+    3DMatch's gt.log rotations are orthonormal only to 1.3e-5, which raum rejects as a pose and
+    which biases the rotation error of a good estimate by up to 0.24 degrees.
     """
     u, _, vt = np.linalg.svd(t[:3, :3])
     out = t.copy()
