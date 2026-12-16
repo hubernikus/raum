@@ -14,10 +14,7 @@ jobs:
       statuses: read
     with:
       advisories: true
-  release:
-    uses: ./.github/workflows/release.yaml
-    # A ceiling, not a grant: only release.yaml's publish jobs ask for id-token, and they run
-    # only on a pushed v* tag in the release environment.
+  build:
+    uses: ./.github/workflows/build.yaml
     permissions:
       contents: read
-      id-token: write
