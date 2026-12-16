@@ -4,12 +4,57 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      advisories:
+        description: Also run cargo deny check advisories.
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow is the caller's name when called, so the nightly does not queue behind CI.
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # true: a pushed commit that passed the pre-push hook (.githooks/pre-push) skips the ci job.
+  # false: the ci job runs on every commit.
+  TRUST_PRE_PUSH: true
 jobs:
+  local:
+    name: local pass
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: read
+    outputs:
+      passed: ${{ steps.status.outputs.passed }}
+    steps:
+      # Only the repository owner can post the "pre-push" status, and the hook posts it only
+      # for the exact commit it tested, a few seconds after the push lands. Scheduled, manual
+      # and called runs never skip.
+      - id: status
+        if: >-
+          env.TRUST_PRE_PUSH == 'true'
+          && (github.event_name == 'push' || github.event_name == 'pull_request')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          for _ in $(seq 10); do
+            if gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" | jq -e --arg owner "$OWNER" \
+              'any(.[]; .context == "pre-push" and .state == "success" and .creator.login == $owner)' >/dev/null
+            then
+              echo "$SHA passed the pre-push hook, skipping the ci job"
+              echo passed=true >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "$SHA has no pre-push pass, running the ci job"
+
   ci:
+    needs: local
+    if: ${{ !cancelled() && needs.local.outputs.passed != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -31,21 +76,29 @@ jobs:
         run: |
           docker build -t raum-dev .
           docker save -o "$RUNNER_TEMP/raum-dev.tar" raum-dev
-      # Dockerfile pins the toolchain and OS, so its hash keys them.
+      # Dockerfile pins the toolchain and OS, so its hash keys them; Cargo.toml holds the profiles.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo-registry
+            ${{ runner.temp }}/sccache
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('Dockerfile') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: cargo-${{ runner.os }}-${{ hashFiles('Dockerfile') }}-
-      # Backs dev.sh's named registry volume with a cacheable host directory.
-      - name: Bind the cargo registry volume
+      # Backs dev.sh's named volumes with cacheable host directories.
+      - name: Bind the cargo registry and sccache volumes
         run: |
-          mkdir -p "$RUNNER_TEMP/cargo-registry"
-          docker volume create --driver local --opt type=none --opt o=bind \
-            --opt device="$RUNNER_TEMP/cargo-registry" raum-cargo-registry
+          for v in cargo-registry sccache; do
+            mkdir -p "$RUNNER_TEMP/$v"
+            docker volume create --driver local --opt type=none --opt o=bind \
+              --opt device="$RUNNER_TEMP/$v" "raum-$v"
+          done
       - name: Lint and test in the dev container
         env:
           RAUM_SKIP_IMAGE_BUILD: 1
         run: ./dev.sh make ci
+      - name: Check advisories
+        if: inputs.advisories
+        env:
+          RAUM_SKIP_IMAGE_BUILD: 1
+        run: ./dev.sh cargo deny --all-features check advisories
