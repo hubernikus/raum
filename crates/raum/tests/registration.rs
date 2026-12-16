@@ -775,7 +775,9 @@ fn parity_with_small_gicp_and_open3d() {
 /// the loss, reach the exact translation instead of stopping at the start.
 #[test]
 fn levenberg_marquardt_descends_the_robust_loss() {
-    let src = [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0];
+    let src = [
+        0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0,
+    ];
     // 1023/1024: every moved coordinate is exact in f32, so the motion is a pure translation.
     let shift = 1023.0_f32 / 1024.0;
     let tgt: Vec<f32> = src
@@ -795,7 +797,10 @@ fn levenberg_marquardt_descends_the_robust_loss() {
     let r = run(&source, &target, &s);
     let t = r.pose.translation.vector;
     assert!(r.converged, "{r:?}");
-    assert!((t - Vector3::new(f64::from(shift), 0.0, 0.0)).norm() < 1e-6, "{t}");
+    assert!(
+        (t - Vector3::new(f64::from(shift), 0.0, 0.0)).norm() < 1e-6,
+        "{t}"
+    );
     assert!(r.pose.rotation.angle() < 1e-9);
     assert!(r.error < 1e-12);
 }
@@ -818,7 +823,9 @@ fn non_finite_target_features_drop_their_correspondence() {
             data[i * width] = f32::NAN;
         }
         let poisoned = raum::Buffer::new(data, shape).unwrap();
-        target.set_attribute(name, raum::Attribute::F32(poisoned)).unwrap();
+        target
+            .set_attribute(name, raum::Attribute::F32(poisoned))
+            .unwrap();
     }
     for (method, optimizer) in methods() {
         let r = run(&source, &target, &settings(method, optimizer));
