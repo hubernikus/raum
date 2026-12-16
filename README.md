@@ -6,7 +6,7 @@ A Rust library with Python bindings for point clouds, meshes, registration, segm
 
 ## Status
 
-Early development, not yet usable.
+Early development: usable, but the API may still change before 1.0.
 These modules exist; everything else is planned.
 
 - `core`: columnar point clouds, batches, rigid transforms.

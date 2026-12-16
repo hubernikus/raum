@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "raum"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kiddo",
  "nalgebra",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "raum-py"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "pyo3",
  "raum",
