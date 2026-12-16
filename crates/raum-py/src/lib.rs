@@ -1,11 +1,18 @@
 //! Python bindings of raum, imported as `raum._raum`.
 
+use std::path::PathBuf;
+
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use raum::nalgebra::Matrix4;
 
 fn value_error(e: &raum::Error) -> PyErr {
+    if let raum::Error::Io(kind, msg) = e {
+        // pyo3 maps the kind to the matching OSError subclass, such as FileNotFoundError.
+        return std::io::Error::new(*kind, msg.clone()).into();
+    }
     PyValueError::new_err(e.to_string())
 }
 
@@ -63,10 +70,27 @@ impl PointCloud {
     #[getter]
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let data = self.0.positions().as_slice().map_err(|e| value_error(&e))?;
-        let out = py
-            .import("numpy")?
-            .call_method1("empty", ((self.0.len(), 3), "float32"))?;
-        PyBuffer::<f32>::get(&out)?.copy_from_slice(py, data)?;
+        new_array(py, data, &[self.0.len(), 3], "float32")
+    }
+
+    /// Copies of the named attributes, such as normals, colors and labels.
+    #[getter]
+    fn attributes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (name, attr) in self.0.attributes() {
+            let array = match attr {
+                raum::Attribute::F32(b) => {
+                    let data = b.as_slice().map_err(|e| value_error(&e))?;
+                    new_array(py, data, b.shape(), "float32")?
+                }
+                raum::Attribute::I32(b) => {
+                    let data = b.as_slice().map_err(|e| value_error(&e))?;
+                    new_array(py, data, b.shape(), "int32")?
+                }
+                _ => continue,
+            };
+            out.set_item(name, array)?;
+        }
         Ok(out)
     }
 
@@ -79,6 +103,29 @@ impl PointCloud {
         py.detach(|| cloud.transform(&tf));
         Ok(())
     }
+}
+
+/// Reads a `.ply` or `.pcd` point cloud.
+#[pyfunction]
+fn read(py: Python<'_>, path: PathBuf) -> PyResult<PointCloud> {
+    py.detach(|| raum::io::read(path))
+        .map(PointCloud)
+        .map_err(|e| value_error(&e))
+}
+
+/// Writes a point cloud as `.ply` or `.pcd`, binary unless `ascii` is true.
+#[pyfunction]
+#[pyo3(signature = (path, cloud, *, ascii = false))]
+fn write(py: Python<'_>, path: PathBuf, cloud: &PointCloud, ascii: bool) -> PyResult<()> {
+    let cloud = &cloud.0;
+    py.detach(|| {
+        if ascii {
+            raum::io::write_ascii(path, cloud)
+        } else {
+            raum::io::write(path, cloud)
+        }
+    })
+    .map_err(|e| value_error(&e))
 }
 
 /// A new numpy array of `shape` and `dtype` holding `data`.
@@ -220,5 +267,7 @@ impl KdTree {
 #[pyo3(name = "_raum")]
 fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PointCloud>()?;
-    m.add_class::<KdTree>()
+    m.add_class::<KdTree>()?;
+    m.add_function(wrap_pyfunction!(read, m)?)?;
+    m.add_function(wrap_pyfunction!(write, m)?)
 }
