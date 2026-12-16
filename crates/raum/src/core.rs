@@ -21,6 +21,8 @@ pub enum Error {
     Io(std::io::ErrorKind, String),
     /// A file is malformed or uses a feature raum does not support.
     Format(String),
+    /// A parameter or value is outside its valid range.
+    Value(String),
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Self::Transform(m) => ("transform", m),
             Self::Format(m) => ("file", m),
             Self::Io(_, m) => return write!(f, "io error: {m}"),
+            Self::Value(m) => ("value", m),
         };
         write!(f, "invalid {kind}: {msg}")
     }

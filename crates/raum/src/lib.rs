@@ -2,6 +2,7 @@
 
 pub mod core;
 pub mod io;
+pub mod spatial;
 
 pub use crate::core::{
     Attribute, Buffer, Device, Error, PointCloud, Result, Transform, compose, transform_from_matrix,
