@@ -427,7 +427,7 @@ impl PointCloud {
     ///
     /// The batch keeps its number of segments and each row stays in its segment, so the
     /// indices must never go back to an earlier segment; increasing indices always qualify.
-    /// Indices may repeat.
+    /// Indices may repeat, and a single-segment cloud takes them in any order.
     ///
     /// # Errors
     /// [`Error::Value`] when an index is out of range, [`Error::Offsets`] when an index lies in
