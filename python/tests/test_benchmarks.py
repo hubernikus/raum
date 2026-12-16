@@ -73,7 +73,7 @@ def test_peak_memory() -> None:
 
 
 def test_runs_every_task(tmp_path: Path) -> None:
-    """Every task runs on tiny synthetic data; only raum bindings that do not exist yet skip."""
+    """Every task runs every library on tiny synthetic data, none skipped."""
     out = tmp_path / "bench"
     cmd = [sys.executable, "-m", "benchmarks", "--points", "3000", "--repeat", "1"]
     cmd += ["--warmup", "0", "--threads", "1", "--out", str(out)]
@@ -81,4 +81,4 @@ def test_runs_every_task(tmp_path: Path) -> None:
     rows = json.loads((out / "results.json").read_text())["results"]
     assert {r["task"] for r in rows} == set(TASKS)
     for r in rows:
-        assert "median_ms" in r or r["skipped"] == "raum.filter has no Python bindings yet", r
+        assert "median_ms" in r, r

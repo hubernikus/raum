@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from benchmarks.data import CACHE, Data, voxel_centroids
-from benchmarks.harness import Solve, Timed, Unavailable, need, registration, task
+from benchmarks.harness import Solve, Timed, need, registration, task
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
@@ -197,15 +197,6 @@ def _cov_gicp_small_gicp(d: Data, threads: int) -> Timed:
     return Timed(run)
 
 
-def raum_filter() -> Any:  # noqa: ANN401 -- matches need()
-    """Raum's filter bindings, or Unavailable before they exist."""
-    raum = raum_module()
-    if not hasattr(raum, "filter"):
-        msg = "raum.filter has no Python bindings yet"
-        raise Unavailable(msg)
-    return raum.filter
-
-
 def count(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's cloud
     """Count the points a filter kept, to show that every library did the same work."""
     if isinstance(result, tuple):
@@ -224,8 +215,9 @@ voxel = task("voxel_downsample", metrics=count)
 
 @voxel.impl("raum")
 def _voxel_raum(d: Data, _threads: int) -> Timed:
-    f, cloud = raum_filter(), raum_module().PointCloud(d.points)
-    return Timed(lambda: f.voxel_downsample(cloud, d.voxel_m))
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    return Timed(lambda: raum.filter.voxel_downsample(cloud, d.voxel_m))
 
 
 @voxel.impl("open3d")
@@ -246,8 +238,9 @@ outliers = task("statistical_outliers", metrics=count)
 
 @outliers.impl("raum")
 def _outliers_raum(d: Data, _threads: int) -> Timed:
-    f, cloud = raum_filter(), raum_module().PointCloud(d.points)
-    return Timed(lambda: f.remove_statistical_outliers(cloud, KNN_FEATURES, OUTLIER_STD))
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    return Timed(lambda: raum.filter.remove_statistical_outliers(cloud, KNN_FEATURES, OUTLIER_STD))
 
 
 @outliers.impl("open3d")
