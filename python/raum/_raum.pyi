@@ -159,6 +159,62 @@ def evaluate_registration(
 def preprocess_points(
     cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
 ) -> PointCloud: ...
+
+@final
+class RansacResult:
+    @property
+    def transformation(self) -> NDArray[np.float64]: ...
+    @property
+    def valid(self) -> bool: ...
+    @property
+    def inliers(self) -> NDArray[np.int64]: ...
+    @property
+    def fitness(self) -> float: ...
+    @property
+    def inlier_rmse(self) -> float: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def validations(self) -> int: ...
+
+@final
+class RobustResult:
+    @property
+    def transformation(self) -> NDArray[np.float64]: ...
+    @property
+    def valid(self) -> bool: ...
+    @property
+    def inliers(self) -> NDArray[np.int64]: ...
+    @property
+    def pruned(self) -> NDArray[np.int64]: ...
+    @property
+    def rotation_inliers(self) -> int: ...
+
+def ransac_registration(
+    source: PointCloud,
+    target: PointCloud,
+    correspondences: _Array,
+    *,
+    max_correspondence_distance: float,
+    ransac_n: int = 3,
+    edge_length_threshold: float | None = None,
+    distance_threshold: float | None = None,
+    max_iterations: int = 100000,
+    confidence: float = 0.999,
+    seed: int = 0,
+) -> RansacResult: ...
+def robust_registration(
+    source: PointCloud,
+    target: PointCloud,
+    correspondences: _Array,
+    *,
+    noise_bound: float,
+    solver_noise_bound: float | None = None,
+    pruning: Literal["max_core", "max_clique", "none"] = "max_core",
+    max_iterations: int = 100,
+    gnc_factor: float = 1.4,
+    cost_threshold: float = 1e-6,
+) -> RobustResult: ...
 def read(path: str | PathLike[str]) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.

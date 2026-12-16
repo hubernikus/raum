@@ -17,7 +17,7 @@ struct RegistrationResult(Registration);
 /// A number argument under the rules of [`array::scalar`], as every binding takes numbers: a
 /// bool raises `TypeError`, which pyo3 prefixes with the argument name.
 #[derive(Debug, Clone, Copy)]
-struct Num<T>(T);
+pub(crate) struct Num<T>(pub(crate) T);
 
 impl<'py, T: array::Dtype> FromPyObject<'_, 'py> for Num<T> {
     type Error = PyErr;
@@ -32,7 +32,7 @@ impl<'py, T: array::Dtype> FromPyObject<'_, 'py> for Num<T> {
     clippy::cast_possible_truncation,
     reason = "overflow is checked; the rest rounds as float32 storage does"
 )]
-fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
+pub(crate) fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
     let out = v as f32;
     if v.is_finite() && !out.is_finite() {
         return Err(PyValueError::new_err(format!("{name} overflows float32")));

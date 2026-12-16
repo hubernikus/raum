@@ -4,7 +4,8 @@
 // Copyright (c) 2018-2026 www.open3d.org.
 
 //! Local rigid registration: point-to-point ICP, point-to-plane ICP, generalized ICP (GICP)
-//! and voxelized GICP (VGICP), with robust kernels.
+//! and voxelized GICP (VGICP), with robust kernels; global registration from given
+//! correspondences by [`ransac`] and by [`robust`] (`KISS-Matcher`'s pruning and solvers).
 //!
 //! [`icp`] finds the transform `T` that maps the source onto the target (`T * source ≈
 //! target`, `small_gicp`'s `T_target_source`, `Open3D`'s `transformation`), starting from an
@@ -92,6 +93,12 @@ use crate::features::estimate_covariances;
 use crate::features::{self, Regularization, Search};
 use crate::filter::voxel_downsample;
 use crate::spatial::{KdTree, Neighbor, VoxelHash, dist2};
+
+mod ransac;
+mod robust;
+
+pub use ransac::{Ransac, RansacSettings, ransac};
+pub use robust::{Pruning, Robust, RobustSettings, robust};
 
 /// Source points per parallel task of the correspondence search; their sums are added in this
 /// fixed order.

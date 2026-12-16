@@ -13,7 +13,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 from benchmarks.data import Data, voxel_centroids
-from benchmarks.harness import Solve, Timed, need, registration, task
+from benchmarks.harness import (
+    TRIALS,
+    Solve,
+    Task,
+    Timed,
+    need,
+    registration,
+    registration_metrics,
+    task,
+)
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
@@ -452,3 +461,155 @@ gicp.solver("small_gicp")(small_gicp_solver("GICP"))
 vgicp = registration("vgicp")
 vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
+
+
+# Global registration from given correspondences. Each trial draws CORRESPONDENCES pairs of
+# voxel centroids: the inliers are source centroids paired with the nearest target centroid
+# under the ground truth (within one voxel), the outliers random pairs; every library gets the
+# same pairs. The pose comes from the correspondences alone, without refinement.
+CORRESPONDENCES = 1000
+# Open3D's tutorial values: the edge checker at 0.9, inliers and the distance checker at 1.5
+# voxels. KISS-Matcher's: pruning at one voxel, solver at 0.75 voxels.
+RANSAC_VOXELS = 1.5
+EDGE_LENGTH = 0.9
+ROBIN_VOXELS = 1.0
+SOLVER_VOXELS = 0.75
+
+
+def correspondence_sets(
+    d: Data, outliers: float
+) -> tuple[NDArray[np.float32], NDArray[np.float32], list[NDArray[np.int64]]]:
+    """Return the source and target centroids and TRIALS sets of correspondences."""
+    if d.target is None or d.t_target_source is None:
+        msg = f"{d.name} is not a registration pair"
+        raise ValueError(msg)
+    source, target = voxel_centroids(d.points, d.voxel_m), voxel_centroids(d.target, d.voxel_m)
+    gt = d.t_target_source
+    moved = source.astype(np.float64) @ gt[:3, :3].T + gt[:3, 3]
+    dist, nearest = (
+        need("scipy.spatial").cKDTree(target).query(moved, distance_upper_bound=d.voxel_m)
+    )
+    pairs = np.flatnonzero(np.isfinite(dist))
+    rng = np.random.default_rng(2)
+    n_out = round(outliers * CORRESPONDENCES)
+    sets = []
+    for _ in range(TRIALS):
+        good = rng.choice(pairs, CORRESPONDENCES - n_out, replace=len(pairs) < CORRESPONDENCES)
+        bad = np.stack(
+            [rng.integers(len(source), size=n_out), rng.integers(len(target), size=n_out)], axis=1
+        )
+        c = np.concatenate([np.stack([good, nearest[good]], axis=1), bad])
+        sets.append(c[rng.permutation(len(c))].astype(np.int64))
+    return source, target, sets
+
+
+def global_task(name: str) -> Task:
+    """Create a global registration task; the trials give TRIALS timings, so one run is enough."""
+    t = task(name, pair=True, calls=TRIALS, metrics=registration_metrics)
+    t.runs = 1
+    return t
+
+
+def ransac_task(outliers_pct: int) -> None:
+    """Register RANSAC on correspondences, raum against Open3D."""
+    t = global_task(f"ransac_o{outliers_pct}")
+
+    @t.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        source, target, sets = correspondence_sets(d, outliers_pct / 100)
+        src, tgt = raum.PointCloud(source), raum.PointCloud(target)
+        dist = RANSAC_VOXELS * d.voxel_m
+
+        def run() -> list[NDArray[np.float64]]:
+            return [
+                raum.registration.ransac(
+                    src,
+                    tgt,
+                    c,
+                    max_correspondence_distance=dist,
+                    edge_length_threshold=EDGE_LENGTH,
+                    distance_threshold=dist,
+                ).transformation
+                for c in sets
+            ]
+
+        return Timed(run)
+
+    @t.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        o3d = need("open3d")
+        reg = o3d.pipelines.registration
+        source, target, sets = correspondence_sets(d, outliers_pct / 100)
+        src, tgt = o3d_cloud(source), o3d_cloud(target)
+        dist = RANSAC_VOXELS * d.voxel_m
+        corr = [o3d.utility.Vector2iVector(c.astype(np.int32)) for c in sets]
+        checkers = [
+            reg.CorrespondenceCheckerBasedOnEdgeLength(EDGE_LENGTH),
+            reg.CorrespondenceCheckerBasedOnDistance(dist),
+        ]
+        estimation = reg.TransformationEstimationPointToPoint(with_scaling=False)
+        criteria = reg.RANSACConvergenceCriteria(100000, 0.999)
+        o3d.utility.random.seed(0)
+
+        def run() -> list[NDArray[np.float64]]:
+            return [
+                np.asarray(
+                    reg.registration_ransac_based_on_correspondence(
+                        src, tgt, c, dist, estimation, 3, checkers, criteria
+                    ).transformation
+                )
+                for c in corr
+            ]
+
+        return Timed(run)
+
+
+def robust_task(outliers_pct: int) -> None:
+    """Register the robust pipeline on correspondences, raum against KISS-Matcher."""
+    t = global_task(f"robust_o{outliers_pct}")
+
+    @t.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        source, target, sets = correspondence_sets(d, outliers_pct / 100)
+        src, tgt = raum.PointCloud(source), raum.PointCloud(target)
+
+        def run() -> list[NDArray[np.float64]]:
+            return [
+                raum.registration.robust(
+                    src,
+                    tgt,
+                    c,
+                    noise_bound=ROBIN_VOXELS * d.voxel_m,
+                    solver_noise_bound=SOLVER_VOXELS * d.voxel_m,
+                ).transformation
+                for c in sets
+            ]
+
+        return Timed(run)
+
+    @t.impl("kiss_matcher")
+    def _(d: Data, _threads: int) -> Timed:
+        km = need("kiss_matcher")
+        source, target, sets = correspondence_sets(d, outliers_pct / 100)
+        config = km.KISSMatcherConfig(voxel_size=d.voxel_m)
+        config.robin_noise_bound = ROBIN_VOXELS * d.voxel_m
+        config.solver_noise_bound = SOLVER_VOXELS * d.voxel_m
+        matcher = km.KISSMatcher(config)
+        matched = [(list(source[c[:, 0]]), list(target[c[:, 1]])) for c in sets]
+
+        def solve(s: list[Any], g: list[Any]) -> NDArray[np.float64]:
+            sol = matcher.prune_and_solve(s, g)
+            out = np.eye(4)
+            out[:3, :3], out[:3, 3] = sol.rotation, sol.translation
+            return out
+
+        return Timed(lambda: [solve(s, g) for s, g in matched])
+
+
+ransac_task(50)
+ransac_task(90)
+robust_task(50)
+robust_task(90)
+robust_task(99)

@@ -5,6 +5,7 @@
 //! memory; `torch.from_dlpack` shares it. The `array` module explains why.
 
 mod array;
+mod global_registration;
 mod registration;
 
 use std::path::PathBuf;
@@ -697,6 +698,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<KdTree>()?;
     add_filters(m)?;
     registration::register(m)?;
+    global_registration::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)
 }
