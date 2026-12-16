@@ -264,3 +264,11 @@ def test_dlpack_dtypes_numpy_lacks_raise_type_error() -> None:
             call()
     with pytest.raises(TypeError, match="bool"):
         raum.PointCloud(torch.zeros(2, 3, dtype=torch.bool))
+
+
+def test_large_integers_are_not_float32_overflow() -> None:
+    """Integers near the int64 and uint64 limits are finite in float32 and convert."""
+    for big in [np.array([[2**63 - 1, 0, 0]]), np.array([[2**64 - 1, 0, 0]], dtype=np.uint64)]:
+        out = raum.PointCloud(big).positions
+        assert np.isfinite(out).all()
+        assert out[0, 0] == np.float32(big[0, 0])
