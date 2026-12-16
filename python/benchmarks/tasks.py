@@ -452,3 +452,103 @@ gicp.solver("small_gicp")(small_gicp_solver("GICP"))
 vgicp = registration("vgicp")
 vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
+
+
+# Clustering, on datasets with ground-truth labels. Every library gets the same points and
+# parameters; the metrics compare the labels with the ground truth and with scikit-learn's.
+DBSCAN_EPS_M = 0.3
+DBSCAN_MIN_SAMPLES = 10
+HDBSCAN_MIN_CLUSTER_SIZE = 20
+KMEANS_CLUSTERS = 8
+
+
+def sklearn_labels(name: str, d: Data) -> NDArray[np.int64]:
+    """Return scikit-learn's labels of the clustering task `name` on `d` (k-means: seed 0)."""
+    cl = need("sklearn.cluster")
+    x = d.points.astype(np.float64)
+    if name == "dbscan":
+        return cl.DBSCAN(eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES).fit(x).labels_
+    if name == "hdbscan":
+        return cl.HDBSCAN(min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE).fit(x).labels_
+    return cl.KMeans(KMEANS_CLUSTERS, random_state=0).fit(x).labels_
+
+
+def cluster_metrics(name: str) -> Any:  # noqa: ANN401 -- returns a Metrics function
+    """Make the metrics of task `name`: ARI to the truth and to sklearn, clusters, noise."""
+
+    def metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- labels or (labels, inertia)
+        ari = need("sklearn.metrics").adjusted_rand_score
+        out: dict[str, float] = {}
+        if name == "kmeans":
+            result, out["inertia"] = result[0], float(result[1])
+        labels = np.asarray(result)
+        assert d.labels is not None  # noqa: S101 -- labeled tasks run on labeled data only
+        out["ari_truth"] = float(ari(d.labels, labels))
+        out["ari_sklearn"] = float(ari(sklearn_labels(name, d), labels))
+        out["clusters"] = float(len(set(labels.tolist()) - {-1}))
+        out["noise"] = float(np.mean(labels == -1))
+        return out
+
+    return metrics
+
+
+dbscan = task("dbscan", metrics=cluster_metrics("dbscan"), labeled=True)
+
+
+@dbscan.impl("raum")
+def _dbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.dbscan(d.points, DBSCAN_EPS_M, DBSCAN_MIN_SAMPLES))
+
+
+@dbscan.impl("sklearn")
+def _dbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").DBSCAN(
+        eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+hdbscan = task("hdbscan", metrics=cluster_metrics("hdbscan"), labeled=True)
+
+
+@hdbscan.impl("raum")
+def _hdbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.hdbscan(d.points, HDBSCAN_MIN_CLUSTER_SIZE))
+
+
+@hdbscan.impl("sklearn")
+def _hdbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").HDBSCAN(
+        min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+kmeans = task("kmeans", metrics=cluster_metrics("kmeans"), labeled=True)
+
+
+@kmeans.impl("raum")
+def _kmeans_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        labels, _, inertia, _ = cluster.kmeans(d.points, KMEANS_CLUSTERS, seed=0)
+        return labels, float(inertia[0])
+
+    return Timed(run)
+
+
+@kmeans.impl("sklearn")
+def _kmeans_sklearn(d: Data, _threads: int) -> Timed:
+    model = need("sklearn.cluster").KMeans(KMEANS_CLUSTERS, random_state=0)
+    x = d.points.astype(np.float64)
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        model.fit(x)
+        return model.labels_, float(model.inertia_)
+
+    return Timed(run)

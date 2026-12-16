@@ -180,3 +180,24 @@ def crop_box(
 def crop_oriented_box(
     cloud: PointCloud, pose: _Array, extents: _Array
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
+
+# Clustering, exposed as raum.cluster; labels are int32, -1 for noise, numbered per cloud.
+def dbscan(points: PointCloud | _Array, eps: float, min_samples: int = 5) -> NDArray[np.int32]: ...
+def hdbscan(
+    points: PointCloud | _Array,
+    min_cluster_size: int = 5,
+    *,
+    min_samples: int | None = None,
+    cluster_selection_epsilon: float = 0.0,
+    cluster_selection_method: Literal["eom", "leaf"] = "eom",
+    allow_single_cluster: bool = False,
+) -> NDArray[np.int32]: ...
+def kmeans(
+    points: PointCloud | _Array,
+    n_clusters: int,
+    *,
+    init: _Array | None = None,
+    seed: int | None = None,
+    max_iter: int = 300,
+    tol: float = 1e-4,
+) -> tuple[NDArray[np.int32], NDArray[np.float32], NDArray[np.float64], NDArray[np.int64]]: ...

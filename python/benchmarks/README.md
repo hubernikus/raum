@@ -1,6 +1,6 @@
 # Benchmarks
 
-raum against its reference libraries (Open3D, small_gicp, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
+raum against its reference libraries (Open3D, small_gicp, scipy, scikit-learn) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
 
 ## Run
 
@@ -47,6 +47,12 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `dbscan` | raum, scikit-learn | `eps = 0.3 m`, `min_samples = 10`; scikit-learn gets float64 points |
+| `hdbscan` | raum, scikit-learn | `min_cluster_size = 20`; scikit-learn's minimum spanning tree (Prim's) is quadratic, raum's (Borůvka on the kd-tree) is not |
+| `kmeans` | raum, scikit-learn | 8 clusters, each library's own k-means++ with seed 0, one run; the seeds differ, so do the results |
+
+The clustering tasks run only on datasets with ground-truth labels (`blobs`), the others only on datasets without.
+They report the adjusted Rand index to the ground truth (`ari_truth`) and to scikit-learn's labels with the same parameters (`ari_sklearn`), the number of clusters and the noise fraction; `kmeans` also its inertia.
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
@@ -55,6 +61,7 @@ raum takes the initial guess as float32.
 ## Data
 
 Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart).
+`blobs` (at most 20 000 points, since scikit-learn's HDBSCAN is quadratic) holds 8 Gaussian blobs 0.1 to 0.5 m wide and 5 % uniform noise, with ground-truth labels.
 CI uses only these.
 
 Real data is downloaded on first use into `RAUM_BENCH_CACHE` (default `~/.cache/raum-bench`, which `dev.sh` mounts), checked against pinned sha256 sums and converted to `.npz`.
