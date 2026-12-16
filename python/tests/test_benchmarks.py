@@ -97,5 +97,8 @@ def test_rigid_projects_onto_a_rotation() -> None:
     r = data.rigid(off)
     assert r[:3, :3].T @ r[:3, :3] == pytest.approx(np.eye(3), abs=1e-12)
     assert np.linalg.det(r[:3, :3]) == pytest.approx(1.0)
+    # The nearest rotation R of M is M's polar factor, so R^T M is symmetric.
+    rtm = r[:3, :3].T @ off[:3, :3]
+    assert rtm == pytest.approx(rtm.T, abs=1e-12)
     assert r[:3, :3] == pytest.approx(t[:3, :3], abs=1e-3)
     assert r[:3, 3] == pytest.approx(t[:3, 3])
