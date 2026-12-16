@@ -7,7 +7,7 @@ estimating normals and covariances from 10 neighbours as small_gicp's preprocess
 Registration times include building the target kd-tree or voxel map and use at most 30
 iterations from the identity; best of three runs. small_gicp's align uses Levenberg-Marquardt,
 Open3D Gauss-Newton; raum runs both. The error columns are against the true motion.
-"""  # noqa: INP001 -- a standalone script, not part of a package
+"""
 
 import importlib
 import os

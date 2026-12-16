@@ -1,5 +1,10 @@
-# Development image, also used by CI. Source is mounted at /work, not copied.
-FROM ubuntu:noble
+# Development images. Source is mounted at /work, not copied.
+# Target dev: the toolchain and Python tools, what GitHub CI tests pull requests with.
+# Target bench: dev plus the reference libraries (Open3D, small_gicp, torch, ...) for the parity
+# tests and python/benchmarks; dev.sh, the pre-push hook and the nightly use it.
+# Docker Hub's official image from its AWS mirror, same digest: anonymous Docker Hub pulls on
+# GitHub runners hit 429 rate limits.
+FROM public.ecr.aws/docker/library/ubuntu:noble@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS base
 
 ARG RUST_VERSION=1.100.1
 ARG CARGO_DENY_VERSION=0.22.3
@@ -53,10 +58,33 @@ RUN curl -sSf https://sh.rustup.rs \
     && mkdir -p /opt/rust/cargo/registry \
     && chmod -R a+rwX /opt/rust
 
-COPY pyproject.toml /tmp/pyproject.toml
-RUN python3 -m venv /opt/venv \
-    && pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --group /tmp/pyproject.toml:dev \
-    && chmod -R a+rwX /opt/venv
+# umask 0 here and in each pip layer below makes the venv writable by the host uid; a chmod -R
+# would copy every installed file into another layer.
+RUN umask 0 \
+    && python3 -m venv /opt/venv \
+    && pip install --no-cache-dir --upgrade pip
 
 WORKDIR /work
+
+FROM base AS dev
+COPY pyproject.toml /tmp/pyproject.toml
+RUN umask 0 && pip install --no-cache-dir --group /tmp/pyproject.toml:dev
+
+# From base, not dev, so that editing pyproject.toml does not refetch torch.
+FROM base AS bench
+# Shared libraries the Open3D wheel loads.
+RUN apt-get update && apt-get install --no-install-recommends -y \
+    libegl1 \
+    libgl1 \
+    libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+# torch, for the DLPack interop tests, comes from its CPU-only index (PyPI's x86_64 wheel pulls
+# in CUDA).
+ARG TORCH_VERSION=2.15.0
+RUN umask 0 && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+    torch==${TORCH_VERSION}+cpu
+COPY pyproject.toml /tmp/pyproject.toml
+RUN umask 0 && pip install --no-cache-dir --group /tmp/pyproject.toml:dev \
+    --group /tmp/pyproject.toml:bench
+# python/tests/conftest.py fails the run on any skipped test, so parity cannot stop silently.
+ENV RAUM_FAIL_ON_SKIP=1

@@ -10,6 +10,12 @@ on:
         description: Also run cargo deny check advisories.
         type: boolean
         default: false
+      bench:
+        description: >-
+          Test with the bench image (reference libraries included, no test may skip), run the
+          benchmarks on synthetic data and publish the table.
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   # github.workflow is the caller's name when called, so the nightly does not queue behind CI.
@@ -72,8 +78,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The slim dev target only: the bench target is 3 GB, and only the nightly builds it.
       # The key covers the whole build context (.dockerignore admits only pyproject.toml).
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.bench }}
         id: image
         with:
           path: ${{ runner.temp }}/raum-dev.tar
@@ -82,10 +90,13 @@ jobs:
         if: steps.image.outputs.cache-hit == 'true'
         run: docker load -i "$RUNNER_TEMP/raum-dev.tar"
       - name: Build and save the dev image
-        if: steps.image.outputs.cache-hit != 'true'
+        if: ${{ !inputs.bench && steps.image.outputs.cache-hit != 'true' }}
         run: |
-          docker build -t raum-dev .
+          docker build --target dev -t raum-dev .
           docker save -o "$RUNNER_TEMP/raum-dev.tar" raum-dev
+      - name: Build the bench image
+        if: inputs.bench
+        run: docker build --target bench -t raum-dev .
       # Dockerfile pins the toolchain and OS, so its hash keys them; Cargo.toml holds the profiles.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -112,3 +123,17 @@ jobs:
         env:
           RAUM_SKIP_IMAGE_BUILD: 1
         run: ./dev.sh cargo deny --all-features check advisories
+      # Published, not gated: shared runners change CPU model and neighbours between runs, so
+      # stored baselines would make any useful threshold flaky. A failed measurement fails.
+      - name: Benchmark on synthetic data
+        if: inputs.bench
+        env:
+          RAUM_SKIP_IMAGE_BUILD: 1
+        run: |
+          ./dev.sh make bench
+          cat target/bench/results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.bench
+        with:
+          name: bench
+          path: target/bench/
