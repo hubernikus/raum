@@ -107,3 +107,22 @@ def test_huge_k_raises_memory_error(pts: np.ndarray) -> None:
     """A result that cannot be allocated raises instead of aborting."""
     with pytest.raises(MemoryError):
         raum.KdTree(pts).knn(pts[:2], 2**62)
+
+
+def test_scalar_arguments_follow_the_array_rules(pts: np.ndarray) -> None:
+    """Bools raise TypeError; floats that overflow float32 and negative k raise ValueError."""
+    tree = raum.KdTree(pts)
+    flag = True  # not a literal: ruff flags positional bool literals, and a bool is the point
+    for call in [
+        lambda: tree.knn(pts[:1], flag),
+        lambda: tree.radius(pts[:1], flag),
+        lambda: tree.hybrid(pts[:1], 0.1, flag),
+    ]:
+        with pytest.raises(TypeError, match="bool"):
+            call()
+    with pytest.raises(ValueError, match="r has finite values that overflow float32"):
+        tree.radius(pts[:1], 1e39)
+    with pytest.raises(ValueError, match="k must not be negative"):
+        tree.knn(pts[:1], -1)
+    idx, _ = tree.knn(pts[:1], np.int64(2))  # ty: ignore[invalid-argument-type]
+    assert idx.shape == (1, 2)

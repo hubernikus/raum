@@ -139,3 +139,24 @@ def test_curvature_attribute_is_float() -> None:
     pc = raum.PointCloud(np.zeros((2, 3)))
     pc.set_attribute("curvature", [1, 2])
     assert pc.attribute("curvature").dtype == np.float32
+
+
+def test_scalar_arguments_follow_the_array_rules() -> None:
+    """Bools raise TypeError; floats that overflow float32 and negative counts raise ValueError."""
+    pc = raum.PointCloud(plane())
+    flag = True  # not a literal: ruff flags positional bool literals, and a bool is the point
+    for call in [
+        lambda: pc.estimate_normals(knn=True),
+        lambda: pc.estimate_normals(radius=True),
+        lambda: pc.estimate_covariances(knn=8, plane_epsilon=False),
+        lambda: pc.orient_normals_consistent_tangent_plane(flag),
+    ]:
+        with pytest.raises(TypeError, match="bool"):
+            call()
+    with pytest.raises(ValueError, match="radius has finite values that overflow float32"):
+        pc.estimate_normals(radius=1e39)
+    with pytest.raises(ValueError, match="plane_epsilon has finite values that overflow"):
+        pc.estimate_covariances(knn=8, plane_epsilon=-1e39)
+    with pytest.raises(ValueError, match="knn must not be negative"):
+        pc.estimate_normals(knn=-1)
+    pc.estimate_normals(radius=float(np.float32(3.4e38)))

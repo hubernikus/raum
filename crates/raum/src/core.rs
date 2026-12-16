@@ -422,6 +422,71 @@ pub fn transform_from_matrix(m: &Matrix4<f32>) -> Result<Transform> {
     Ok(Isometry3::from_parts(translation, rotation).cast::<f32>())
 }
 
+impl PointCloud {
+    /// A cloud of the rows `indices`, in that order, with every attribute.
+    ///
+    /// The batch keeps its number of segments and each row stays in its segment, so the
+    /// indices must never go back to an earlier segment; increasing indices always qualify.
+    /// Indices may repeat, and a single-segment cloud takes them in any order.
+    ///
+    /// # Errors
+    /// [`Error::Value`] when an index is out of range, [`Error::Offsets`] when an index lies in
+    /// an earlier segment than the one before it.
+    pub fn select(&self, indices: &[u32]) -> Result<Self> {
+        let mut offsets = vec![0; self.offsets.len()];
+        let mut seg = 0;
+        for &i in indices {
+            let i = i as usize;
+            if i >= self.len() {
+                return Err(Error::Value(format!(
+                    "index {i} is out of range for {} points",
+                    self.len()
+                )));
+            }
+            if i < self.offsets[seg] {
+                return Err(Error::Offsets(format!(
+                    "index {i} goes back to an earlier segment than {seg}"
+                )));
+            }
+            while self.offsets[seg + 1] <= i {
+                seg += 1;
+            }
+            offsets[seg + 1] += 1;
+        }
+        for s in 1..offsets.len() {
+            offsets[s] += offsets[s - 1];
+        }
+        Ok(Self {
+            positions: gather(&self.positions, indices),
+            offsets,
+            attributes: self
+                .attributes
+                .iter()
+                .map(|(name, attr)| {
+                    let attr = match attr {
+                        Attribute::F32(b) => Attribute::F32(gather(b, indices)),
+                        Attribute::I32(b) => Attribute::I32(gather(b, indices)),
+                    };
+                    (name.clone(), attr)
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The rows `indices` of `b`, which must be in range.
+fn gather<T: Copy>(b: &Buffer<T>, indices: &[u32]) -> Buffer<T> {
+    let width: usize = b.shape[1..].iter().product();
+    let mut data = Vec::with_capacity(indices.len() * width);
+    for &i in indices {
+        let start = i as usize * width;
+        data.extend_from_slice(&b.data[start..start + width]);
+    }
+    let mut shape = b.shape.clone();
+    shape[0] = indices.len();
+    Buffer { data, shape }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,5 +835,48 @@ mod tests {
             Error::Offsets("must start at 0".into()).to_string(),
             "invalid offsets: must start at 0"
         );
+    }
+
+    #[test]
+    fn select_gathers_rows_attributes_and_segments() {
+        let positions = (0..15_u8).map(f32::from).collect();
+        let mut pc = PointCloud::batched(positions, vec![0, 2, 2, 5]).unwrap();
+        let labels = Attribute::I32(Buffer::new(vec![10, 11, 12, 13, 14], vec![5]).unwrap());
+        let feat =
+            Attribute::F32(Buffer::new((0..10_u8).map(f32::from).collect(), vec![5, 2]).unwrap());
+        let empty = Attribute::F32(Buffer::new(vec![], vec![5, 0]).unwrap());
+        pc.set_attribute(PointCloud::LABELS, labels).unwrap();
+        pc.set_attribute("feat", feat).unwrap();
+        pc.set_attribute("empty", empty).unwrap();
+
+        let s = pc.select(&[1, 3, 3, 4]).unwrap();
+        assert_eq!(s.offsets(), &[0, 1, 1, 4]);
+        assert!(close(
+            s.positions().as_slice().unwrap(),
+            &[
+                3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0
+            ]
+        ));
+        let Some(Attribute::I32(l)) = s.attribute(PointCloud::LABELS) else {
+            panic!()
+        };
+        assert_eq!(l.as_slice().unwrap(), &[11, 13, 13, 14]);
+        let Some(Attribute::F32(f)) = s.attribute("feat") else {
+            panic!()
+        };
+        assert_eq!(f.shape(), &[4, 2]);
+        assert!(close(
+            f.as_slice().unwrap(),
+            &[2.0, 3.0, 6.0, 7.0, 6.0, 7.0, 8.0, 9.0]
+        ));
+        assert_eq!(s.attribute("empty").unwrap().shape(), &[4, 0]);
+
+        let none = pc.select(&[]).unwrap();
+        assert_eq!(none.offsets(), &[0, 0, 0, 0]);
+        assert_eq!(none.attribute("feat").unwrap().shape(), &[0, 2]);
+        assert!(matches!(pc.select(&[5]), Err(Error::Value(_))));
+        assert!(matches!(pc.select(&[3, 0]), Err(Error::Offsets(_))));
+        // Back within the same segment is fine.
+        assert_eq!(pc.select(&[4, 2]).unwrap().offsets(), &[0, 0, 0, 2]);
     }
 }

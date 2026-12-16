@@ -7,7 +7,13 @@ A Rust library with Python bindings for point clouds, meshes, registration, segm
 ## Status
 
 Early development, not yet usable.
-The `core` (columnar point clouds, batches, rigid transforms), `io` (PLY, PCD), `spatial` (kd-tree) and `features` (normals, curvature, covariances) modules exist; everything else is planned.
+These modules exist; everything else is planned.
+
+- `core`: columnar point clouds, batches, rigid transforms.
+- `io`: PLY and PCD reading and writing.
+- `spatial`: kd-tree search.
+- `features`: normals, curvature, covariances, normal orientation.
+- `filter`: voxel downsampling, outlier removal, cropping.
 
 ## Python
 

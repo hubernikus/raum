@@ -2,6 +2,7 @@
 
 pub mod core;
 pub mod features;
+pub mod filter;
 pub mod io;
 pub mod spatial;
 

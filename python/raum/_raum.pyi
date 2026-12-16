@@ -91,3 +91,20 @@ def read(path: str | PathLike[str]) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
 def write(path: str | PathLike[str], cloud: PointCloud, *, ascii: bool = False) -> None: ...  # noqa: A002
+
+# Filters, exposed as raum.filter; each returns the new cloud and int64 source indices.
+def voxel_downsample(
+    cloud: PointCloud, voxel_size: float
+) -> tuple[PointCloud, NDArray[np.int64], NDArray[np.int64]]: ...
+def remove_statistical_outliers(
+    cloud: PointCloud, k: int, std_ratio: float
+) -> tuple[PointCloud, NDArray[np.int64]]: ...
+def remove_radius_outliers(
+    cloud: PointCloud, min_points: int, radius: float
+) -> tuple[PointCloud, NDArray[np.int64]]: ...
+def crop_box(
+    cloud: PointCloud, min_bound: _Array, max_bound: _Array
+) -> tuple[PointCloud, NDArray[np.int64]]: ...
+def crop_oriented_box(
+    cloud: PointCloud, pose: _Array, extents: _Array
+) -> tuple[PointCloud, NDArray[np.int64]]: ...
