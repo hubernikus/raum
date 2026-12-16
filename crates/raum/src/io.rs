@@ -591,16 +591,33 @@ impl Bytes<'_> {
     }
 }
 
-/// The whitespace-separated tokens of an ascii body.
-fn tokens(body: &[u8]) -> impl Iterator<Item = &[u8]> {
-    body.split(u8::is_ascii_whitespace)
-        .filter(|t| !t.is_empty())
+/// The whitespace-separated tokens of an ascii row.
+fn tokens(row: &[u8]) -> impl Iterator<Item = &[u8]> {
+    row.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty())
+}
+
+/// The rows of an ascii body, one per non-blank line.
+fn rows(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    body.split(|&b| b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+}
+
+fn next_row<'a>(rows: &mut impl Iterator<Item = &'a [u8]>) -> Result<&'a [u8]> {
+    rows.next()
+        .ok_or_else(|| format_error("the data ends early"))
+}
+
+fn end_row<'a>(tokens: &mut impl Iterator<Item = &'a [u8]>) -> Result<()> {
+    match tokens.next() {
+        Some(_) => Err(format_error("a row holds more values than the header says")),
+        None => Ok(()),
+    }
 }
 
 fn parse_token<'a>(tokens: &mut impl Iterator<Item = &'a [u8]>, ty: Scalar) -> Result<u64> {
     let t = tokens
         .next()
-        .ok_or_else(|| format_error("the data ends early"))?;
+        .ok_or_else(|| format_error("a row holds fewer values than the header says"))?;
     ty.parse(t).ok_or_else(|| {
         format_error(format!(
             "{:?} is not a valid {ty:?} value",

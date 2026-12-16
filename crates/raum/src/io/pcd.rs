@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use super::{
-    Builtin, Bytes, Columns, Encoding, Field, Scalar, Values, check_fits, columns, format_error,
-    parse_token, plan, split_header, tokens, write_body,
+    Builtin, Bytes, Columns, Encoding, Field, Scalar, Values, check_fits, columns, end_row,
+    format_error, next_row, parse_token, plan, rows, split_header, tokens, write_body,
 };
 use crate::core::{PointCloud, Result};
 
@@ -20,9 +20,9 @@ const MAX_LZF_RATIO: usize = 88;
 /// # Errors
 /// [`crate::Error::Format`] when the header is malformed, uses unknown types, has no `x`,
 /// `y` and `z` fields or point counts that disagree, when the data is shorter than the header
-/// says, ascii data is longer, or the data holds invalid values or corrupt compressed data;
-/// [`crate::Error::Io`] when reading fails. Bytes after binary data or the compressed block
-/// are ignored.
+/// says, an ascii row holds more or fewer values than the fields, or the data holds invalid
+/// values or corrupt compressed data; [`crate::Error::Io`] when reading fails. Data after the
+/// points is ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
     let (lines, body) = split_header(r, |l| l.split_ascii_whitespace().next() == Some("DATA"))?;
     let header = Header::parse(&lines)?;
@@ -34,14 +34,15 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
         "ascii" => {
             check_fits(n, slots.len(), body.len())?;
             let mut cols = Columns::new(n, &slots, user);
-            let mut text = tokens(&body);
+            // Lines after the points are ignored, as PCL's readBodyASCII does; the PCD format
+            // page does not address trailing data.
+            let mut lines = rows(&body);
             for i in 0..n {
+                let mut text = tokens(next_row(&mut lines)?);
                 for s in &slots {
                     cols.set(i, *s, parse_token(&mut text, s.ty)?);
                 }
-            }
-            if text.next().is_some() {
-                return Err(format_error("the data is longer than the header says"));
+                end_row(&mut text)?;
             }
             return cols.into_cloud();
         }
@@ -619,6 +620,42 @@ mod tests {
             for tail in [&b"\n"[..], &garbage] {
                 let long = [&file[..], tail].concat();
                 assert_eq!(read(&long[..]).unwrap(), expected, "{}", tail.len());
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_data_after_ascii_points() {
+        let file = String::from_utf8(write_vec(&sample(20), Encoding::Ascii)).unwrap();
+        let expected = read(file.as_bytes()).unwrap();
+        let last = file.lines().last().unwrap();
+        for tail in [&format!("{last}\n")[..], "garbage \u{1} text", "\n\n  \n"] {
+            let long = file.clone() + tail;
+            assert_eq!(read(long.as_bytes()).unwrap(), expected, "{tail:?}");
+        }
+        let two = "FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nWIDTH 2\nDATA ascii\n";
+        // CRLF, blank lines and a last row without newline.
+        let pc = read(format!("{two}1 2 3\r\n\r\n \t\n4 5 6").as_bytes()).unwrap();
+        assert_eq!(
+            pc.positions().as_slice().unwrap(),
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        // One row per line, as in PCL: a row split across lines is malformed.
+        for (rows, msg) in [
+            ("1 2 3\n", "the data ends early"),
+            (
+                "1 2\n3 4 5 6\n",
+                "a row holds fewer values than the header says",
+            ),
+            (
+                "1 2 3 4\n5 6\n",
+                "a row holds more values than the header says",
+            ),
+            ("1 2 3\n4 5 x\n7 8 9\n", "\"x\" is not a valid F32 value"),
+        ] {
+            match read(format!("{two}{rows}").as_bytes()) {
+                Err(Error::Format(m)) => assert_eq!(m, msg, "{rows:?}"),
+                other => panic!("{rows:?}: {other:?}"),
             }
         }
     }
