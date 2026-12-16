@@ -1,6 +1,7 @@
 //! raum: Robust Algorithms for Understanding and Modelling of 3D space.
 
 pub mod core;
+pub mod features;
 pub mod io;
 pub mod spatial;
 
