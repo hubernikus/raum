@@ -1,0 +1,11 @@
+[package]
+name = "raum"
+version = "0.0.0"
+edition = "2024"
+description = "Robust Algorithms for Understanding and Modelling of 3D space"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hubernikus/raum"
+readme = "README.md"
+keywords = ["point-cloud", "geometry", "registration", "collision", "3d"]
+categories = ["computer-vision", "mathematics", "science::robotics"]
+include = ["src/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "raum"
+version = "0.0.0"
+description = "Robust Algorithms for Understanding and Modelling of 3D space"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/hubernikus/raum"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/raum"]
