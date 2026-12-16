@@ -614,6 +614,17 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_float_label_next_to_labels() {
+        let mut pc = sample(2);
+        let label = Attribute::F32(Buffer::new(vec![0.5; 2], vec![2]).unwrap());
+        pc.set_attribute("label", label).unwrap();
+        assert!(matches!(
+            write(Vec::new(), &pc, Encoding::Binary),
+            Err(Error::Format(_))
+        ));
+    }
+
+    #[test]
     fn survives_random_corruption() {
         let pc = sample(20);
         let binary = write_vec(&pc, Encoding::Binary);

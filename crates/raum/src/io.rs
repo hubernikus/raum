@@ -716,8 +716,11 @@ fn columns<'a>(
             }
             _ => {
                 let valid = !name.is_empty() && name.bytes().all(|c| c.is_ascii_graphic());
-                // An i32 attribute called like the label field would read back as labels.
-                let misread = name == label && matches!(attr, Attribute::I32(_));
+                // An i32 attribute called like the label field would read back as labels, and
+                // any attribute of that name would repeat the field when there are labels.
+                let misread = name == label
+                    && (matches!(attr, Attribute::I32(_))
+                        || cloud.attribute(PointCloud::LABELS).is_some());
                 if !valid || misread || reserved.contains(&name) {
                     return Err(format_error(format!(
                         "attribute {name:?} cannot be a field name in this format"
