@@ -234,17 +234,27 @@ impl Scalar {
     }
 
     /// The bits of the value written as `token`; `None` if it is not one or out of range.
+    ///
+    /// Integer types also take integral floats such as `1.0` or `-0`, which some exporters
+    /// write, as PCL reads them.
     fn parse(self, token: &[u8]) -> Option<u64> {
         let s = std::str::from_utf8(token).ok()?;
+        let int = || s.parse::<i128>().ok().or_else(|| integral(s));
         match self {
-            Self::I8 => s.parse::<i8>().ok().map(|v| u64::from(v.cast_unsigned())),
-            Self::U8 => s.parse::<u8>().ok().map(u64::from),
-            Self::I16 => s.parse::<i16>().ok().map(|v| u64::from(v.cast_unsigned())),
-            Self::U16 => s.parse::<u16>().ok().map(u64::from),
-            Self::I32 => s.parse::<i32>().ok().map(|v| u64::from(v.cast_unsigned())),
-            Self::U32 => s.parse::<u32>().ok().map(u64::from),
-            Self::I64 => s.parse::<i64>().ok().map(i64::cast_unsigned),
-            Self::U64 => s.parse::<u64>().ok(),
+            Self::I8 => i8::try_from(int()?)
+                .ok()
+                .map(|v| u64::from(v.cast_unsigned())),
+            Self::U8 => u8::try_from(int()?).ok().map(u64::from),
+            Self::I16 => i16::try_from(int()?)
+                .ok()
+                .map(|v| u64::from(v.cast_unsigned())),
+            Self::U16 => u16::try_from(int()?).ok().map(u64::from),
+            Self::I32 => i32::try_from(int()?)
+                .ok()
+                .map(|v| u64::from(v.cast_unsigned())),
+            Self::U32 => u32::try_from(int()?).ok().map(u64::from),
+            Self::I64 => i64::try_from(int()?).ok().map(i64::cast_unsigned),
+            Self::U64 => u64::try_from(int()?).ok(),
             Self::F32 => s.parse::<f32>().ok().map(|v| u64::from(v.to_bits())),
             Self::F64 => s.parse::<f64>().ok().map(f64::to_bits),
         }
@@ -293,6 +303,19 @@ impl Scalar {
         }
         usize::try_from(self.to_i64(raw)).ok()
     }
+}
+
+/// The value of a float token that is a whole number, such as `1.0` or `-0.0`.
+///
+/// Only below 2^53, where f64 holds every integer and no larger token rounds into range, so a
+/// 64-bit value is never silently changed.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a whole number below 2^53 converts exactly"
+)]
+fn integral(s: &str) -> Option<i128> {
+    let v = s.parse::<f64>().ok()?;
+    (v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0).then_some(v as i128)
 }
 
 /// A column of a file: `count` values of type `ty` per point.
@@ -961,6 +984,37 @@ pub(crate) mod tests {
                 .to_f32(Scalar::F32.parse(b"nan").unwrap())
                 .is_nan()
         );
+    }
+
+    #[test]
+    fn integer_fields_take_integral_floats() {
+        assert_eq!(Scalar::U8.parse(b"1.0"), Some(1));
+        assert_eq!(Scalar::U8.parse(b"255.000"), Some(255));
+        assert_eq!(Scalar::U16.parse(b"-0"), Some(0));
+        assert_eq!(Scalar::U32.parse(b"-0.0"), Some(0));
+        assert_eq!(Scalar::I8.parse(b"-128.0"), Some(0x80));
+        assert_eq!(Scalar::I32.parse(b"1e3"), Some(1000));
+        assert_eq!(
+            Scalar::I64.parse(b"9007199254740991.0"),
+            Some((1 << 53) - 1)
+        );
+        for (ty, token) in [
+            (Scalar::I32, "1.5"),
+            (Scalar::U8, "256.0"),
+            (Scalar::U8, "-1.0"),
+            (Scalar::I8, "128.0"),
+            (Scalar::U8, "-1"),
+            (Scalar::I32, "nan"),
+            (Scalar::I32, "inf"),
+            (Scalar::I32, "1e-1"),
+            // Beyond 2^53 a float token may name a different integer than the one it rounds to.
+            (Scalar::I64, "9007199254740993.0"),
+            (Scalar::U64, "18446744073709551615.0"),
+        ] {
+            assert_eq!(ty.parse(token.as_bytes()), None, "{ty:?} {token}");
+        }
+        assert_eq!(Scalar::U64.parse(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(Scalar::I64.parse(b"-9223372036854775808"), Some(1 << 63));
     }
 
     #[test]

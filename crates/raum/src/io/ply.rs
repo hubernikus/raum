@@ -464,6 +464,28 @@ mod tests {
     }
 
     #[test]
+    fn reads_integer_properties_written_as_floats() {
+        let file = |label: &str, red: &str| {
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\n\
+                property float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\n\
+                property int label\nelement face 1\nproperty list uchar int vertex_indices\n\
+                end_header\n1 2 3 {red} 0 0 {label}\n3.0 0 1.0 2\n"
+            )
+        };
+        let pc = read(file("-7.0", "255.0").as_bytes()).unwrap();
+        assert_eq!(i32s(&pc, PointCloud::LABELS), [-7]);
+        assert_eq!(f32s(&pc, PointCloud::COLORS), [1.0, 0.0, 0.0]);
+        assert_eq!(read(file("-0", "-0").as_bytes()).unwrap().len(), 1);
+        for (label, red) in [("1.5", "0"), ("0", "256.0"), ("0", "-1.0"), ("0", "0.5")] {
+            assert!(
+                matches!(read(file(label, red).as_bytes()), Err(Error::Format(_))),
+                "{label} {red}"
+            );
+        }
+    }
+
+    #[test]
     fn absurd_counts_fail_before_allocating() {
         for format in ["ascii", "binary_little_endian"] {
             let file = format!(
