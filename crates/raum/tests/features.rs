@@ -611,7 +611,8 @@ fn regularized_covariance_flattens_along_the_estimated_normal_of_collinear_point
     // Integer directions keep the points exactly collinear in f32, so two eigenvalues are 0
     // up to the solver's rounding, with either sign.
     for code in 1..343_i16 {
-        let dir = [code % 7, code / 7 % 7, code / 49].map(|v| f32::from(v - 3));
+        let dir =
+            [code.rem_euclid(7), (code / 7).rem_euclid(7), code / 49].map(|v| f32::from(v - 3));
         let points: Vec<_> = (0..6_u8).map(|i| dir.map(|d| d * f32::from(i))).collect();
         let mut c = cloud(&points);
         estimate_normals(&mut c, Search::Knn(6)).unwrap();
