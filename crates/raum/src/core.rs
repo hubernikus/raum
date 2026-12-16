@@ -321,8 +321,9 @@ pub fn compose<'a>(transforms: impl IntoIterator<Item = &'a Transform>) -> Trans
 /// # Errors
 /// [`Error::Transform`] unless the matrix is finite, its last row is `[0, 0, 0, 1]` and its
 /// upper-left 3x3 block is a rotation, each within 1e-5.
-pub fn transform_from_matrix(m: &Matrix4<f64>) -> Result<Transform> {
+pub fn transform_from_matrix(m: &Matrix4<f32>) -> Result<Transform> {
     const TOL: f64 = 1e-5;
+    let m = m.cast::<f64>();
     if m.iter().any(|v| !v.is_finite()) {
         return Err(Error::Transform("not finite".into()));
     }
@@ -556,7 +557,7 @@ mod tests {
     #[test]
     fn matrix_to_transform_validates() {
         let tf = rot_z_90();
-        let m = tf.cast::<f64>().to_homogeneous();
+        let m = tf.to_homogeneous();
         let back = transform_from_matrix(&m).unwrap();
         assert!(close(
             back.to_homogeneous().as_slice(),
@@ -568,7 +569,7 @@ mod tests {
         let mut scaled = m;
         scaled[(2, 2)] *= 2.0;
         let mut nan = m;
-        nan[(1, 3)] = f64::NAN;
+        nan[(1, 3)] = f32::NAN;
         let mirror = Matrix4::new_nonuniform_scaling(&nalgebra::Vector3::new(-1.0, 1.0, 1.0));
         for bad in [bottom, scaled, nan, mirror] {
             assert!(

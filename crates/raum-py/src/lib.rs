@@ -72,7 +72,7 @@ impl PointCloud {
 
     /// Applies the rigid transform given as a homogeneous 4x4 matrix, in place.
     fn transform(&mut self, py: Python<'_>, matrix: &Bound<'_, PyAny>) -> PyResult<()> {
-        let m = read_array::<f64>(matrix, "float64", &[Some(4), Some(4)])?;
+        let m = read_array::<f32>(matrix, "float32", &[Some(4), Some(4)])?;
         let tf = raum::transform_from_matrix(&Matrix4::from_row_slice(&m))
             .map_err(|e| value_error(&e))?;
         let cloud = &mut self.0;
