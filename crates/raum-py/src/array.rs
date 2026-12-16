@@ -208,8 +208,10 @@ impl Owner {
 
 /// A writable numpy array of `shape` that takes over `data` without a copy.
 ///
-/// numpy and torch write through a raw address here, so this is unsafe code in effect. It is
-/// sound because:
+/// numpy and torch write through a raw address here, so this is unsafe code in effect. The owner
+/// approved it on 2026-12-16 because it saves a full copy (about 28% faster kNN from Python,
+/// half the peak memory). Any change to this pattern, or a new use of it, needs the owner's
+/// confirmation. Every change must keep these invariants, which make it sound:
 /// - The heap buffer of the `Vec` never moves: moving the `Vec` or its `Box` moves only the
 ///   header, and nothing can push to, reallocate or read the vector once `Owner` holds it.
 ///   Dropping a `Vec` of `Copy` elements only frees the buffer, it reads no element.
