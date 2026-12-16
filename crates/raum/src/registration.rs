@@ -58,8 +58,10 @@
 //!   (`Open3D`'s `ICPConvergenceCriteria`, strict `<`, defaults 1e-6), or
 //! - `max_iterations` steps were taken (not converged).
 //!
-//! A zero threshold turns its criterion off, even for a step of exactly zero. With the defaults, the loop stops at the first
-//! criterion that holds. [`Registration::iterations`] counts the steps taken, which is
+//! A zero threshold turns off the whole criterion it belongs to, so `rotation_eps = 0` also
+//! ignores `translation_eps`. That follows from `Open3D`'s strict `<` and holds for the step
+//! criterion too, even for a step of exactly zero, which `small_gicp`'s `<=` would accept.
+//! With the defaults, the loop stops at the first criterion that holds. [`Registration::iterations`] counts the steps taken, which is
 //! `Open3D`'s number of iterations and one more than `small_gicp`'s `iterations` (the index of
 //! its last iteration). Every reported quantity belongs to the returned transform: the loop
 //! always ends with a correspondence search at the final pose, one more than `small_gicp` runs.

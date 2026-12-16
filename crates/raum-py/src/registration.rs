@@ -263,8 +263,8 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 /// `kernel_scale` in the units of the residual distance. The loop stops after
 /// `max_iterations` steps, when a step rotates by at most `rotation_epsilon` radians and
 /// translates by at most `translation_epsilon` metres (`small_gicp`), or when fitness and
-/// RMSE change by less than `relative_fitness` and `relative_rmse` (`Open3D`); 0 turns a
-/// criterion off. Runs without the GIL.
+/// RMSE change by less than `relative_fitness` and `relative_rmse` (`Open3D`); 0 in either
+/// threshold of a criterion turns that criterion off. Runs without the GIL.
 #[pyfunction]
 #[pyo3(signature = (
     source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
