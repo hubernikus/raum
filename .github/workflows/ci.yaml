@@ -24,6 +24,7 @@ jobs:
     name: local pass
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       statuses: read
     outputs:
       passed: ${{ steps.status.outputs.passed }}
@@ -39,7 +40,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           OWNER: ${{ github.repository_owner }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          # A pull request runs on its merge with the base, which equals the head only when the
+          # head is not behind.
+          if [ -n "$BASE" ] \
+            && [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$SHA" --jq .behind_by)" != 0 ]
+          then
+            echo "$SHA is behind the base branch, running the ci job"
+            exit 0
+          fi
           for _ in $(seq 5); do
             if gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" | jq -e --arg owner "$OWNER" \
               'any(.[]; .context == "pre-push" and .state == "success" and .creator.login == $owner)' >/dev/null
