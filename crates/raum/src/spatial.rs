@@ -185,20 +185,14 @@ impl KdTree {
         Ok(out)
     }
 
-    /// [`KdTree::hybrid`] written to `out`, reusing its allocation: for hot loops that run
-    /// one query at a time, such as the correspondence search of ICP.
+    /// The nearest neighbor of `query` at a squared distance of at most `max_dist2` square
+    /// metres, written to `out` (cleared, then at most one neighbor) to reuse its allocation.
     ///
-    /// # Errors
-    /// As [`KdTree::radius`].
-    pub fn hybrid_into(
-        &self,
-        query: [f32; 3],
-        r: f32,
-        k: usize,
-        out: &mut Vec<Neighbor>,
-    ) -> Result<()> {
-        self.search(&self.roots, query, self.knn_k(k), radius2(r)?, out);
-        Ok(())
+    /// For hot loops such as the correspondence search of ICP, which bound the search by the
+    /// [`dist2`] to the previous match: the result equals an unbounded search whenever that
+    /// match lies within the bound, ties included. A NaN bound finds nothing.
+    pub fn nearest_into(&self, query: [f32; 3], max_dist2: f32, out: &mut Vec<Neighbor>) {
+        self.search(&self.roots, query, self.knn_k(1), max_dist2, out);
     }
 
     /// [`KdTree::knn`] for every point of `queries`, in parallel, within its batch segment.
@@ -677,11 +671,14 @@ mod tests {
             index: 7,
             dist2: 0.0,
         }];
-        t.hybrid_into([0.9, 0.0, 0.0], 1.0, 1, &mut out).unwrap();
+        let q = [0.9, 0.0, 0.0];
+        let d = dist2(&PTS[1], &q);
+        t.nearest_into(q, d, &mut out);
         assert_eq!(ids(&out), [1]);
-        t.hybrid_into([0.0, 9.0, 0.0], 1.0, 1, &mut out).unwrap();
+        t.nearest_into(q, d.next_down(), &mut out);
         assert_eq!(out, []);
-        assert!(t.hybrid_into([0.0; 3], -1.0, 1, &mut out).is_err());
+        t.nearest_into([0.0; 3], f32::NAN, &mut out);
+        assert_eq!(out, []);
         for bad in [-1.0, f32::NAN] {
             assert!(matches!(t.radius([0.0; 3], bad), Err(Error::Value(_))));
             assert!(matches!(t.hybrid([0.0; 3], bad, 1), Err(Error::Value(_))));

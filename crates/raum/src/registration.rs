@@ -87,7 +87,7 @@ use crate::core::{Attribute, Error, PointCloud, Result, Transform};
 use crate::features::estimate_covariances;
 use crate::features::{self, Regularization, Search};
 use crate::filter::voxel_downsample;
-use crate::spatial::{KdTree, Neighbor, VoxelHash};
+use crate::spatial::{KdTree, Neighbor, VoxelHash, dist2};
 
 /// Source points per parallel task of the correspondence search; their sums are added in this
 /// fixed order.
@@ -578,13 +578,24 @@ impl<'a> Target<'a> {
         })
     }
 
-    /// The index and position of the correspondence of `q`, the target point or voxel mean
-    /// nearest to it within the distance.
-    fn nearest(&self, q: &Vector3<f64>, s: &Settings, buf: &mut Vec<Neighbor>) -> Option<u32> {
+    /// The index of the correspondence of `q`, the target point or voxel mean nearest to it
+    /// within the distance. `prev`, the previous correspondence or `NONE`, bounds the search.
+    fn nearest(
+        &self,
+        q: &Vector3<f64>,
+        prev: u32,
+        s: &Settings,
+        buf: &mut Vec<Neighbor>,
+    ) -> Option<u32> {
         match self {
-            Self::Points { tree, .. } => {
-                tree.hybrid_into(f32s(q), s.max_correspondence_distance, 1, buf)
-                    .ok()?;
+            Self::Points { view, tree } => {
+                let q = f32s(q);
+                let max = s.max_correspondence_distance;
+                let bound = view
+                    .points
+                    .get(prev as usize)
+                    .map_or(max * max, |p| dist2(p, &q).min(max * max));
+                tree.nearest_into(q, bound, buf);
                 buf.first().map(|n| n.index)
             }
             Self::Voxels {
@@ -747,10 +758,10 @@ impl<'a> Problem<'a> {
                 let mut buf = Vec::with_capacity(1);
                 for (k, slot) in slots.iter_mut().enumerate() {
                     let i = chunk * CHUNK + k;
-                    *slot = NONE;
+                    let last = std::mem::replace(slot, NONE);
                     let Some(local) = self.local(i) else { continue };
                     let pred = rot * local + shift;
-                    let Some(j) = self.tgt.nearest(&pred, self.settings, &mut buf) else {
+                    let Some(j) = self.tgt.nearest(&pred, last, self.settings, &mut buf) else {
                         continue;
                     };
                     *slot = j;
