@@ -40,7 +40,7 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           OWNER: ${{ github.repository_owner }}
         run: |
-          for _ in $(seq 10); do
+          for _ in $(seq 5); do
             if gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" | jq -e --arg owner "$OWNER" \
               'any(.[]; .context == "pre-push" and .state == "success" and .creator.login == $owner)' >/dev/null
             then
