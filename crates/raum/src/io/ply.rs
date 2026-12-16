@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use super::{
-    Builtin, Bytes, Columns, Encoding, Field, Scalar, Slot, Values, check_fits, columns,
-    format_error, parse_token, plan, split_header, tokens, write_body,
+    Builtin, Bytes, Columns, Encoding, Field, Scalar, Slot, Values, check_fits, columns, end_row,
+    format_error, next_row, parse_token, plan, rows, split_header, tokens, write_body,
 };
 use crate::core::{PointCloud, Result};
 
@@ -13,9 +13,9 @@ use crate::core::{PointCloud, Result};
 ///
 /// # Errors
 /// [`crate::Error::Format`] when the header is malformed, uses unknown types or has no
-/// `vertex` element with `x`, `y` and `z`, when the data is shorter than the header says,
-/// ascii data is longer, or the data holds invalid values; [`crate::Error::Io`] when reading
-/// fails. Bytes after binary data are ignored.
+/// `vertex` element with `x`, `y` and `z`, when the data is shorter than the header says, an
+/// ascii row holds more or fewer values than its element, or the data holds invalid values;
+/// [`crate::Error::Io`] when reading fails. Data after the last element is ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
     let (lines, body) = split_header(r, |l| l == "end_header")?;
     let (big, elements) = parse_header(&lines)?;
@@ -28,7 +28,7 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
         pos: 0,
         big: big.unwrap_or(false),
     };
-    let mut text = tokens(&body);
+    let mut lines = rows(&body);
     for el in &elements {
         let is_vertex = el.name == "vertex";
         let fields: Vec<_> = el
@@ -84,6 +84,10 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
             &mut skipped
         };
         for i in 0..el.count {
+            let mut text = tokens(&[]);
+            if big.is_none() {
+                text = tokens(next_row(&mut lines)?);
+            }
             for it in &items {
                 match (it, big) {
                     (Item::Value(s), Some(_)) => cols.set(i, *s, bytes.value(s.ty)?),
@@ -101,13 +105,12 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
                     }
                 }
             }
+            end_row(&mut text)?;
         }
     }
-    // Binary bytes after the last element are ignored: the PLY description does not address
-    // trailing data, PCL ignores it and some exporters append a newline.
-    if big.is_none() && text.next().is_some() {
-        return Err(format_error("the data is longer than the header says"));
-    }
+    // Data after the last element is ignored: the PLY description does not address trailing
+    // data, PCL ignores it (ply_parser.cpp warns about extra ascii data and goes on) and some
+    // exporters append a newline.
     cloud.into_cloud()
 }
 
@@ -472,6 +475,29 @@ mod tests {
                 let long = [&file[..], tail].concat();
                 assert_eq!(read(&long[..]).unwrap(), expected, "{}", tail.len());
             }
+        }
+    }
+
+    #[test]
+    fn ignores_data_after_ascii_elements() {
+        let file = String::from_utf8(write_vec(&sample(20), Encoding::Ascii)).unwrap();
+        let expected = read(file.as_bytes()).unwrap();
+        let last = file.lines().last().unwrap();
+        for tail in [&format!("{last}\n")[..], "garbage \u{1} text", "\n\n  \n"] {
+            let long = file.clone() + tail;
+            assert_eq!(read(long.as_bytes()).unwrap(), expected, "{tail:?}");
+        }
+        let two = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\n\
+            property float y\nproperty float z\nend_header\n";
+        assert!(read(format!("{two}1 2 3\n\n4 5 6\n").as_bytes()).is_ok());
+        for rows in ["1 2\n3 4 5 6\n", "1 2 3 4\n5 6\n", "1 2 3\n4 5 x\n7 8 9\n"] {
+            assert!(
+                matches!(
+                    read(format!("{two}{rows}").as_bytes()),
+                    Err(Error::Format(_))
+                ),
+                "{rows:?}"
+            );
         }
     }
 
