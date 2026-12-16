@@ -175,6 +175,13 @@ def test_transform_projects_drifted_rotation() -> None:
     scaled = DRIFTED @ np.diag([1.0, 1.0, 1.001, 1.0])
     bottom = DRIFTED.copy()
     bottom[3, 0] = 1e-4
-    for bad, msg in [(reflected, "rotation"), (scaled, "rotation"), (bottom, "last row")]:
+    far = DRIFTED.copy()
+    far[0, 3] = 1e39
+    for bad, msg in [
+        (reflected, "rotation"),
+        (scaled, "rotation"),
+        (bottom, "last row"),
+        (far, "transform: translation overflows float32"),
+    ]:
         with pytest.raises(ValueError, match=msg):
             pc.transform(bad)

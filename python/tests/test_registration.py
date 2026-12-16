@@ -128,6 +128,10 @@ def test_init_accepts_drifted_ground_truth(pair: tuple[raum.PointCloud, raum.Poi
     np.testing.assert_array_equal(out[0].transformation, r.transformation)
     with pytest.raises(ValueError, match="rotation"):
         icp(src, tgt, max_correspondence_distance=0.5, init=drifted @ np.diag([-1, 1, 1, 1]))
+    far = TRUTH.copy()
+    far[0, 3] = 1e39
+    with pytest.raises(ValueError, match="transform: translation overflows float32"):
+        icp(src, tgt, max_correspondence_distance=0.5, init=far)
 
 
 def test_bad_input_raises(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None:

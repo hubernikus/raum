@@ -403,7 +403,7 @@ pub fn compose<'a>(transforms: impl IntoIterator<Item = &'a Transform>) -> Trans
 
 /// The rigid transform of a homogeneous 4x4 matrix, checked in f64 before rounding to f32.
 ///
-/// The upper-left 3x3 block may deviate from a rotation by up to 7e-4 in `RᵀR - I`; it is
+/// Each entry of `RᵀR - I` for the upper-left 3x3 block `R` may reach 7e-4; `R` is then
 /// replaced by the nearest rotation.
 ///
 /// # Errors
@@ -436,7 +436,7 @@ pub fn transform_from_matrix<T: Scalar + Into<f64>>(m: &Matrix4<T>) -> Result<Tr
     let translation = Translation3::from(m.fixed_view::<3, 1>(0, 3).into_owned());
     let tf = Isometry3::from_parts(translation, rotation).cast::<f32>();
     if tf.translation.vector.iter().any(|v| !v.is_finite()) {
-        return Err(Error::Transform("translation overflows f32".into()));
+        return Err(Error::Transform("translation overflows float32".into()));
     }
     Ok(tf)
 }
