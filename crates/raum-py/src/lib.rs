@@ -15,7 +15,7 @@ use raum::features::{CURVATURE, Regularization, Search};
 use raum::nalgebra::Matrix4;
 use raum::{Attribute, Buffer};
 
-use crate::array::{cast, copy, count, export, filled, ndarray, scalar};
+use crate::array::{cast, copy, copy_out, count, export, filled, ndarray, scalar};
 
 fn py_err(e: &raum::Error) -> PyErr {
     match e {
@@ -551,12 +551,150 @@ impl KdTree {
     }
 }
 
+// Filters, exposed as `raum.filter`.
+
+type Filtered<'py> = (PointCloud, Bound<'py, PyAny>);
+
+/// Runs the filter `f` on `cloud` without the GIL; returns the kept cloud and the `[M]` int64
+/// indices of its points in `cloud`.
+fn filtered<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    f: impl FnOnce(&raum::PointCloud) -> raum::Result<(raum::PointCloud, Vec<u32>)> + Send,
+) -> PyResult<Filtered<'py>> {
+    let cloud = &cloud.0;
+    let (out, kept) = py.detach(|| f(cloud)).map_err(|e| py_err(&e))?;
+    let kept: Vec<i64> = kept.into_iter().map(i64::from).collect();
+    Ok((PointCloud(out), copy_out(py, &kept, &[kept.len()])?))
+}
+
+/// One point per occupied voxel of side `voxel_size` metres, per cloud of the batch: the
+/// centroid of the points inside. Returns the downsampled cloud, int64 `indices` and
+/// `[M + 1]` int64 `offsets`: output point `v` merges the input points
+/// `indices[offsets[v]:offsets[v + 1]]`, by increasing index.
+///
+/// Voxels are `floor(p / voxel_size)` from the origin, as in `small_gicp` (`Open3D` starts the
+/// grid at the bounding-box corner), and come in the order of their first point. Normals are
+/// summed and renormalised, other float attributes averaged, integer attributes such as labels
+/// take their most frequent row, ties going to the smallest. Non-finite points are dropped.
+/// Runs without the GIL.
+#[pyfunction]
+fn voxel_downsample<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    voxel_size: &Bound<'_, PyAny>,
+) -> PyResult<(PointCloud, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let voxel_size = scalar::<f32>(voxel_size, "voxel_size")?;
+    let cloud = &cloud.0;
+    let (out, groups) = py
+        .detach(|| raum::filter::voxel_downsample(cloud, voxel_size))
+        .map_err(|e| py_err(&e))?;
+    let indices: Vec<i64> = groups.indices.into_iter().map(i64::from).collect();
+    let offsets = groups
+        .offsets
+        .into_iter()
+        .map(i64::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PointCloud(out),
+        copy_out(py, &indices, &[indices.len()])?,
+        copy_out(py, &offsets, &[offsets.len()])?,
+    ))
+}
+
+/// Removes the points whose mean distance to their `k` nearest neighbours, the point itself
+/// included, exceeds the mean over their cloud by more than `std_ratio` standard deviations.
+/// Returns the kept cloud and the int64 indices of its points.
+///
+/// As `Open3D`'s `remove_statistical_outlier`, except that points exactly at the threshold and
+/// the single valid point of a cloud are kept. Non-finite points are removed. Runs without the
+/// GIL.
+#[pyfunction]
+fn remove_statistical_outliers<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    k: &Bound<'_, PyAny>,
+    std_ratio: &Bound<'_, PyAny>,
+) -> PyResult<Filtered<'py>> {
+    let (k, std_ratio) = (count(k, "k")?, scalar::<f32>(std_ratio, "std_ratio")?);
+    filtered(py, cloud, |c| {
+        raum::filter::remove_statistical_outliers(c, k, std_ratio)
+    })
+}
+
+/// Removes the points with fewer than `min_points` other points of their cloud within
+/// `radius` metres, the radius included. Returns the kept cloud and the int64 indices of its
+/// points.
+///
+/// `Open3D`'s `remove_radius_outlier(nb_points, radius)` counts the point itself, so it
+/// matches `min_points = nb_points`, except for points at exactly the radius, which `Open3D`
+/// does not count. Non-finite points are removed. Runs without the GIL.
+#[pyfunction]
+fn remove_radius_outliers<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    min_points: &Bound<'_, PyAny>,
+    radius: &Bound<'_, PyAny>,
+) -> PyResult<Filtered<'py>> {
+    let min_points = count(min_points, "min_points")?;
+    let radius = scalar::<f32>(radius, "radius")?;
+    filtered(py, cloud, |c| {
+        raum::filter::remove_radius_outliers(c, min_points, radius)
+    })
+}
+
+/// Keeps the points inside the axis-aligned box from the `[3]` `min_bound` to `max_bound` in
+/// metres, boundary included. Infinite bounds leave an axis open; a flat box keeps the points
+/// on its plane. Returns the kept cloud and the int64 indices of its points. Runs without the
+/// GIL.
+#[pyfunction]
+fn crop_box<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    min_bound: &Bound<'_, PyAny>,
+    max_bound: &Bound<'_, PyAny>,
+) -> PyResult<Filtered<'py>> {
+    let lo = array::read::<f32>(min_bound, "min_bound", &[Some(3)])?;
+    let hi = array::read::<f32>(max_bound, "max_bound", &[Some(3)])?;
+    let (lo, hi) = ([lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]);
+    filtered(py, cloud, |c| raum::filter::crop_box(c, lo, hi))
+}
+
+/// Keeps the points inside the box of side lengths `extents` in metres centred at the origin
+/// of `pose`, a rigid transform as a homogeneous 4x4 matrix, its edges along the axes of
+/// `pose`, boundary included; `Open3D`'s `OrientedBoundingBox(center, R, extent)` is the pose
+/// with rotation `R` and translation `center`. Returns the kept cloud and the int64 indices of
+/// its points. Runs without the GIL.
+#[pyfunction]
+fn crop_oriented_box<'py>(
+    py: Python<'py>,
+    cloud: &PointCloud,
+    pose: &Bound<'_, PyAny>,
+    extents: &Bound<'_, PyAny>,
+) -> PyResult<Filtered<'py>> {
+    let m = array::read::<f32>(pose, "pose", &[Some(4), Some(4)])?;
+    let pose = raum::transform_from_matrix(&Matrix4::from_row_slice(&m)).map_err(|e| py_err(&e))?;
+    let e = array::read::<f32>(extents, "extents", &[Some(3)])?;
+    let e = [e[0], e[1], e[2]];
+    filtered(py, cloud, |c| raum::filter::crop_oriented_box(c, &pose, e))
+}
+
+fn add_filters(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(voxel_downsample, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_statistical_outliers, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_radius_outliers, m)?)?;
+    m.add_function(wrap_pyfunction!(crop_box, m)?)?;
+    m.add_function(wrap_pyfunction!(crop_oriented_box, m)?)
+}
+
 /// The native module of the `raum` package.
 #[pymodule]
 #[pyo3(name = "_raum")]
 fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PointCloud>()?;
     m.add_class::<KdTree>()?;
+    add_filters(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)
 }
