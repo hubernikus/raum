@@ -81,9 +81,141 @@ impl PointCloud {
     }
 }
 
+/// A new numpy array of `shape` and `dtype` holding `data`.
+fn new_array<'py, T: Element>(
+    py: Python<'py>,
+    data: &[T],
+    shape: &[usize],
+    dtype: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let out = py
+        .import("numpy")?
+        .call_method1("empty", (shape.to_vec(), dtype))?;
+    PyBuffer::<T>::get(&out)?.copy_from_slice(py, data)?;
+    Ok(out)
+}
+
+type Arrays<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+/// A kd-tree over the points of a cloud for exact nearest-neighbor search.
+///
+/// Every search returns int64 indices into the points and float32 squared distances in square
+/// metres, ordered by distance, ties by index.
+#[pyclass(module = "raum", frozen)]
+struct KdTree(raum::spatial::KdTree);
+
+impl KdTree {
+    fn queries(queries: &Bound<'_, PyAny>) -> PyResult<raum::PointCloud> {
+        let data = read_array::<f32>(queries, "float32", &[None, Some(3)])?;
+        raum::PointCloud::new(data).map_err(|e| value_error(&e))
+    }
+
+    /// Runs `search` without the GIL and pads its lists to `[Q, k]` with index -1 and
+    /// distance inf. The arrays are allocated first so that a huge `k` raises `MemoryError`.
+    fn padded(
+        py: Python<'_>,
+        q: usize,
+        k: usize,
+        search: impl FnOnce() -> raum::Result<raum::spatial::NeighborLists> + Send,
+    ) -> PyResult<Arrays<'_>> {
+        let numpy = py.import("numpy")?;
+        let idx_out = numpy.call_method1("empty", ((q, k), "int64"))?;
+        let d2_out = numpy.call_method1("empty", ((q, k), "float32"))?;
+        let (idx, d2) = py
+            .detach(|| {
+                let lists = search()?;
+                let (mut idx, mut d2) = (vec![-1_i64; q * k], vec![f32::INFINITY; q * k]);
+                for i in 0..q {
+                    let (found, dist) = lists.get(i).unwrap_or_default();
+                    for (j, (&f, &d)) in found.iter().zip(dist).enumerate() {
+                        idx[i * k + j] = i64::from(f);
+                        d2[i * k + j] = d;
+                    }
+                }
+                Ok((idx, d2))
+            })
+            .map_err(|e| value_error(&e))?;
+        PyBuffer::<i64>::get(&idx_out)?.copy_from_slice(py, &idx)?;
+        PyBuffer::<f32>::get(&d2_out)?.copy_from_slice(py, &d2)?;
+        Ok((idx_out, d2_out))
+    }
+}
+
+#[pymethods]
+impl KdTree {
+    /// A tree over a `PointCloud` or an `[N, 3]` array of positions; points with a NaN or
+    /// infinite coordinate are never found.
+    #[new]
+    fn new(points: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let tree = if let Ok(cloud) = points.extract::<PyRef<'_, PointCloud>>() {
+            raum::spatial::KdTree::from_cloud(&cloud.0)
+        } else {
+            let data = read_array::<f32>(points, "float32", &[None, Some(3)])?;
+            raum::spatial::KdTree::new(data.as_chunks().0)
+        };
+        tree.map(Self).map_err(|e| value_error(&e))
+    }
+
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The `k` nearest points of each `[Q, 3]` query, as `[Q, k]` indices and squared
+    /// distances, padded with -1 and inf where fewer than `k` points exist.
+    fn knn<'py>(
+        &self,
+        py: Python<'py>,
+        queries: &Bound<'py, PyAny>,
+        k: usize,
+    ) -> PyResult<Arrays<'py>> {
+        let qs = Self::queries(queries)?;
+        Self::padded(py, qs.len(), k, || self.0.knn_batch(&qs, k))
+    }
+
+    /// All points within radius `r` of each `[Q, 3]` query, as flat indices and squared
+    /// distances plus `[Q + 1]` offsets: query `i` found `indices[offsets[i]:offsets[i + 1]]`.
+    fn radius<'py>(
+        &self,
+        py: Python<'py>,
+        queries: &Bound<'py, PyAny>,
+        r: f32,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let qs = Self::queries(queries)?;
+        let lists = py
+            .detach(|| self.0.radius_batch(&qs, r))
+            .map_err(|e| value_error(&e))?;
+        let idx: Vec<i64> = lists.indices.iter().map(|&i| i64::from(i)).collect();
+        let offsets = lists
+            .offsets
+            .iter()
+            .map(|&o| i64::try_from(o))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            new_array(py, &idx, &[idx.len()], "int64")?,
+            new_array(py, &lists.dist2, &[idx.len()], "float32")?,
+            new_array(py, &offsets, &[offsets.len()], "int64")?,
+        ))
+    }
+
+    /// The at most `k` nearest points within radius `r` of each `[Q, 3]` query, padded like
+    /// `knn`.
+    fn hybrid<'py>(
+        &self,
+        py: Python<'py>,
+        queries: &Bound<'py, PyAny>,
+        r: f32,
+        k: usize,
+    ) -> PyResult<Arrays<'py>> {
+        let qs = Self::queries(queries)?;
+        Self::padded(py, qs.len(), k, || self.0.hybrid_batch(&qs, r, k))
+    }
+}
+
 /// The native module of the `raum` package.
 #[pymodule]
 #[pyo3(name = "_raum")]
 fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PointCloud>()
+    m.add_class::<PointCloud>()?;
+    m.add_class::<KdTree>()
 }
