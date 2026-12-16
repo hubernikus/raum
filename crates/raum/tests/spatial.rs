@@ -236,3 +236,34 @@ fn clouds_large_enough_for_a_parallel_build_match_brute_force() {
     let qs = queries(&mut rng, &pts, 4.0);
     check(&pts, &qs, &[1, 7, 40], &[0.0, 0.125, 0.3]);
 }
+
+#[test]
+fn parallel_build_in_a_later_segment_matches_brute_force_and_one_thread() {
+    let mut rng = Rng(9);
+    // Odd sizes, an empty segment, and a segment that starts after others and splits in
+    // parallel twice (at least 2 * 32768 points), so node slots and point starts are offset.
+    let offsets = vec![0, 33, 33, 33 + 70_001, 33 + 70_001 + 65];
+    let pts: Vec<_> = (0..offsets[4])
+        .map(|_| rng.point(2.0).map(|v| (v * 16.0).round() / 16.0))
+        .collect();
+    let cloud = PointCloud::batched(pts.as_flattened().to_vec(), offsets.clone()).unwrap();
+    let tree = KdTree::from_cloud(&cloud).unwrap();
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| KdTree::from_cloud(&cloud).unwrap());
+    assert_eq!(format!("{tree:?}"), format!("{one:?}"));
+    let qoff = vec![0, 20, 25, 85, 105];
+    let qs: Vec<_> = (0..qoff[4]).map(|_| rng.point(2.2)).collect();
+    let qcloud = PointCloud::batched(qs.as_flattened().to_vec(), qoff.clone()).unwrap();
+    let knn = tree.knn_batch(&qcloud, 12).unwrap();
+    let hybrid = tree.hybrid_batch(&qcloud, 0.125, 5).unwrap();
+    for b in 0..4 {
+        for (i, &q) in qs.iter().enumerate().take(qoff[b + 1]).skip(qoff[b]) {
+            let seg = offsets[b]..offsets[b + 1];
+            assert_eq!(row(&knn, i), brute(&pts, seg.clone(), q, 12, f32::INFINITY));
+            assert_eq!(row(&hybrid, i), brute(&pts, seg, q, 5, 0.125));
+        }
+    }
+}
