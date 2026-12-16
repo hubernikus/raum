@@ -266,6 +266,10 @@ impl PointCloud {
     }
 
     /// Applies the rigid transform given as a homogeneous 4x4 matrix, in place.
+    ///
+    /// Runs without the GIL and holds the cloud exclusively meanwhile: other threads that
+    /// use the cloud then raise `RuntimeError` (already mutably borrowed) instead of reading
+    /// half-moved points.
     fn transform(&mut self, py: Python<'_>, matrix: &Bound<'_, PyAny>) -> PyResult<()> {
         let m = array::read::<f32>(matrix, &[Some(4), Some(4)])?;
         let tf =
