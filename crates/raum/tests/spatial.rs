@@ -221,3 +221,18 @@ fn results_do_not_depend_on_thread_count() {
     assert_eq!(many, one);
     assert_eq!(many.offsets.last(), Some(&50_000));
 }
+
+#[test]
+fn clouds_large_enough_for_a_parallel_build_match_brute_force() {
+    let mut rng = Rng(8);
+    // Grid points (ties) and exact copies of earlier points (duplicates), over the size above
+    // which subtrees build in parallel.
+    let mut pts: Vec<_> = (0..30_000)
+        .map(|_| rng.point(4.0).map(|v| (v * 8.0).round() / 8.0))
+        .collect();
+    for i in 0..10_000 {
+        pts.push(pts[i * 3]);
+    }
+    let qs = queries(&mut rng, &pts, 4.0);
+    check(&pts, &qs, &[1, 7, 40], &[0.0, 0.125, 0.3]);
+}
