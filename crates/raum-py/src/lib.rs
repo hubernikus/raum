@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use raum::features::{CURVATURE, Regularization, Search};
 use raum::nalgebra::Matrix4;
 use raum::{Attribute, Buffer};
 
@@ -30,9 +31,10 @@ fn py_err(e: &raum::Error) -> PyErr {
 fn read_attribute(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Attribute> {
     let arr = ndarray(obj)?;
     let float = match name {
-        raum::PointCloud::NORMALS | raum::PointCloud::COLORS | raum::PointCloud::COVARIANCES => {
-            true
-        }
+        raum::PointCloud::NORMALS
+        | raum::PointCloud::COLORS
+        | raum::PointCloud::COVARIANCES
+        | CURVATURE => true,
         raum::PointCloud::LABELS => false,
         _ => match arr
             .getattr("dtype")?
@@ -97,6 +99,27 @@ impl PointCloud {
     fn set(&mut self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let attr = read_attribute(name, value)?;
         self.0.set_attribute(name, attr).map_err(|e| py_err(&e))
+    }
+
+    /// Runs `f` on the cloud without the GIL, holding it exclusively meanwhile.
+    fn detach_mut(
+        &mut self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut raum::PointCloud) -> raum::Result<()> + Send,
+    ) -> PyResult<()> {
+        let cloud = &mut self.0;
+        py.detach(|| f(cloud)).map_err(|e| py_err(&e))
+    }
+}
+
+/// The neighbourhood search of the `knn` and `radius` arguments: either alone, or both for the
+/// at most `knn` nearest points within `radius`.
+fn search(knn: Option<usize>, radius: Option<f32>) -> PyResult<Search> {
+    match (knn, radius) {
+        (Some(k), None) => Ok(Search::Knn(k)),
+        (None, Some(r)) => Ok(Search::Radius(r)),
+        (Some(k), Some(radius)) => Ok(Search::Hybrid { radius, k }),
+        (None, None) => Err(PyValueError::new_err("set knn, radius or both")),
     }
 }
 
@@ -277,6 +300,101 @@ impl PointCloud {
         let cloud = &mut self.0;
         py.detach(|| cloud.transform(&tf));
         Ok(())
+    }
+
+    /// Sets `normals` to the unit normal of each point's neighbourhood and the attribute
+    /// `curvature` to its surface variation `λ0 / (λ0 + λ1 + λ2)`, in place.
+    ///
+    /// The neighbourhood is the `knn` nearest points, all points within `radius` metres, or
+    /// with both the at most `knn` nearest within `radius`; the point itself counts. The
+    /// normals are not oriented. Points with fewer than 3 neighbours, coincident neighbours
+    /// or a non-finite coordinate get the normal `[0, 0, 0]` and the curvature NaN. Runs
+    /// without the GIL and holds the cloud exclusively meanwhile, like `transform`.
+    #[pyo3(signature = (*, knn = None, radius = None))]
+    fn estimate_normals(
+        &mut self,
+        py: Python<'_>,
+        knn: Option<usize>,
+        radius: Option<f32>,
+    ) -> PyResult<()> {
+        let search = search(knn, radius)?;
+        self.detach_mut(py, |c| raum::features::estimate_normals(c, search))
+    }
+
+    /// Sets `covariances` to the covariance of each point's neighbourhood (chosen as in
+    /// `estimate_normals`), normalised by the number of points, in place.
+    ///
+    /// With `plane_epsilon`, each covariance keeps its eigenvectors and gets the eigenvalues
+    /// `(plane_epsilon, 1, 1)`, the plane model of generalized ICP (`small_gicp` uses 1e-3).
+    /// Invalid neighbourhoods get the identity. Runs without the GIL and holds the cloud
+    /// exclusively meanwhile, like `transform`.
+    #[pyo3(signature = (*, knn = None, radius = None, plane_epsilon = None))]
+    fn estimate_covariances(
+        &mut self,
+        py: Python<'_>,
+        knn: Option<usize>,
+        radius: Option<f32>,
+        plane_epsilon: Option<f32>,
+    ) -> PyResult<()> {
+        let search = search(knn, radius)?;
+        let reg = plane_epsilon.map(|epsilon| Regularization::Plane { epsilon });
+        self.detach_mut(py, |c| raum::features::estimate_covariances(c, search, reg))
+    }
+
+    /// Flips each normal to point towards `location`, a `[3]` point in metres for every cloud
+    /// of the batch or `[B, 3]` with one per cloud, in place. Normals perpendicular to the
+    /// view ray and `[0, 0, 0]` stay. Runs without the GIL and holds the cloud exclusively
+    /// meanwhile, like `transform`.
+    fn orient_normals_towards_camera_location(
+        &mut self,
+        py: Python<'_>,
+        location: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (data, shape) = copy::<f32>(&cast::<f32>(&ndarray(location)?, "location")?)?;
+        let mut points = data.as_chunks::<3>().0.to_vec();
+        match shape[..] {
+            [3] => points = vec![points[0]; self.0.batch_size()],
+            [_, 3] => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "expected an array of shape (3) or (B, 3), got {shape:?}"
+                )));
+            }
+        }
+        self.detach_mut(py, |c| {
+            raum::features::orient_normals_towards_points(c, &points)
+        })
+    }
+
+    /// Flips each normal to have a non-negative component along the `[3]` `direction`, in
+    /// place. Normals perpendicular to it and `[0, 0, 0]` stay. Runs without the GIL and holds
+    /// the cloud exclusively meanwhile, like `transform`.
+    fn orient_normals_to_align_with_direction(
+        &mut self,
+        py: Python<'_>,
+        direction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let d = array::read::<f32>(direction, "direction", &[Some(3)])?;
+        let d = [d[0], d[1], d[2]];
+        self.detach_mut(py, |c| {
+            raum::features::orient_normals_towards_direction(c, d)
+        })
+    }
+
+    /// Orients the normals consistently by propagation along the minimum spanning tree of the
+    /// `k`-nearest-neighbour graph (Hoppe et al. 1992), in place.
+    ///
+    /// Unlike `Open3D`, the graph has only the kNN edges, so parts that no edge joins are
+    /// oriented independently, each from its highest point with the normal turned to
+    /// non-negative z (`Open3D` adds Delaunay edges and starts from the lowest point, turned to
+    /// negative z); closed surfaces get outward normals. Normals `[0, 0, 0]` stay. Runs
+    /// without the GIL and holds the cloud exclusively meanwhile, like `transform`.
+    fn orient_normals_consistent_tangent_plane(
+        &mut self,
+        py: Python<'_>,
+        k: usize,
+    ) -> PyResult<()> {
+        self.detach_mut(py, |c| raum::features::orient_normals_consistently(c, k))
     }
 }
 
