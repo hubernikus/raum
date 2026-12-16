@@ -147,11 +147,13 @@ impl KdTree {
     /// infinite coordinate are never found.
     #[new]
     fn new(points: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = points.py();
         let tree = if let Ok(cloud) = points.extract::<PyRef<'_, PointCloud>>() {
-            raum::spatial::KdTree::from_cloud(&cloud.0)
+            let cloud = &cloud.0;
+            py.detach(|| raum::spatial::KdTree::from_cloud(cloud))
         } else {
             let data = read_array::<f32>(points, "float32", &[None, Some(3)])?;
-            raum::spatial::KdTree::new(data.as_chunks().0)
+            py.detach(|| raum::spatial::KdTree::new(data.as_chunks().0))
         };
         tree.map(Self).map_err(|e| value_error(&e))
     }
