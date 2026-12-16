@@ -489,15 +489,30 @@ mod tests {
         }
         let two = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\n\
             property float y\nproperty float z\nend_header\n";
-        assert!(read(format!("{two}1 2 3\n\n4 5 6\n").as_bytes()).is_ok());
-        for rows in ["1 2\n3 4 5 6\n", "1 2 3 4\n5 6\n", "1 2 3\n4 5 x\n7 8 9\n"] {
-            assert!(
-                matches!(
-                    read(format!("{two}{rows}").as_bytes()),
-                    Err(Error::Format(_))
-                ),
-                "{rows:?}"
-            );
+        // CRLF, blank lines, list lengths per row and a last row without newline.
+        let with_list = two.replace("end_header", "property list uchar int l\nend_header");
+        let pc = read(format!("{with_list}1 2 3 2 7 8\r\n\r\n \t\n4 5 6 0").as_bytes()).unwrap();
+        assert_eq!(
+            pc.positions().as_slice().unwrap(),
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        // One row per line, as in PCL: a row split across lines is malformed.
+        for (rows, msg) in [
+            ("1 2 3\n", "the data ends early"),
+            (
+                "1 2\n3 4 5 6\n",
+                "a row holds fewer values than the header says",
+            ),
+            (
+                "1 2 3 4\n5 6\n",
+                "a row holds more values than the header says",
+            ),
+            ("1 2 3\n4 5 x\n7 8 9\n", "\"x\" is not a valid F32 value"),
+        ] {
+            match read(format!("{two}{rows}").as_bytes()) {
+                Err(Error::Format(m)) => assert_eq!(m, msg, "{rows:?}"),
+                other => panic!("{rows:?}: {other:?}"),
+            }
         }
     }
 

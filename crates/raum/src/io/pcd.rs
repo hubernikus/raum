@@ -634,15 +634,29 @@ mod tests {
             assert_eq!(read(long.as_bytes()).unwrap(), expected, "{tail:?}");
         }
         let two = "FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nWIDTH 2\nDATA ascii\n";
-        assert!(read(format!("{two}1 2 3\n\n4 5 6\n").as_bytes()).is_ok());
-        for rows in ["1 2\n3 4 5 6\n", "1 2 3 4\n5 6\n", "1 2 3\n4 5 x\n7 8 9\n"] {
-            assert!(
-                matches!(
-                    read(format!("{two}{rows}").as_bytes()),
-                    Err(Error::Format(_))
-                ),
-                "{rows:?}"
-            );
+        // CRLF, blank lines and a last row without newline.
+        let pc = read(format!("{two}1 2 3\r\n\r\n \t\n4 5 6").as_bytes()).unwrap();
+        assert_eq!(
+            pc.positions().as_slice().unwrap(),
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        // One row per line, as in PCL: a row split across lines is malformed.
+        for (rows, msg) in [
+            ("1 2 3\n", "the data ends early"),
+            (
+                "1 2\n3 4 5 6\n",
+                "a row holds fewer values than the header says",
+            ),
+            (
+                "1 2 3 4\n5 6\n",
+                "a row holds more values than the header says",
+            ),
+            ("1 2 3\n4 5 x\n7 8 9\n", "\"x\" is not a valid F32 value"),
+        ] {
+            match read(format!("{two}{rows}").as_bytes()) {
+                Err(Error::Format(m)) => assert_eq!(m, msg, "{rows:?}"),
+                other => panic!("{rows:?}: {other:?}"),
+            }
         }
     }
 
