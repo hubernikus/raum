@@ -4,7 +4,9 @@
 #![cfg(test)]
 
 use raum::features::{Regularization, Search, estimate_covariances, estimate_normals};
-use raum::nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
+use raum::nalgebra::{
+    Isometry3, Matrix4, Matrix6, Point3, Rotation3, Translation3, UnitQuaternion, Vector3,
+};
 use raum::registration::{
     Kernel, Method, Optimizer, Registration, Settings, VoxelNeighbors, evaluate, icp, preprocess,
 };
@@ -573,4 +575,197 @@ fn preprocess_downsamples_and_adds_features() {
     let (rot, trans) = errors(&r, &truth());
     assert!(rot < 0.5 && trans < 0.01, "{rot}° {trans} m");
     assert!(matches!(preprocess(&dense, 0.0, 10), Err(Error::Value(_))));
+}
+
+/// One scan of `registration_fixtures.py`: a bumpy floor and two walls with 4 mm of noise.
+fn fixture_scan(seed: u64) -> Vec<[f64; 3]> {
+    let mut rng = Rng(seed);
+    (0..500)
+        .map(|_| {
+            let (s, u, v) = (rng.unit(), 2.0 * rng.unit() - 1.0, rng.unit());
+            let p = if s < 0.4 {
+                let y = 2.0 * v - 1.0;
+                [u, y, 0.1 * u * u - 0.05 * y + 0.08 * u * y]
+            } else if s < 0.7 {
+                [u, 1.0 + 0.1 * u * v - 0.05 * v * v, v]
+            } else {
+                [1.0 + 0.07 * u * u - 0.1 * v, u, v]
+            };
+            p.map(|c| c + 0.004 * (rng.unit() - 0.5))
+        })
+        .collect()
+}
+
+/// The source and target of `registration_fixtures.py`, bit for bit, with features.
+#[expect(clippy::cast_possible_truncation, reason = "clouds store f32")]
+fn fixture_clouds() -> (PointCloud, PointCloud) {
+    let (qw, qx, qy, qz) = (1.0_f64, 0.02_f64, -0.03_f64, 0.05_f64);
+    let norm = (qw * qw + qx * qx + qy * qy + qz * qz).sqrt();
+    let (qw, qx, qy, qz) = (qw / norm, qx / norm, qy / norm, qz / norm);
+    let r = [
+        [
+            1.0 - 2.0 * (qy * qy + qz * qz),
+            2.0 * (qx * qy - qw * qz),
+            2.0 * (qx * qz + qw * qy),
+        ],
+        [
+            2.0 * (qx * qy + qw * qz),
+            1.0 - 2.0 * (qx * qx + qz * qz),
+            2.0 * (qy * qz - qw * qx),
+        ],
+        [
+            2.0 * (qx * qz - qw * qy),
+            2.0 * (qy * qz + qw * qx),
+            1.0 - 2.0 * (qx * qx + qy * qy),
+        ],
+    ];
+    let t = [0.1, -0.05, 0.08];
+    let moved: Vec<[f64; 3]> = fixture_scan(2)
+        .iter()
+        .map(|p| [0, 1, 2].map(|i| r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2] + t[i]))
+        .collect();
+    let to_cloud = |pts: &[[f64; 3]]| {
+        with_features(PointCloud::new(pts.iter().flatten().map(|&c| c as f32).collect()).unwrap())
+    };
+    (to_cloud(&fixture_scan(1)), to_cloud(&moved))
+}
+
+/// A reference result of `registration_fixtures.py`.
+struct Reference {
+    pose: Isometry3<f64>,
+    iterations: usize,
+    inliers: usize,
+    fitness: f64,
+    rmse: f64,
+    error: f64,
+    h: Matrix6<f64>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "counts stored as f64"
+)]
+fn references() -> (Vec<f64>, Vec<Reference>) {
+    let data: Vec<f64> = include_bytes!("data/registration.bin")
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| f64::from_le_bytes(*b))
+        .collect();
+    let refs = data[6..]
+        .as_chunks::<57>()
+        .0
+        .iter()
+        .map(|r| {
+            let m = Matrix4::from_row_slice(&r[..16]);
+            let rot = Rotation3::from_matrix(&m.fixed_view::<3, 3>(0, 0).into());
+            Reference {
+                pose: Isometry3::from_parts(
+                    Translation3::new(m[(0, 3)], m[(1, 3)], m[(2, 3)]),
+                    UnitQuaternion::from_rotation_matrix(&rot),
+                ),
+                iterations: r[16] as usize,
+                inliers: r[17] as usize,
+                fitness: r[18],
+                rmse: r[19],
+                error: r[20],
+                h: Matrix6::from_row_slice(&r[21..]),
+            }
+        })
+        .collect();
+    (data[..6].to_vec(), refs)
+}
+
+/// raum reaches the optima of `small_gicp` (Levenberg-Marquardt, its step criterion) and
+/// `Open3D` (Gauss-Newton or closed form, its fitness and RMSE criterion) in the same number of
+/// steps, on independently sampled noisy scans where the optimum is not the true motion.
+#[test]
+fn parity_with_small_gicp_and_open3d() {
+    let (source, target) = fixture_clouds();
+    let (sums, refs) = references();
+    for (c, cloud) in [&source, &target].iter().enumerate() {
+        let pts = cloud.positions().as_slice().unwrap();
+        for d in 0..3 {
+            let sum: f64 = pts.iter().skip(d).step_by(3).map(|&v| f64::from(v)).sum();
+            assert!((sum - sums[3 * c + d]).abs() < 1e-9, "inputs differ");
+        }
+    }
+    let sg = Settings {
+        optimizer: Optimizer::LEVENBERG_MARQUARDT,
+        relative_fitness: 0.0,
+        relative_rmse: 0.0,
+        max_correspondence_distance: 0.5,
+        max_iterations: 100,
+        ..Settings::default()
+    };
+    let o3d = Settings {
+        rotation_eps: 0.0,
+        translation_eps: 0.0,
+        relative_fitness: 1e-6,
+        relative_rmse: 1e-6,
+        ..sg
+    };
+    let vgicp = Method::Vgicp {
+        voxel_size: 0.25,
+        neighbors: VoxelNeighbors::Center,
+    };
+    let cases = [
+        ("sg_icp", Method::PointToPoint, sg),
+        ("sg_plane", Method::PointToPlane, sg),
+        ("sg_gicp", Method::Gicp, sg),
+        ("sg_vgicp", vgicp, sg),
+        (
+            "o3d_p2p",
+            Method::PointToPoint,
+            Settings {
+                optimizer: Optimizer::ClosedForm,
+                ..o3d
+            },
+        ),
+        (
+            "o3d_plane",
+            Method::PointToPlane,
+            Settings {
+                optimizer: Optimizer::GAUSS_NEWTON,
+                ..o3d
+            },
+        ),
+        (
+            "o3d_gicp",
+            Method::Gicp,
+            Settings {
+                optimizer: Optimizer::GAUSS_NEWTON,
+                ..o3d
+            },
+        ),
+    ];
+    for ((name, method, s), want) in cases.into_iter().zip(&refs) {
+        let r = run(&source, &target, &Settings { method, ..s });
+        let (rot, trans) = errors(&r, &want.pose);
+        // small_gicp's PLANE_ICP minimises another error (see the module docs); Open3D's
+        // GICP derives its covariances from its own normals.
+        let (rot_tol, trans_tol) = match name {
+            "sg_plane" => (0.5, 5e-3),
+            "o3d_gicp" => (1e-4, 1e-6),
+            _ => (1e-5, 1e-7),
+        };
+        let msg = format!("{name}: {rot:.1e} deg {trans:.1e} m");
+        assert!(rot < rot_tol && trans < trans_tol, "{msg}");
+        assert_eq!(r.inliers, want.inliers, "{msg}");
+        if name.starts_with("sg") {
+            // small_gicp counts the iterations before its last step and reports the
+            // statistics at the pose before that step.
+            if name != "sg_plane" {
+                assert_eq!(r.iterations, want.iterations + 1, "{msg}");
+                assert!((r.error - want.error).abs() < 1e-2 * want.error, "{msg}");
+                let h = (r.information - want.h).norm() / want.h.norm();
+                assert!(h < 1e-2, "{msg}: H {h:.1e}");
+            }
+        } else {
+            assert_eq!(r.iterations, want.iterations, "{msg}");
+            assert!((r.fitness - want.fitness).abs() < 1e-12, "{msg}");
+            assert!((r.inlier_rmse - want.rmse).abs() < 1e-8, "{msg}");
+        }
+    }
 }
