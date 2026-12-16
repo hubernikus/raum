@@ -24,26 +24,32 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-RUN arch=$(uname -m) \
-    && case $arch in \
-        x86_64) sum=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 ;; \
-        aarch64) sum=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 ;; \
-    esac \
-    && name=sccache-v${SCCACHE_VERSION}-$arch-unknown-linux-musl \
-    && curl -sSfL -o /tmp/sccache.tar.gz \
-        https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/$name.tar.gz \
-    && echo "$sum  /tmp/sccache.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 $name/sccache \
-    && rm /tmp/sccache.tar.gz \
-    && mkdir -p -m 1777 /var/cache/sccache
+# Prebuilt, checksummed binaries: compiling cargo-deny took minutes of every image build.
+RUN set -e; \
+    arch=$(uname -m); \
+    case $arch in \
+        x86_64) sccache_sum=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 \
+            deny_sum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;; \
+        aarch64) sccache_sum=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 \
+            deny_sum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;; \
+    esac; \
+    fetch() { \
+        curl -sSfL -o /tmp/tool.tar.gz "$1/$2.tar.gz"; \
+        echo "$3  /tmp/tool.tar.gz" | sha256sum -c -; \
+        tar -xzf /tmp/tool.tar.gz -C /usr/local/bin --strip-components=1 "$2/$4"; \
+        rm /tmp/tool.tar.gz; \
+    }; \
+    fetch https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION} \
+        sccache-v${SCCACHE_VERSION}-$arch-unknown-linux-musl $sccache_sum sccache; \
+    fetch https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION} \
+        cargo-deny-${CARGO_DENY_VERSION}-$arch-unknown-linux-musl $deny_sum cargo-deny; \
+    mkdir -p -m 1777 /var/cache/sccache
 
 # World-writable so the host uid can build and cache crates.
 RUN curl -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal \
         --default-toolchain ${RUST_VERSION} --component rustfmt,clippy \
     && ln -s /opt/rust/rustup/toolchains/${RUST_VERSION}-* /opt/rust/toolchain \
-    && env -u RUSTC_WRAPPER cargo install --locked cargo-deny@${CARGO_DENY_VERSION} \
-    && rm -rf /opt/rust/cargo/registry/* /opt/rust/cargo/git \
     && mkdir -p /opt/rust/cargo/registry \
     && chmod -R a+rwX /opt/rust
 
