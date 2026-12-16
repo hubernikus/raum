@@ -297,7 +297,7 @@ impl PointCloud {
     /// use the cloud then raise `RuntimeError` (already mutably borrowed) instead of reading
     /// half-moved points.
     fn transform(&mut self, py: Python<'_>, matrix: &Bound<'_, PyAny>) -> PyResult<()> {
-        let m = array::read::<f32>(matrix, "matrix", &[Some(4), Some(4)])?;
+        let m = array::read::<f64>(matrix, "matrix", &[Some(4), Some(4)])?;
         let tf =
             raum::transform_from_matrix(&Matrix4::from_row_slice(&m)).map_err(|e| py_err(&e))?;
         let cloud = &mut self.0;
@@ -674,7 +674,7 @@ fn crop_oriented_box<'py>(
     pose: &Bound<'_, PyAny>,
     extents: &Bound<'_, PyAny>,
 ) -> PyResult<Filtered<'py>> {
-    let m = array::read::<f32>(pose, "pose", &[Some(4), Some(4)])?;
+    let m = array::read::<f64>(pose, "pose", &[Some(4), Some(4)])?;
     let pose = raum::transform_from_matrix(&Matrix4::from_row_slice(&m)).map_err(|e| py_err(&e))?;
     let e = array::read::<f32>(extents, "extents", &[Some(3)])?;
     let e = [e[0], e[1], e[2]];

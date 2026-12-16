@@ -149,3 +149,39 @@ def test_transform_rotates_normals() -> None:
     np.testing.assert_allclose(pc.positions, [[1.0, 2.0, 3.0]])
     np.testing.assert_allclose(pc.attribute("normals"), [[0.0, 1.0, 0.0]], atol=1e-6)
     np.testing.assert_allclose(pc.attribute("colors"), [[0.1, 0.2, 0.3]])
+
+
+# 3DMatch 7-scenes-redkitchen gt.log pair (0, 1): orthonormal only to 1.3e-5.
+DRIFTED = np.array(
+    [
+        [9.96926560e-01, 6.68735757e-02, -4.06664421e-02, -1.15576939e-01],
+        [-6.61289946e-02, 9.97617877e-01, 1.94008687e-02, -3.87705398e-02],
+        [4.18675510e-02, -1.66517807e-02, 9.98977765e-01, 1.14874890e-01],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+)
+
+
+def test_transform_projects_drifted_rotation() -> None:
+    """A slightly non-orthonormal pose applies its nearest rotation; non-rigid ones raise."""
+    u, _, vt = np.linalg.svd(DRIFTED[:3, :3])
+    nearest = u @ vt
+    pts = np.eye(3)
+    pc = raum.PointCloud(pts)
+    pc.transform(DRIFTED)
+    np.testing.assert_allclose(pc.positions, pts @ nearest.T + DRIFTED[:3, 3], atol=1e-6)
+    reflected = DRIFTED.copy()
+    reflected[:, 0] *= -1
+    scaled = DRIFTED @ np.diag([1.0, 1.0, 1.001, 1.0])
+    bottom = DRIFTED.copy()
+    bottom[3, 0] = 1e-4
+    far = DRIFTED.copy()
+    far[0, 3] = 1e39
+    for bad, msg in [
+        (reflected, "rotation"),
+        (scaled, "rotation"),
+        (bottom, "last row"),
+        (far, "transform: translation overflows float32"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            pc.transform(bad)

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use nalgebra::{Isometry3, Matrix3, Matrix4, Rotation3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{
+    Isometry3, Matrix3, Matrix4, Rotation3, Scalar, Translation3, UnitQuaternion, Vector3,
+};
 
 /// The error type of raum.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,27 +401,44 @@ pub fn compose<'a>(transforms: impl IntoIterator<Item = &'a Transform>) -> Trans
     acc.cast::<f32>()
 }
 
-/// The rigid transform of a homogeneous 4x4 matrix.
+/// The rigid transform of a homogeneous 4x4 matrix, checked in f64 before rounding to f32.
+///
+/// Each entry of `RᵀR - I` for the upper-left 3x3 block `R` may reach 7e-4; `R` is then
+/// replaced by the nearest rotation.
 ///
 /// # Errors
-/// [`Error::Transform`] unless the matrix is finite, its last row is `[0, 0, 0, 1]` and its
-/// upper-left 3x3 block is a rotation, each within 1e-5.
-pub fn transform_from_matrix(m: &Matrix4<f32>) -> Result<Transform> {
-    const TOL: f64 = 1e-5;
-    let m = m.cast::<f64>();
+/// [`Error::Transform`] unless the matrix is finite, its translation fits f32, its last row
+/// is `[0, 0, 0, 1]` within 1e-5 and its upper-left 3x3 block is a proper rotation within
+/// 7e-4.
+pub fn transform_from_matrix<T: Scalar + Into<f64>>(m: &Matrix4<T>) -> Result<Transform> {
+    // Ground-truth poses from chained SLAM drift off orthonormal: the 3DMatch benchmark gt.log
+    // files reach 5.1e-4 (7-scenes-redkitchen), far above their print precision. 7e-4 accepts
+    // them and still rejects a 1e-3 shear or scale.
+    const ROT_TOL: f64 = 7e-4;
+    const ROW_TOL: f64 = 1e-5;
+    let m = m.map(Into::<f64>::into);
     if m.iter().any(|v| !v.is_finite()) {
         return Err(Error::Transform("not finite".into()));
     }
-    if (m.row(3) - Matrix4::identity().row(3)).amax() > TOL {
+    if (m.row(3) - Matrix4::identity().row(3)).amax() > ROW_TOL {
         return Err(Error::Transform("last row is not [0, 0, 0, 1]".into()));
     }
     let r = m.fixed_view::<3, 3>(0, 0).into_owned();
-    if (r.transpose() * r - Matrix3::identity()).amax() > TOL || r.determinant() <= 0.0 {
+    if (r.transpose() * r - Matrix3::identity()).amax() > ROT_TOL || r.determinant() <= 0.0 {
         return Err(Error::Transform("not a rotation".into()));
     }
-    let rotation = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix(&r));
+    // Nearest rotation in the Frobenius norm; det(r) > 0 makes det(UVᵀ) = +1.
+    let svd = r.svd(true, true);
+    let (Some(u), Some(v_t)) = (svd.u, svd.v_t) else {
+        return Err(Error::Transform("not a rotation".into()));
+    };
+    let rotation = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(u * v_t));
     let translation = Translation3::from(m.fixed_view::<3, 1>(0, 3).into_owned());
-    Ok(Isometry3::from_parts(translation, rotation).cast::<f32>())
+    let tf = Isometry3::from_parts(translation, rotation).cast::<f32>();
+    if tf.translation.vector.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Transform("translation overflows float32".into()));
+    }
+    Ok(tf)
 }
 
 impl PointCloud {
@@ -801,6 +820,57 @@ mod tests {
         shear[(0, 1)] = 1e-3;
         let inversion = Matrix4::new_nonuniform_scaling(&Vector3::new(-1.0, -1.0, -1.0));
         for bad in [shear, inversion] {
+            assert!(
+                matches!(transform_from_matrix(&bad), Err(Error::Transform(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::unreadable_literal, reason = "copied verbatim from gt.log")]
+    fn matrix_check_projects_drifted_ground_truth_and_rejects_non_rigid() {
+        // 3DMatch 7-scenes-redkitchen gt.log, pairs (0, 1) and (0, 39).
+        #[rustfmt::skip]
+        let pair_0_1 = Matrix4::<f64>::new(
+            9.96926560e-01, 6.68735757e-02, -4.06664421e-02, -1.15576939e-01,
+            -6.61289946e-02, 9.97617877e-01, 1.94008687e-02, -3.87705398e-02,
+            4.18675510e-02, -1.66517807e-02, 9.98977765e-01, 1.14874890e-01,
+            0.0, 0.0, 0.0, 1.0,
+        );
+        #[rustfmt::skip]
+        let pair_0_39 = Matrix4::<f64>::new(
+            6.71710116e-01, -5.05271520e-01, 5.41341947e-01, -3.49363580e-01,
+            3.29799750e-01, 8.58532310e-01, 3.92049444e-01, -6.78959205e-01,
+            -6.62994661e-01, -8.48368630e-02, 7.43463065e-01, 3.78841088e-01,
+            0.0, 0.0, 0.0, 1.0,
+        );
+        let deviation = |m: &Matrix3<f64>| (m.transpose() * m - Matrix3::identity()).amax();
+        for (m, drift) in [(pair_0_1, 1.3e-5), (pair_0_39, 5.0e-4)] {
+            let r = m.fixed_view::<3, 3>(0, 0).into_owned();
+            assert!(deviation(&r) > drift, "{}", deviation(&r));
+            let tf = transform_from_matrix(&m).unwrap().cast::<f64>();
+            let out = tf.rotation.to_rotation_matrix().into_inner();
+            assert!(
+                deviation(&out) < 4.0 * f64::from(f32::EPSILON),
+                "{}",
+                deviation(&out)
+            );
+            assert!((out - r).amax() < drift, "{}", (out - r).amax());
+            let t = m.fixed_view::<3, 1>(0, 3).into_owned();
+            assert!((tf.translation.vector - t).amax() < 1e-7);
+        }
+
+        let mut reflected = pair_0_1;
+        reflected.set_column(0, &-pair_0_1.column(0));
+        let scaled = pair_0_1 * Matrix4::new_nonuniform_scaling(&Vector3::repeat(1.001));
+        let scaled_axis =
+            pair_0_1 * Matrix4::new_nonuniform_scaling(&Vector3::new(1.0, 1.0, 1.001));
+        let mut bottom = pair_0_1;
+        bottom[(3, 2)] = 1e-4;
+        let mut far = pair_0_1;
+        far[(0, 3)] = 1e40;
+        for bad in [reflected, scaled, scaled_axis, bottom, far] {
             assert!(
                 matches!(transform_from_matrix(&bad), Err(Error::Transform(_))),
                 "{bad}"
