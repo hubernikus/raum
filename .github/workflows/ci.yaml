@@ -29,11 +29,11 @@ jobs:
       passed: ${{ steps.status.outputs.passed }}
     steps:
       # Only the repository owner can post the "pre-push" status, and the hook posts it only
-      # for the exact commit it tested, a few seconds after the push lands. Scheduled, manual
-      # and called runs never skip.
+      # for the exact commit it tested, a few seconds after the push lands. Manual runs and
+      # runs called by another workflow (github.workflow is then the caller's) never skip.
       - id: status
         if: >-
-          env.TRUST_PRE_PUSH == 'true'
+          env.TRUST_PRE_PUSH == 'true' && github.workflow == 'CI'
           && (github.event_name == 'push' || github.event_name == 'pull_request')
         env:
           GH_TOKEN: ${{ github.token }}
