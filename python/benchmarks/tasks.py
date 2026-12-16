@@ -406,14 +406,49 @@ def open3d_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
     return setup
 
 
+def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+    """Make a setup running raum's `method` registration with its default criteria.
+
+    raum takes no prebuilt tree or voxel map, so the timed call builds them, as Open3D's does.
+    """
+
+    def setup(d: Data, _threads: int) -> Solve:
+        raum = raum_module()
+        source, target, corr = downsampled(d)
+        src, tgt = raum.PointCloud(source), raum.PointCloud(target)
+        for c in (src, tgt):
+            c.estimate_normals(knn=KNN_FEATURES)
+            c.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=GICP_EPSILON)
+
+        def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
+            r = raum.registration.icp(
+                src,
+                tgt,
+                max_correspondence_distance=corr,
+                method=method,
+                init=init,
+                max_iterations=MAX_ITERATIONS,
+                voxel_size=corr,
+            )
+            return r.transformation
+
+        return solve
+
+    return setup
+
+
 icp_point = registration("icp_point")
+icp_point.solver("raum")(raum_solver("point_to_point"))
 icp_point.solver("open3d")(open3d_solver("point"))
 icp_point.solver("small_gicp")(small_gicp_solver("ICP"))
 icp_plane = registration("icp_plane")
+icp_plane.solver("raum")(raum_solver("point_to_plane"))
 icp_plane.solver("open3d")(open3d_solver("plane"))
 icp_plane.solver("small_gicp")(small_gicp_solver("PLANE_ICP"))
 gicp = registration("gicp")
+gicp.solver("raum")(raum_solver("gicp"))
 gicp.solver("open3d")(open3d_solver("gicp"))
 gicp.solver("small_gicp")(small_gicp_solver("GICP"))
 vgicp = registration("vgicp")
+vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))

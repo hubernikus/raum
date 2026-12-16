@@ -327,5 +327,17 @@ def load(name: str, n: int) -> Data:
             z["points"],
             float(z["voxel_m"]),
             z["target"] if pair else None,
-            z["t_target_source"] if pair else None,
+            rigid(z["t_target_source"]) if pair else None,
         )
+
+
+def rigid(t: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return `t` with its rotation block projected onto the nearest rotation.
+
+    3DMatch's gt.log rotations are orthonormal only to 1.3e-5, which raum rejects as a pose and
+    which biases the rotation error of a good estimate by up to 0.24 degrees.
+    """
+    u, _, vt = np.linalg.svd(t[:3, :3])
+    out = t.copy()
+    out[:3, :3] = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
+    return out

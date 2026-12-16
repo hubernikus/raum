@@ -26,9 +26,31 @@ It exits with 1 when a measurement raised; a library or binding that is not inst
 - Inputs are converted to each library's types during setup, so conversions are not timed.
   Each library searches with its own kd-tree: where raum and Open3D build one inside the call, small_gicp's build is timed too.
 - Registration: every library gets the same voxel centroids of the pair and solves the same 10 trials, each starting from the ground truth perturbed by 5 degrees and 2 % of the bounding-box diagonal.
-  Only the alignment is timed, one run of the 10 trials after the warm-up; trees, normals and covariances are built in setup.
+  Only the alignment is timed, one run of the 10 trials after the warm-up; normals and covariances are built in setup, and so is small_gicp's target tree or voxel map (raum and Open3D build theirs inside the call).
   Reported: median rotation error (degrees), translation error and RMSE (metres, of the source points under the estimate against under the ground truth), and the success rate (rotation below 1 degree and translation below 0.5 % of the diagonal).
   Convergence criteria are each library's defaults, with at most 30 iterations.
+
+## Tasks
+
+Every library gets the same points and parameters; `k = 20` neighbours for features, `voxel` is the dataset's resolution, `corr = 4 voxel` the correspondence distance.
+
+| task | libraries | parameters and unavoidable differences |
+|---|---|---|
+| `kdtree_build`, `knn1`, `knn10` | raum, scipy, Open3D, small_gicp | float32 points; small_gicp gets them as float64 |
+| `radius` | raum, scipy, Open3D | median distance to the 30th neighbour, results sorted by distance |
+| `normals`, `covariances` | raum, Open3D, small_gicp (normals) | `k`; small_gicp's tree build is timed |
+| `covariances_gicp` | raum, small_gicp | `k`, plane model with epsilon 1e-3 |
+| `voxel_downsample` | raum, Open3D, small_gicp | `voxel`; Open3D's grid starts at the minimum bound, raum's and small_gicp's at the origin, so its point count differs |
+| `statistical_outliers` | raum, Open3D | `k`, 2 standard deviations |
+| `ply_*`, `pcd_*` | raum, Open3D | binary positions; Open3D writes PLY as float64 |
+| `icp_point` | raum, Open3D, small_gicp | `corr`; raum Gauss-Newton, Open3D closed form (SVD), small_gicp Levenberg-Marquardt |
+| `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
+| `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
+| `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+
+Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
+On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
+raum takes the initial guess as float32.
 
 ## Data
 
