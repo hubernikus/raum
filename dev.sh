@@ -3,22 +3,25 @@
 # CARGO_BUILD_JOBS defaults to the cores divided by the running raum containers + 1,
 # so parallel worktrees share the machine instead of each using every core.
 # RAUM_SKIP_IMAGE_BUILD=1 uses the existing raum-dev image as is (CI loads it from its cache).
+# Compiled crates are shared through sccache on the raum-sccache volume.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 image=raum-dev
-[ "${RAUM_SKIP_IMAGE_BUILD:-0}" = 1 ] || docker build -q -t "$image" "$root" >/dev/null
+# Run by image id: worktrees with another Dockerfile retag raum-dev concurrently.
+[ "${RAUM_SKIP_IMAGE_BUILD:-0}" = 1 ] || image=$(docker build -q -t "$image" "$root")
 if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
-    running=$(docker ps -q --filter ancestor="$image" | wc -l)
+    running=$(docker ps -q --filter label=raum-dev | wc -l)
     CARGO_BUILD_JOBS=$(($(nproc) / (running + 1)))
     [ "$CARGO_BUILD_JOBS" -ge 1 ] || CARGO_BUILD_JOBS=1
 fi
 tty=()
 [ -t 0 ] && [ -t 1 ] && tty=(-it)
-exec docker run --rm "${tty[@]}" \
+exec docker run --rm "${tty[@]}" --label raum-dev \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e PYTHON="${PYTHON:-1}" \
     -e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
     -v "$root:/work" \
     -v raum-cargo-registry:/opt/rust/cargo/registry \
+    -v raum-sccache:/var/cache/sccache \
     "$image" "${@:-bash}"
