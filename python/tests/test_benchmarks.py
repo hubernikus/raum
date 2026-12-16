@@ -84,3 +84,21 @@ def test_runs_every_task(tmp_path: Path) -> None:
     assert {r["task"] for r in rows} == set(TASKS)
     for r in rows:
         assert "median_ms" in r, r
+
+
+def test_rigid_projects_onto_a_rotation() -> None:
+    """A rotation off by 1e-4 becomes orthonormal; a rigid transform stays as it is."""
+    t = np.eye(4)
+    t[:3, :3] = data.rotation(np.array([1.0, 2.0, 3.0]), 40.0)
+    t[:3, 3] = [1.0, -2.0, 3.0]
+    assert data.rigid(t) == pytest.approx(t, abs=1e-12)
+    off = t.copy()
+    off[:3, :3] += 1e-4 * np.arange(9).reshape(3, 3)
+    r = data.rigid(off)
+    assert r[:3, :3].T @ r[:3, :3] == pytest.approx(np.eye(3), abs=1e-12)
+    assert np.linalg.det(r[:3, :3]) == pytest.approx(1.0)
+    # The nearest rotation R of M is M's polar factor, so R^T M is symmetric.
+    rtm = r[:3, :3].T @ off[:3, :3]
+    assert rtm == pytest.approx(rtm.T, abs=1e-12)
+    assert r[:3, :3] == pytest.approx(t[:3, :3], abs=1e-3)
+    assert r[:3, 3] == pytest.approx(t[:3, 3])
