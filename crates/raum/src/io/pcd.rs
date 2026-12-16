@@ -608,6 +608,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_integer_fields_written_as_floats() {
+        let file = |label: &str| {
+            format!(
+                "VERSION 0.7\nFIELDS x y z label\nSIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\n\
+                WIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA ascii\n1 2 3 {label}\n"
+            )
+        };
+        let labels = |l: &str| match read(file(l).as_bytes())
+            .unwrap()
+            .attribute(PointCloud::LABELS)
+        {
+            Some(Attribute::I32(b)) => b.as_slice().unwrap().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(labels("7.0"), [7]);
+        assert_eq!(labels("-0"), [0]);
+        for label in ["7.5", "-1.0", "4294967296.0"] {
+            assert!(
+                matches!(read(file(label).as_bytes()), Err(Error::Format(_))),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn absurd_counts_fail_before_allocating() {
         let header = |data: &str| {
             format!(
