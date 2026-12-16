@@ -169,9 +169,22 @@ impl Owner {
 
 /// A writable numpy array of `shape` that takes over `data` without a copy.
 ///
-/// Sound because Rust gives the memory away: the vector moves into the array's owner, which
-/// never reads or writes it again and frees it only when numpy drops the array. numpy arrays
-/// support `__dlpack__`, so `torch.from_dlpack` shares the memory as well.
+/// numpy and torch write through a raw address here, so this is unsafe code in effect. It is
+/// sound because:
+/// - The heap buffer of the `Vec` never moves: moving the `Vec` or its `Box` moves only the
+///   header, and nothing can push to, reallocate or read the vector once `Owner` holds it.
+///   Dropping a `Vec` of `Copy` elements only frees the buffer, it reads no element.
+/// - The address comes from `as_mut_ptr` with exposed provenance, and the buffer sits behind
+///   `Vec`'s raw pointer, not a reference, so foreign reads and writes break no aliasing rule.
+/// - Every array numpy builds from `Owner` keeps it as `base`; views and slices keep that
+///   base, and `__dlpack__` exports keep the array alive until the consumer's deleter runs.
+///   `Owner` is freed only when the last of them is gone. Calling `__array_interface__`
+///   again or keeping `Owner` without the array only adds such references.
+/// - Python cannot create, subclass, copy, pickle or change an `Owner` (no constructor,
+///   `frozen`, final), so every `Owner` describes a buffer it owns.
+/// - The description is exact: native byte order, `T`'s typestr, no strides (C-contiguous),
+///   and a shape whose product is checked against the length. An empty `Vec` gives a
+///   dangling, aligned, non-null address that numpy never dereferences for size 0.
 pub(crate) fn export<'py, T: Dtype>(
     py: Python<'py>,
     data: Vec<T>,
