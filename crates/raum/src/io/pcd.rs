@@ -514,6 +514,43 @@ mod tests {
     }
 
     #[test]
+    fn lzf_rejects_adversarial_input() {
+        // Two literals, then a reference reaching back exactly to the start, then one byte
+        // further, before the start of the output.
+        assert_eq!(
+            lzf_decompress(&[1, b'a', b'b', 0b0010_0000, 1], 5).unwrap(),
+            b"ababa"
+        );
+        assert!(lzf_decompress(&[1, b'a', b'b', 0b0010_0000, 2], 5).is_err());
+        // The longest reference overruns a smaller declared size.
+        assert!(lzf_decompress(&[0, b'x', 0b1110_0000, 255, 0], 100).is_err());
+        assert_eq!(lzf_decompress(&[], 0).unwrap(), b"");
+        assert!(lzf_decompress(&[], 1).is_err());
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let input = state.to_le_bytes();
+            let expected = usize::try_from(state >> 58).unwrap();
+            if let Ok(out) = lzf_decompress(&input[..usize::try_from(state % 9).unwrap()], expected)
+            {
+                assert_eq!(out.len(), expected);
+            }
+        }
+        // A compressed size that disagrees with the data.
+        let header = "FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nWIDTH 1\nDATA binary_compressed\n";
+        let mut file = header.as_bytes().to_vec();
+        file.extend_from_slice(&13_u32.to_le_bytes());
+        file.extend_from_slice(&12_u32.to_le_bytes());
+        file.extend_from_slice(&lzf_literals(&[0; 12]));
+        assert!(read(&file[..]).is_ok());
+        let at = file.len() - 21;
+        file[at] = 14;
+        assert!(matches!(read(&file[..]), Err(Error::Format(_))));
+    }
+
+    #[test]
     fn rejects_malformed_files() {
         let good = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 1\n\
             HEIGHT 1\nPOINTS 1\nDATA ascii\n1 2 3\n";
