@@ -2,7 +2,9 @@
 # Target dev: the toolchain and Python tools, what GitHub CI tests pull requests with.
 # Target bench: dev plus the reference libraries (Open3D, small_gicp, torch, ...) for the parity
 # tests and python/benchmarks; dev.sh, the pre-push hook and the nightly use it.
-FROM ubuntu:noble AS base
+# Docker Hub's official image from its AWS mirror, same digest: anonymous Docker Hub pulls on
+# GitHub runners hit 429 rate limits.
+FROM public.ecr.aws/docker/library/ubuntu:noble@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS base
 
 ARG RUST_VERSION=1.100.1
 ARG CARGO_DENY_VERSION=0.22.3
