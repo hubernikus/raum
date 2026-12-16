@@ -56,9 +56,10 @@ def worker(spec: dict[str, Any]) -> dict[str, Any]:
 
 def run_worker(spec: dict[str, Any]) -> None:
     """Pin and size the threads first, then measure and write the result (worker side)."""
-    if spec["threads"] == 1:
-        # Some Open3D operations ignore OMP_NUM_THREADS; one CPU bounds every thread pool.
-        os.sched_setaffinity(0, {spec["cpu"]})
+    if spec["threads"] < THREADS_ALL:
+        # Open3D runs parts on TBB, which ignores OMP_NUM_THREADS but sizes itself to the CPUs
+        # the process may use; pinning bounds every thread pool.
+        os.sched_setaffinity(0, spec["cpus"])
     Path(spec["out"]).write_text(json.dumps(measure(spec)))
 
 
@@ -77,17 +78,18 @@ def row(spec: dict[str, Any]) -> dict[str, Any]:
     return r
 
 
-def fastest_cpu() -> int:
-    """Return the CPU with the highest maximum clock, the last of equals.
+def fastest_cpus(n: int) -> list[int]:
+    """Return the `n` CPUs with the highest maximum clock, the last of equals first.
 
-    One-thread rows run there: on hybrid CPUs the last CPU is often an efficiency core.
+    Rows with fewer threads than CPUs run there: on hybrid CPUs the last CPU is often an
+    efficiency core.
     """
 
     def max_khz(cpu: int) -> int:
         path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq")
         return int(path.read_text()) if path.exists() else 0
 
-    return max(os.sched_getaffinity(0), key=lambda c: (max_khz(c), c))
+    return sorted(os.sched_getaffinity(0), key=lambda c: (max_khz(c), c), reverse=True)[:n]
 
 
 def versions() -> dict[str, str]:
@@ -212,7 +214,7 @@ def main() -> int:
                         "dataset": dataset,
                         "synthetic_points": args.points,
                         "threads": n,
-                        "cpu": fastest_cpu(),
+                        "cpus": fastest_cpus(n),
                         "repeat": args.repeat,
                         "warmup": args.warmup,
                     }

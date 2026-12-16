@@ -20,7 +20,7 @@ It exits with 1 when a measurement raised; a library or binding that is not inst
   - timing: setup, warm-up runs, then the timed runs; the table shows the median and the best, per operation;
   - memory: setup, then one cold run; peak MB is the resident memory above that after setup (VmHWM, reset through `/proc/self/clear_refs`), with glibc's mmap threshold fixed so freed blocks cannot hide the peak.
 - Threads: `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` and the BLAS variables are set per process, and libraries with a thread argument get it.
-  One-thread rows are also pinned to one CPU, the fastest by maximum clock (a performance core on hybrid CPUs), because some Open3D operations ignore `OMP_NUM_THREADS`.
+  Rows with fewer threads than CPUs are also pinned to that many CPUs, the fastest by maximum clock (performance cores on hybrid CPUs), because Open3D runs parts on TBB, which ignores `OMP_NUM_THREADS`.
   CPU/wall is the CPU time over the wall time of the timed runs, about 1 when a run used one core.
 - The 1-minute load average is recorded with every row; compare only numbers taken at a similar load.
 - Inputs are converted to each library's types during setup, so conversions are not timed.
