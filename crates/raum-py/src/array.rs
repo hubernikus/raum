@@ -171,6 +171,23 @@ pub(crate) fn read<T: Dtype>(
     Ok(data)
 }
 
+/// The number argument `name` as `T`, under the rules of [`cast`]: bool raises `TypeError`,
+/// finite floats that overflow float32 raise `ValueError`. Numpy scalars count as numbers.
+pub(crate) fn scalar<T: Dtype>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T> {
+    let arr = ndarray(obj)?;
+    if arr.getattr("ndim")?.extract::<usize>()? != 0 {
+        return Err(PyTypeError::new_err(format!("{name} must be a number")));
+    }
+    // ascontiguousarray makes a 0-d array 1-d, so take the one value.
+    Ok(copy::<T>(&cast::<T>(&arr, name)?)?.0[0])
+}
+
+/// The non-negative integer argument `name`, under the rules of [`scalar`].
+pub(crate) fn count(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
+    usize::try_from(scalar::<i64>(obj, name)?)
+        .map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
+}
+
 /// `n` copies of `value`, raising `MemoryError` instead of aborting when they do not fit.
 pub(crate) fn filled<T: Clone>(n: Option<usize>, value: T) -> PyResult<Vec<T>> {
     let too_big = || PyMemoryError::new_err("the result does not fit in memory");

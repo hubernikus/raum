@@ -15,7 +15,7 @@ use raum::features::{CURVATURE, Regularization, Search};
 use raum::nalgebra::Matrix4;
 use raum::{Attribute, Buffer};
 
-use crate::array::{cast, copy, export, filled, ndarray};
+use crate::array::{cast, copy, count, export, filled, ndarray, scalar};
 
 fn py_err(e: &raum::Error) -> PyErr {
     match e {
@@ -114,7 +114,9 @@ impl PointCloud {
 
 /// The neighbourhood search of the `knn` and `radius` arguments: either alone, or both for the
 /// at most `knn` nearest points within `radius`.
-fn search(knn: Option<usize>, radius: Option<f32>) -> PyResult<Search> {
+fn search(knn: Option<&Bound<'_, PyAny>>, radius: Option<&Bound<'_, PyAny>>) -> PyResult<Search> {
+    let knn = knn.map(|k| count(k, "knn")).transpose()?;
+    let radius = radius.map(|r| scalar::<f32>(r, "radius")).transpose()?;
     match (knn, radius) {
         (Some(k), None) => Ok(Search::Knn(k)),
         (None, Some(r)) => Ok(Search::Radius(r)),
@@ -314,8 +316,8 @@ impl PointCloud {
     fn estimate_normals(
         &mut self,
         py: Python<'_>,
-        knn: Option<usize>,
-        radius: Option<f32>,
+        knn: Option<&Bound<'_, PyAny>>,
+        radius: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let search = search(knn, radius)?;
         self.detach_mut(py, |c| raum::features::estimate_normals(c, search))
@@ -332,12 +334,15 @@ impl PointCloud {
     fn estimate_covariances(
         &mut self,
         py: Python<'_>,
-        knn: Option<usize>,
-        radius: Option<f32>,
-        plane_epsilon: Option<f32>,
+        knn: Option<&Bound<'_, PyAny>>,
+        radius: Option<&Bound<'_, PyAny>>,
+        plane_epsilon: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let search = search(knn, radius)?;
-        let reg = plane_epsilon.map(|epsilon| Regularization::Plane { epsilon });
+        let reg = plane_epsilon
+            .map(|e| scalar::<f32>(e, "plane_epsilon"))
+            .transpose()?
+            .map(|epsilon| Regularization::Plane { epsilon });
         self.detach_mut(py, |c| raum::features::estimate_covariances(c, search, reg))
     }
 
@@ -392,8 +397,9 @@ impl PointCloud {
     fn orient_normals_consistent_tangent_plane(
         &mut self,
         py: Python<'_>,
-        k: usize,
+        k: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        let k = count(k, "k")?;
         self.detach_mut(py, |c| raum::features::orient_normals_consistently(c, k))
     }
 }
@@ -498,7 +504,8 @@ impl KdTree {
     /// The `k` nearest points of each `[Q, 3]` query, as `[Q, k]` indices and squared
     /// distances, padded with -1 and inf where fewer than `k` points exist. Queries given as a
     /// `PointCloud` search cloud `b` of the batch only within cloud `b` of the tree.
-    fn knn<'py>(&self, queries: &Bound<'py, PyAny>, k: usize) -> PyResult<Arrays<'py>> {
+    fn knn<'py>(&self, queries: &Bound<'py, PyAny>, k: &Bound<'_, PyAny>) -> PyResult<Arrays<'py>> {
+        let k = count(k, "k")?;
         Self::padded(queries, k, |qs| self.0.knn_batch(qs, k))
     }
 
@@ -508,8 +515,9 @@ impl KdTree {
     fn radius<'py>(
         &self,
         queries: &Bound<'py, PyAny>,
-        r: f32,
+        r: &Bound<'_, PyAny>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let r = scalar::<f32>(r, "r")?;
         let (idx, d2, offsets) = Self::search(queries, |qs| {
             let lists = self.0.radius_batch(qs, r).map_err(|e| py_err(&e))?;
             let idx: Vec<i64> = lists.indices.iter().map(|&i| i64::from(i)).collect();
@@ -532,7 +540,13 @@ impl KdTree {
 
     /// The at most `k` nearest points within radius `r` of each `[Q, 3]` query, padded like
     /// `knn`. Points at exactly `r` are included, as in `radius`.
-    fn hybrid<'py>(&self, queries: &Bound<'py, PyAny>, r: f32, k: usize) -> PyResult<Arrays<'py>> {
+    fn hybrid<'py>(
+        &self,
+        queries: &Bound<'py, PyAny>,
+        r: &Bound<'_, PyAny>,
+        k: &Bound<'_, PyAny>,
+    ) -> PyResult<Arrays<'py>> {
+        let (r, k) = (scalar::<f32>(r, "r")?, count(k, "k")?);
         Self::padded(queries, k, |qs| self.0.hybrid_batch(qs, r, k))
     }
 }
