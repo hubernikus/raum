@@ -1,5 +1,5 @@
 """raum: Robust Algorithms for Understanding and Modelling of 3D space."""
 
-from raum._raum import PointCloud
+from raum._raum import KdTree, PointCloud
 
-__all__ = ["PointCloud"]
+__all__ = ["KdTree", "PointCloud"]
