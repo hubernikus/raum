@@ -13,11 +13,11 @@ They and `transform` run without the GIL and hold the cloud exclusively meanwhil
 thread using the cloud raises `RuntimeError` instead of seeing a half-written result.
 
 Every argument is copied and every result is a numpy array that owns its memory, so nothing
-raum returns aliases a cloud and nothing a cloud holds aliases your arrays. KdTree results and
-`offsets` are handed to numpy without a copy and are owned by Python from then on;
-`torch.from_dlpack` shares them without a copy. Cloud data (positions, attributes) is always
-returned as a copy: raum works without the GIL and torch ignores read-only flags, so a shared
-cloud buffer could be written by another thread while raum reads it.
+raum returns aliases a cloud and nothing a cloud holds aliases your arrays. Results are handed
+to numpy without a further copy and are owned by Python from then on; `torch.from_dlpack`
+shares them without a copy. Cloud data (positions, attributes) is first copied out of the
+cloud: raum works without the GIL and torch ignores read-only flags, so a shared cloud buffer
+could be written by another thread while raum reads it.
 """
 
 from raum import io
