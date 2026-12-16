@@ -243,11 +243,16 @@ impl KdTree {
 
     /// `k` capped at the number of points, so that it never means [`UNBOUNDED`] or reserves
     /// more than needed.
-    fn knn_k(&self, k: usize) -> usize {
+    pub(crate) fn knn_k(&self, k: usize) -> usize {
         k.min(self.len())
     }
 
-    fn search_batch(&self, queries: &PointCloud, k: usize, r2: f32) -> Result<NeighborLists> {
+    pub(crate) fn search_batch(
+        &self,
+        queries: &PointCloud,
+        k: usize,
+        r2: f32,
+    ) -> Result<NeighborLists> {
         if queries.batch_size() != self.segments() {
             return Err(Error::Offsets(format!(
                 "{} query segments for {} tree segments",
@@ -298,29 +303,105 @@ impl KdTree {
         Ok(lists)
     }
 
+    /// `f` of the index and the neighbors of every point of `cloud`, the cloud the tree was
+    /// [built from](KdTree::from_cloud), within its batch segment, as [`KdTree::knn_batch`]
+    /// and the others find them, in parallel, without materialising the neighbor lists.
+    ///
+    /// The queries run in tree order, in which consecutive queries share most neighbors, so
+    /// that `f` finds their points in cache; the results are in point order.
+    pub(crate) fn map_own<T: Default + Send>(
+        &self,
+        cloud: &PointCloud,
+        k: usize,
+        r2: f32,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
+        let offsets = cloud.offsets();
+        let found: Vec<T> = self
+            .indices
+            .par_iter()
+            .with_min_len(CHUNK)
+            .map_init(Vec::new, |out, &i| {
+                let i = i as usize;
+                let seg = offsets.partition_point(|&o| o <= i) - 1;
+                self.search(&self.roots[seg..=seg], points[i], k, r2, out);
+                f(i, out)
+            })
+            .collect();
+        let mut res: Vec<T> = (0..points.len()).map(|_| T::default()).collect();
+        for (&i, t) in self.indices.iter().zip(found) {
+            res[i as usize] = t;
+        }
+        // The tree skipped the non-finite points, which find nothing.
+        for (i, p) in points.iter().enumerate() {
+            if !p.iter().all(|v| v.is_finite()) {
+                res[i] = f(i, &[]);
+            }
+        }
+        Ok(res)
+    }
+
     /// Writes the neighbors of `q` in the subtrees `roots` to `out`, ordered.
     fn search(&self, roots: &[u32], q: [f32; 3], k: usize, r2: f32, out: &mut Vec<Neighbor>) {
         out.clear();
         if k == 0 || !q.iter().all(|v| v.is_finite()) {
             return;
         }
+        if k == 1 {
+            // The hot case of ICP: the best so far in a local instead of a list.
+            let mut best = Neighbor {
+                index: NO_POINT,
+                dist2: r2,
+            };
+            for &root in roots {
+                self.descend(root, &q, &mut best);
+            }
+            if best.index != NO_POINT {
+                out.push(best);
+            }
+            return;
+        }
         let mut res = Results { k, worst: r2, out };
         for &root in roots {
-            self.descend(root, &q, &mut [0.0; 3], &mut res);
+            self.descend(root, &q, &mut res);
         }
         if res.out.len() < k {
             sort(res.out);
         }
     }
 
-    /// Searches the subtree `node`; `off` holds the per-axis distances from `q` to the cell.
+    /// Searches the subtree `root` depth first, nearer child first; `off` holds the per-axis
+    /// distances from `q` to the current cell. Iterative, as a loop with an explicit stack is
+    /// faster than recursion here.
     ///
     /// The cell bound sums the squared offsets in the order [`dist2`] does, and each offset is
     /// at most the rounded coordinate difference to any point in the cell, so the bound never
     /// exceeds a point's computed distance: pruning is exact in f32, not only in real numbers.
-    fn descend(&self, node: u32, q: &[f32; 3], off: &mut [f32; 3], res: &mut Results<'_>) {
-        let n = self.nodes[node as usize];
-        if n.dim == LEAF {
+    fn descend(&self, root: u32, q: &[f32; 3], res: &mut impl Sink) {
+        // Far children still to visit, with the offsets to their cells and their bound.
+        let mut stack = [(0_u32, [0.0_f32; 3], 0.0_f32); MAX_DEPTH];
+        let mut top = 0;
+        let (mut node, mut off) = (root, [0.0_f32; 3]);
+        loop {
+            let n = self.nodes[node as usize];
+            if n.dim != LEAF {
+                let d = n.dim as usize;
+                let diff = q[d] - n.split;
+                let (near, far) = if diff < 0.0 {
+                    (node + 1, n.a)
+                } else {
+                    (n.a, node + 1)
+                };
+                let mut far_off = off;
+                far_off[d] = diff.abs();
+                let bound =
+                    far_off[0] * far_off[0] + far_off[1] * far_off[1] + far_off[2] * far_off[2];
+                stack[top] = (far, far_off, bound);
+                top += 1;
+                node = near;
+                continue;
+            }
             let range = n.a as usize..n.b as usize;
             let [xs, ys, zs] = self.xyz.each_ref().map(|v| &v[range.clone()]);
             // All distances first, in a loop without branches that the compiler vectorises.
@@ -328,33 +409,72 @@ impl KdTree {
             for (((d2, &x), &y), &z) in d2s.iter_mut().zip(xs).zip(ys).zip(zs) {
                 *d2 = dist2(&[x, y, z], q);
             }
-            for (&dist2, &index) in d2s.iter().zip(&self.indices[range]) {
-                if dist2 <= res.worst {
-                    res.push(Neighbor { index, dist2 });
+            res.leaf(&d2s, &self.indices[range]);
+            loop {
+                if top == 0 {
+                    return;
+                }
+                top -= 1;
+                let (far, far_off, bound) = stack[top];
+                // `<=`, not `<`: a point at the worst distance may still win the tie on its index.
+                if bound <= res.worst() {
+                    (node, off) = (far, far_off);
+                    break;
                 }
             }
-            return;
         }
-        let d = n.dim as usize;
-        let diff = q[d] - n.split;
-        let (near, far) = if diff < 0.0 {
-            (node + 1, n.a)
-        } else {
-            (n.a, node + 1)
-        };
-        self.descend(near, q, off, res);
-        let old = off[d];
-        off[d] = diff.abs();
-        // `<=`, not `<`: a point at the worst distance may still win the tie on its index.
-        if off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= res.worst {
-            self.descend(far, q, off, res);
-        }
-        off[d] = old;
     }
 }
 
+/// More than the depth of any tree: [`build_node`] halves the points per level, so `u32::MAX`
+/// points take 27 levels above the leaves.
+const MAX_DEPTH: usize = 32;
+
 /// The `k` of a search without a count limit.
-const UNBOUNDED: usize = usize::MAX;
+pub(crate) const UNBOUNDED: usize = usize::MAX;
+/// No point found yet; tree indices fit u32, so they never reach it.
+const NO_POINT: u32 = u32::MAX;
+
+/// What [`KdTree::descend`] collects.
+trait Sink {
+    /// The largest squared distance a new neighbor may have.
+    fn worst(&self) -> f32;
+    /// Offers the points `indices` of a leaf at the squared distances `d2s`.
+    fn leaf(&mut self, d2s: &[f32], indices: &[u32]);
+}
+
+/// The single nearest neighbor: `index` is [`NO_POINT`] and `dist2` the bound until one is
+/// found.
+impl Sink for Neighbor {
+    fn worst(&self) -> f32 {
+        self.dist2
+    }
+
+    fn leaf(&mut self, d2s: &[f32], indices: &[u32]) {
+        for (&dist2, &index) in d2s.iter().zip(indices) {
+            if dist2 <= self.dist2 {
+                let n = Neighbor { index, dist2 };
+                if before(n, *self) {
+                    *self = n;
+                }
+            }
+        }
+    }
+}
+
+impl Sink for Results<'_> {
+    fn worst(&self) -> f32 {
+        self.worst
+    }
+
+    fn leaf(&mut self, d2s: &[f32], indices: &[u32]) {
+        for (&dist2, &index) in d2s.iter().zip(indices) {
+            if dist2 <= self.worst {
+                self.push(Neighbor { index, dist2 });
+            }
+        }
+    }
+}
 
 /// The neighbors found so far, sorted once `k` are found.
 struct Results<'a> {
@@ -410,7 +530,7 @@ pub fn dist2(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-fn radius2(r: f32) -> Result<f32> {
+pub(crate) fn radius2(r: f32) -> Result<f32> {
     if r.is_nan() || r < 0.0 {
         return Err(Error::Value(format!(
             "radius must be non-negative, not {r}"
@@ -760,6 +880,44 @@ mod tests {
         let single = PointCloud::new(vec![0.0; 3]).unwrap();
         assert!(matches!(t.knn_batch(&single, 1), Err(Error::Offsets(_))));
         assert!(matches!(t.radius_batch(&q, -1.0), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn map_own_follows_each_segment_in_point_order() {
+        let xyz = vec![
+            0.0,
+            0.0,
+            0.0,
+            10.0,
+            0.0,
+            0.0,
+            f32::NAN,
+            0.0,
+            0.0,
+            11.0,
+            0.0,
+            0.0,
+            13.0,
+            0.0,
+            0.0,
+        ];
+        let cloud = PointCloud::batched(xyz, vec![0, 1, 5]).unwrap();
+        let t = KdTree::from_cloud(&cloud).unwrap();
+        let got = t
+            .map_own(&cloud, 2, f32::INFINITY, |i, nb| (i, ids(nb)))
+            .unwrap();
+        assert_eq!(
+            got,
+            [
+                (0, vec![0]),
+                (1, vec![1, 3]),
+                (2, vec![]),
+                (3, vec![3, 1]),
+                (4, vec![4, 3])
+            ]
+        );
+        let near = t.map_own(&cloud, UNBOUNDED, 1.0, |_, nb| ids(nb)).unwrap();
+        assert_eq!(near, [vec![0], vec![1, 3], vec![], vec![3, 1], vec![4]]);
     }
 
     #[test]

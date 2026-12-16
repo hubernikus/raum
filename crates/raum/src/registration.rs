@@ -81,8 +81,8 @@
 //! depend on the number of threads.
 
 use nalgebra::{
-    Isometry3, Matrix3, Matrix3x6, Matrix6, Point3, SymmetricEigen, Translation3, UnitQuaternion,
-    Vector3, Vector6,
+    Isometry3, Matrix3, Matrix6, Point3, SymmetricEigen, Translation3, UnitQuaternion, Vector3,
+    Vector6,
 };
 use rayon::prelude::*;
 
@@ -466,8 +466,7 @@ pub fn evaluate(
 /// As [`voxel_downsample`] and [`features::estimate_covariances`].
 pub fn preprocess(cloud: &PointCloud, voxel_size: f32, k: usize) -> Result<PointCloud> {
     let (mut out, _) = voxel_downsample(cloud, voxel_size)?;
-    features::estimate_normals(&mut out, Search::Knn(k))?;
-    features::estimate_covariances(
+    features::estimate_normals_and_covariances(
         &mut out,
         Search::Knn(k),
         Some(Regularization::Plane { epsilon: 1e-3 }),
@@ -739,22 +738,26 @@ impl<'a> Problem<'a> {
             .then(|| f64s(&p) - self.origin)
     }
 
-    /// The information matrix of the correspondence of source `i` to target `j` under the
-    /// rotation `r`, `None` when the combined covariance is singular or an input not finite, so
-    /// that one bad normal or covariance drops its correspondence instead of the whole step.
+    /// The information matrix `Rᵀ Ω R` of the correspondence of source `i` to target `j`
+    /// under the rotation `r`, in the source frame, `None` when the combined covariance is
+    /// singular or an input not finite, so that one bad normal or covariance drops its
+    /// correspondence instead of the whole step.
+    ///
+    /// In the source frame, GICP's `Rᵀ (C_q + R C_p Rᵀ)⁻¹ R = (Rᵀ C_q R + C_p)⁻¹` needs no
+    /// rotation of the inverse, and the Jacobian's rotation drops out of the normal equations.
     fn omega(&self, i: usize, j: u32, r: &Matrix3<f64>) -> Option<Matrix3<f64>> {
-        let rotated = |c: &[f32; 9]| r * cov64(c) * r.transpose();
+        let unrotated = |c: &Matrix3<f64>| r.transpose() * c * r;
         let omega = match (&self.tgt, self.settings.method) {
             (_, Method::PointToPoint) => return Some(Matrix3::identity()),
             (Target::Points { view, .. }, Method::PointToPlane) => {
-                let n = f64s(&view.normals?[j as usize]);
+                let n = r.transpose() * f64s(&view.normals?[j as usize]);
                 n * n.transpose()
             }
-            (Target::Points { view, .. }, _) => {
-                (cov64(&view.covs?[j as usize]) + rotated(&self.src.covs?[i])).try_inverse()?
-            }
+            (Target::Points { view, .. }, _) => (unrotated(&cov64(&view.covs?[j as usize]))
+                + cov64(&self.src.covs?[i]))
+            .try_inverse()?,
             (Target::Voxels { covs, .. }, _) => {
-                (covs[j as usize] + rotated(&self.src.covs?[i])).try_inverse()?
+                (unrotated(&covs[j as usize]) + cov64(&self.src.covs?[i])).try_inverse()?
             }
         };
         Some(omega).filter(|m| m.iter().all(|v| v.is_finite()))
@@ -772,6 +775,7 @@ impl<'a> Problem<'a> {
     /// at the local pose `pose`.
     fn linearize(&self, pose: &Isometry3<f64>, corr: &mut [u32]) -> Sums {
         let rot = pose.rotation.to_rotation_matrix().into_inner();
+        let rot_t = rot.transpose();
         let shift = pose.translation.vector;
         let closed = self.settings.optimizer == Optimizer::ClosedForm;
         let parts: Vec<Sums> = corr
@@ -796,15 +800,24 @@ impl<'a> Problem<'a> {
                     let Some(omega) = self.omega(i, j, &rot) else {
                         continue;
                     };
-                    let o_res = omega * res;
-                    let sq = res.dot(&o_res);
+                    // With J = [R [p]×, -R] and Ω = R M Rᵀ: JᵀΩJ and JᵀΩd in blocks of M.
+                    let res_src = rot_t * res;
+                    let o_res = omega * res_src;
+                    let sq = res_src.dot(&o_res);
                     let weight = self.weight(sq);
-                    let mut jac = Matrix3x6::zeros();
-                    jac.fixed_view_mut::<3, 3>(0, 0)
-                        .copy_from(&(rot * skew(&local)));
-                    jac.fixed_view_mut::<3, 3>(0, 3).copy_from(&(-rot));
-                    acc.h += (jac.transpose() * omega * jac) * weight;
-                    acc.b += (jac.transpose() * o_res) * weight;
+                    let st_o = skew(&local).transpose() * omega;
+                    let mut h = Matrix6::zeros();
+                    h.fixed_view_mut::<3, 3>(0, 0)
+                        .copy_from(&(st_o * skew(&local)));
+                    h.fixed_view_mut::<3, 3>(0, 3).copy_from(&(-st_o));
+                    h.fixed_view_mut::<3, 3>(3, 0)
+                        .copy_from(&(-st_o.transpose()));
+                    h.fixed_view_mut::<3, 3>(3, 3).copy_from(&omega);
+                    let mut b = Vector6::zeros();
+                    b.fixed_rows_mut::<3>(0).copy_from(&(st_o * res_src));
+                    b.fixed_rows_mut::<3>(3).copy_from(&(-o_res));
+                    acc.h += h * weight;
+                    acc.b += b * weight;
                     acc.e += self.loss(sq);
                     if closed {
                         let rel = found - shift;
@@ -836,7 +849,8 @@ impl<'a> Problem<'a> {
                     let (Some(local), Some(omega)) = (self.local(i), self.omega(i, j, &rot)) else {
                         continue;
                     };
-                    let res = self.tgt.point(j) - (pose * Point3::from(local)).coords;
+                    let res =
+                        rot.transpose() * (self.tgt.point(j) - (pose * Point3::from(local)).coords);
                     let sq = res.dot(&(omega * res));
                     sum += self.loss(sq);
                 }
