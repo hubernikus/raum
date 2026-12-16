@@ -305,17 +305,41 @@ impl Scalar {
     }
 }
 
-/// The value of a float token that is a whole number, such as `1.0` or `-0.0`.
+/// The value of a decimal token that is a whole number, such as `1.0`, `-0` or `1e3`.
 ///
-/// Only below 2^53, where f64 holds every integer and no larger token rounds into range, so a
-/// 64-bit value is never silently changed.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a whole number below 2^53 converts exactly"
-)]
+/// Read digit by digit, not through f64, so a token such as `1.00000000000000001` that only
+/// rounds to a whole number stays an error. Only below 2^53: an exporter writing floats cannot
+/// hold larger integers exactly, so such a token may already name a rounded value.
 fn integral(s: &str) -> Option<i128> {
-    let v = s.parse::<f64>().ok()?;
-    (v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0).then_some(v as i128)
+    let (mantissa, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (negative, digits) = match mantissa.strip_prefix('-') {
+        Some(m) => (true, m),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if int.is_empty() && frac.is_empty()
+        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    let kept = if frac.is_empty() {
+        int.trim_end_matches('0')
+    } else {
+        int
+    };
+    let shift = i32::try_from(int.len() - kept.len()).ok()? - i32::try_from(frac.len()).ok()?;
+    let mut v = 0_i128;
+    for b in kept.bytes().chain(frac.bytes()) {
+        v = v.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    if v != 0 {
+        v = v.checked_mul(10_i128.checked_pow(u32::try_from(exp.checked_add(shift)?).ok()?)?)?;
+    }
+    (v < 1 << 53).then_some(if negative { -v } else { v })
 }
 
 /// A column of a file: `count` values of type `ty` per point.
@@ -1015,6 +1039,26 @@ pub(crate) mod tests {
         }
         assert_eq!(Scalar::U64.parse(b"18446744073709551615"), Some(u64::MAX));
         assert_eq!(Scalar::I64.parse(b"-9223372036854775808"), Some(1 << 63));
+    }
+
+    #[test]
+    fn integer_fields_reject_tokens_that_only_round_to_whole_numbers() {
+        for (ty, token) in [
+            (Scalar::I32, "1.00000000000000001"),
+            (Scalar::I32, "0.99999999999999999"),
+            (Scalar::I64, "4503599627370496.4"),
+            (Scalar::I32, "1.5e-20"),
+        ] {
+            assert_eq!(ty.parse(token.as_bytes()), None, "{ty:?} {token}");
+        }
+        assert_eq!(Scalar::I32.parse(b"1E+03"), Some(1000));
+        assert_eq!(Scalar::I32.parse(b"+12.50e1"), Some(125));
+        assert_eq!(Scalar::I32.parse(b"1200e-2"), Some(12));
+        assert_eq!(Scalar::U8.parse(b"0e-5"), Some(0));
+        assert_eq!(Scalar::U8.parse(b"7."), Some(7));
+        for token in ["1e", ".", "-", "e3", "1.0.0", "0x10", "1_0"] {
+            assert_eq!(Scalar::I32.parse(token.as_bytes()), None, "{token}");
+        }
     }
 
     #[test]
