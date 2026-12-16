@@ -115,20 +115,13 @@ pub fn remove_statistical_outliers(
             "std_ratio must be positive and finite, not {std_ratio}"
         )));
     }
-    let lists = Search::Knn(k).neighbors(cloud)?;
     let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
     let p = |i: usize| Vector3::from(points[i]).cast::<f64>();
     // NaN for points without neighbours, which fails the threshold comparison.
-    let mean: Vec<f64> = lists
-        .offsets
-        .par_windows(2)
-        .enumerate()
-        .map(|(i, w)| {
-            let idx = &lists.indices[w[0]..w[1]];
-            let sum: f64 = idx.iter().map(|&j| (p(j as usize) - p(i)).norm()).sum();
-            sum / count_f64(idx.len())
-        })
-        .collect();
+    let mean = Search::Knn(k).map(cloud, |i, nb| {
+        let sum: f64 = nb.iter().map(|n| (p(n.index as usize) - p(i)).norm()).sum();
+        sum / count_f64(nb.len())
+    })?;
     let mut threshold = vec![f64::NAN; points.len()];
     for w in cloud.offsets().windows(2) {
         let seg = || mean[w[0]..w[1]].iter().filter(|m| !m.is_nan());
@@ -163,8 +156,8 @@ pub fn remove_radius_outliers(
         )));
     }
     let k = min_points.saturating_add(1);
-    let lists = Search::Hybrid { radius, k }.neighbors(cloud)?;
-    keep(cloud, |i| lists.offsets[i + 1] - lists.offsets[i] == k)
+    let full = Search::Hybrid { radius, k }.map(cloud, |_, nb| nb.len() == k)?;
+    keep(cloud, |i| full[i])
 }
 
 /// Keeps the points inside the axis-aligned box from `min` to `max` in metres, boundary

@@ -18,11 +18,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use nalgebra::{Matrix3, SymmetricEigen, Vector3};
-use rayon::prelude::*;
+use nalgebra::{Matrix3, SymmetricEigen, U3, Vector3};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
-use crate::spatial::{KdTree, NeighborLists};
+use crate::spatial::{KdTree, Neighbor, NeighborLists, UNBOUNDED, radius2};
 
 /// The curvature attribute, f32 `[N]`, written by [`estimate_normals`].
 pub const CURVATURE: &str = "curvature";
@@ -50,17 +49,35 @@ impl Search {
     /// # Errors
     /// [`Error::Value`] when `k` is 0 or the radius is negative or NaN.
     pub fn neighbors(self, cloud: &PointCloud) -> Result<NeighborLists> {
+        let tree = KdTree::from_cloud(cloud)?;
+        let (k, r2) = self.bounds(&tree)?;
+        tree.search_batch(cloud, k, r2)
+    }
+
+    /// `f` of the index and the neighbors of every point, as [`Search::neighbors`] finds them,
+    /// without materialising the neighbor lists.
+    pub(crate) fn map<T: Default + Send>(
+        self,
+        cloud: &PointCloud,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let tree = KdTree::from_cloud(cloud)?;
+        let (k, r2) = self.bounds(&tree)?;
+        tree.map_own(cloud, k, r2, f)
+    }
+
+    /// The count limit and squared radius of the search in `tree`.
+    fn bounds(self, tree: &KdTree) -> Result<(usize, f32)> {
         let nonzero = |k: usize| {
             if k == 0 {
                 return Err(Error::Value("k must be positive".into()));
             }
-            Ok(k)
+            Ok(tree.knn_k(k))
         };
-        let tree = KdTree::from_cloud(cloud)?;
         match self {
-            Self::Knn(k) => tree.knn_batch(cloud, nonzero(k)?),
-            Self::Radius(r) => tree.radius_batch(cloud, r),
-            Self::Hybrid { radius, k } => tree.hybrid_batch(cloud, radius, nonzero(k)?),
+            Self::Knn(k) => Ok((nonzero(k)?, f32::INFINITY)),
+            Self::Radius(r) => Ok((UNBOUNDED, radius2(r)?)),
+            Self::Hybrid { radius, k } => Ok((nonzero(k)?, radius2(radius)?)),
         }
     }
 }
@@ -93,36 +110,12 @@ pub fn estimate_covariances(
     search: Search,
     regularization: Option<Regularization>,
 ) -> Result<()> {
-    if let Some(Regularization::Plane { epsilon }) = regularization
-        && !(epsilon.is_finite() && epsilon > 0.0)
-    {
-        return Err(Error::Value(format!(
-            "epsilon must be positive and finite, not {epsilon}"
-        )));
-    }
+    check_epsilon(regularization)?;
     let covs = per_point(cloud, search, |cov| {
-        let cov = match (cov, regularization) {
-            (None, _) => Matrix3::identity(),
-            (Some(c), None) => c,
-            (Some(c), Some(Regularization::Plane { epsilon })) => {
-                let eig = SymmetricEigen::new(c);
-                let mut values = Vector3::from_element(1.0);
-                values[eig.eigenvalues.imin()] = f64::from(epsilon);
-                eig.eigenvectors * Matrix3::from_diagonal(&values) * eig.eigenvectors.transpose()
-            }
-        };
-        // Symmetric, so the columns are the rows.
-        let c: [[f32; 3]; 3] = cov.cast::<f32>().into();
-        c
+        let eig = regularization.and(cov).map(SymmetricEigen::new);
+        covariance_attribute(cov, eig.as_ref(), regularization)
     })?;
-    let n = covs.len();
-    cloud.set_attribute(
-        PointCloud::COVARIANCES,
-        Attribute::F32(Buffer::new(
-            covs.into_flattened().into_flattened(),
-            vec![n, 3, 3],
-        )?),
-    )
+    set_covariances(cloud, covs)
 }
 
 /// Sets [`PointCloud::NORMALS`] to the unit eigenvector of the smallest eigenvalue of each
@@ -139,26 +132,100 @@ pub fn estimate_covariances(
 /// # Errors
 /// As [`Search::neighbors`].
 pub fn estimate_normals(cloud: &mut PointCloud, search: Search) -> Result<()> {
-    let (normals, curvature): (Vec<[f32; 3]>, Vec<f32>) = per_point(cloud, search, |cov| {
-        let Some(cov) = cov else {
-            return ([0.0; 3], f32::NAN);
-        };
-        let eig = SymmetricEigen::new(cov);
-        // The raw minimum, as the regularisation picks it, so both agree when rounding
-        // leaves two eigenvalues slightly negative.
-        let i = eig.eigenvalues.imin();
-        let lambda = eig.eigenvalues.map(|l| l.max(0.0));
-        let normal = eig.eigenvectors.column(i).normalize().cast::<f32>();
-        (normal.into(), to_f32(lambda[i] / lambda.sum()))
+    let normals = per_point(cloud, search, |cov| {
+        normal(cov.map(SymmetricEigen::new).as_ref())
+    })?;
+    set_normals_and_curvature(cloud, normals)
+}
+
+/// [`estimate_normals`] and [`estimate_covariances`] from one neighbour search and one
+/// eigendecomposition per point, with the same results.
+///
+/// # Errors
+/// As [`estimate_covariances`].
+pub(crate) fn estimate_normals_and_covariances(
+    cloud: &mut PointCloud,
+    search: Search,
+    regularization: Option<Regularization>,
+) -> Result<()> {
+    check_epsilon(regularization)?;
+    let (normals, covs): (Vec<_>, Vec<_>) = per_point(cloud, search, |cov| {
+        let eig = cov.map(SymmetricEigen::new);
+        (
+            normal(eig.as_ref()),
+            covariance_attribute(cov, eig.as_ref(), regularization),
+        )
     })?
     .into_iter()
     .unzip();
+    set_normals_and_curvature(cloud, normals)?;
+    set_covariances(cloud, covs)
+}
+
+fn check_epsilon(regularization: Option<Regularization>) -> Result<()> {
+    if let Some(Regularization::Plane { epsilon }) = regularization
+        && !(epsilon.is_finite() && epsilon > 0.0)
+    {
+        return Err(Error::Value(format!(
+            "epsilon must be positive and finite, not {epsilon}"
+        )));
+    }
+    Ok(())
+}
+
+/// The covariance attribute of a point from its neighbourhood covariance (`None` when invalid)
+/// and, when regularised, its eigendecomposition.
+fn covariance_attribute(
+    cov: Option<Matrix3<f64>>,
+    eig: Option<&SymmetricEigen<f64, U3>>,
+    regularization: Option<Regularization>,
+) -> [[f32; 3]; 3] {
+    let cov = match (cov, eig, regularization) {
+        (Some(c), _, None) => c,
+        (Some(_), Some(eig), Some(Regularization::Plane { epsilon })) => {
+            let mut values = Vector3::from_element(1.0);
+            values[eig.eigenvalues.imin()] = f64::from(epsilon);
+            eig.eigenvectors * Matrix3::from_diagonal(&values) * eig.eigenvectors.transpose()
+        }
+        _ => Matrix3::identity(),
+    };
+    // Symmetric, so the columns are the rows.
+    cov.cast::<f32>().into()
+}
+
+/// The normal and curvature of a point from the eigendecomposition of its neighbourhood
+/// covariance (`None` when invalid).
+fn normal(eig: Option<&SymmetricEigen<f64, U3>>) -> ([f32; 3], f32) {
+    let Some(eig) = eig else {
+        return ([0.0; 3], f32::NAN);
+    };
+    // The raw minimum, as the regularisation picks it, so both agree when rounding
+    // leaves two eigenvalues slightly negative.
+    let i = eig.eigenvalues.imin();
+    let lambda = eig.eigenvalues.map(|l| l.max(0.0));
+    let normal = eig.eigenvectors.column(i).normalize().cast::<f32>();
+    (normal.into(), to_f32(lambda[i] / lambda.sum()))
+}
+
+fn set_normals_and_curvature(cloud: &mut PointCloud, nc: Vec<([f32; 3], f32)>) -> Result<()> {
+    let (normals, curvature): (Vec<[f32; 3]>, Vec<f32>) = nc.into_iter().unzip();
     let n = normals.len();
     cloud.set_attribute(
         PointCloud::NORMALS,
         Attribute::F32(Buffer::new(normals.into_flattened(), vec![n, 3])?),
     )?;
     cloud.set_attribute(CURVATURE, Attribute::F32(Buffer::new(curvature, vec![n])?))
+}
+
+fn set_covariances(cloud: &mut PointCloud, covs: Vec<[[f32; 3]; 3]>) -> Result<()> {
+    let n = covs.len();
+    cloud.set_attribute(
+        PointCloud::COVARIANCES,
+        Attribute::F32(Buffer::new(
+            covs.into_flattened().into_flattened(),
+            vec![n, 3, 3],
+        )?),
+    )
 }
 
 /// Flips each normal of batch segment `b` to point towards `viewpoints[b]`, e.g. the sensor
@@ -301,33 +368,28 @@ pub fn orient_normals_consistently(cloud: &mut PointCloud, k: usize) -> Result<(
 }
 
 /// `f` of the covariance of every point's neighbourhood (`None` when invalid), in parallel.
-fn per_point<T: Send>(
+fn per_point<T: Default + Send>(
     cloud: &PointCloud,
     search: Search,
     f: impl Fn(Option<Matrix3<f64>>) -> T + Sync,
 ) -> Result<Vec<T>> {
-    let lists = search.neighbors(cloud)?;
     let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
-    Ok(lists
-        .offsets
-        .par_windows(2)
-        .map(|w| f(covariance(points, &lists.indices[w[0]..w[1]])))
-        .collect())
+    search.map(cloud, |_, nb| f(covariance(points, nb)))
 }
 
-/// The covariance of the points `idx` around their mean in f64, `None` for fewer than 3
+/// The covariance of the points `nb` around their mean in f64, `None` for fewer than 3
 /// points or no spread.
-fn covariance(points: &[[f32; 3]], idx: &[u32]) -> Option<Matrix3<f64>> {
-    if idx.len() < 3 {
+fn covariance(points: &[[f32; 3]], nb: &[Neighbor]) -> Option<Matrix3<f64>> {
+    if nb.len() < 3 {
         return None;
     }
-    let p = |i: u32| Vector3::from(points[i as usize]).cast::<f64>();
+    let p = |n: &Neighbor| Vector3::from(points[n.index as usize]).cast::<f64>();
     // Neighbour indices are u32, so their count is exact in f64.
-    let n = f64::from(u32::try_from(idx.len()).ok()?);
-    let mean = idx.iter().map(|&i| p(i)).sum::<Vector3<f64>>() / n;
-    let cov = idx
+    let n = f64::from(u32::try_from(nb.len()).ok()?);
+    let mean = nb.iter().map(p).sum::<Vector3<f64>>() / n;
+    let cov = nb
         .iter()
-        .map(|&i| {
+        .map(|i| {
             let d = p(i) - mean;
             d * d.transpose()
         })
@@ -370,4 +432,92 @@ fn to_f32(x: f64) -> f32 {
 )]
 fn index_u32(i: usize) -> u32 {
     i as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_search_matches_separate_estimates_exactly() {
+        // A wavy patch with a few coincident and isolated points: valid and invalid
+        // neighbourhoods.
+        let mut xyz: Vec<f32> = (0..400_u16)
+            .flat_map(|i| {
+                let (x, y) = (f32::from(i % 20) * 0.1, f32::from(i / 20) * 0.13);
+                [x, y, (3.0 * x).sin() * 0.2 + y * y * 0.1]
+            })
+            .collect();
+        xyz.extend([5.0, 5.0, 5.0, 5.0, 5.0, 5.0, f32::NAN, 0.0, 0.0]);
+        let cloud = PointCloud::batched(xyz, vec![0, 300, 403]).unwrap();
+        let reg = Some(Regularization::Plane { epsilon: 1e-3 });
+        for search in [
+            Search::Knn(8),
+            Search::Radius(0.25),
+            Search::Hybrid { radius: 0.3, k: 5 },
+        ] {
+            let mut separate = cloud.clone();
+            estimate_normals(&mut separate, search).unwrap();
+            estimate_covariances(&mut separate, search, reg).unwrap();
+            let mut shared = cloud.clone();
+            estimate_normals_and_covariances(&mut shared, search, reg).unwrap();
+            for name in [PointCloud::NORMALS, PointCloud::COVARIANCES, CURVATURE] {
+                let bits = |c: &PointCloud| match c.attribute(name) {
+                    Some(Attribute::F32(b)) => b
+                        .as_slice()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(bits(&shared), bits(&separate), "{search:?} {name}");
+            }
+        }
+        let mut c = cloud.clone();
+        let bad = Some(Regularization::Plane { epsilon: 0.0 });
+        assert!(matches!(
+            estimate_normals_and_covariances(&mut c, Search::Knn(8), bad),
+            Err(Error::Value(_))
+        ));
+        assert!(matches!(
+            estimate_normals_and_covariances(&mut c, Search::Knn(0), None),
+            Err(Error::Value(_))
+        ));
+    }
+
+    #[test]
+    fn map_sees_the_lists_of_neighbors() {
+        let xyz: Vec<f32> = (0..50_u8)
+            .flat_map(|i| [f32::from(i % 7), f32::from(i / 7), 0.0])
+            .collect();
+        let cloud = PointCloud::batched(xyz, vec![0, 20, 50]).unwrap();
+        for search in [
+            Search::Knn(4),
+            Search::Radius(1.5),
+            Search::Hybrid { radius: 1.0, k: 3 },
+        ] {
+            let lists = search.neighbors(&cloud).unwrap();
+            let mapped = search
+                .map(&cloud, |i, nb| {
+                    (i, nb.iter().map(|n| (n.index, n.dist2)).collect::<Vec<_>>())
+                })
+                .unwrap();
+            for (i, (j, nb)) in mapped.into_iter().enumerate() {
+                let (idx, d2) = lists.get(i).unwrap();
+                assert_eq!(j, i);
+                assert_eq!(
+                    nb,
+                    idx.iter()
+                        .copied()
+                        .zip(d2.iter().copied())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(matches!(
+            Search::Radius(-1.0).map(&cloud, |_, _| ()),
+            Err(Error::Value(_))
+        ));
+    }
 }

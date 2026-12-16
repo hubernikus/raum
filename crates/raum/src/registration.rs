@@ -466,8 +466,7 @@ pub fn evaluate(
 /// As [`voxel_downsample`] and [`features::estimate_covariances`].
 pub fn preprocess(cloud: &PointCloud, voxel_size: f32, k: usize) -> Result<PointCloud> {
     let (mut out, _) = voxel_downsample(cloud, voxel_size)?;
-    features::estimate_normals(&mut out, Search::Knn(k))?;
-    features::estimate_covariances(
+    features::estimate_normals_and_covariances(
         &mut out,
         Search::Knn(k),
         Some(Regularization::Plane { epsilon: 1e-3 }),
