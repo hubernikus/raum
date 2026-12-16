@@ -239,22 +239,15 @@ impl Scalar {
     /// write, as PCL reads them.
     fn parse(self, token: &[u8]) -> Option<u64> {
         let s = std::str::from_utf8(token).ok()?;
-        let int = || s.parse::<i128>().ok().or_else(|| integral(s));
         match self {
-            Self::I8 => i8::try_from(int()?)
-                .ok()
-                .map(|v| u64::from(v.cast_unsigned())),
-            Self::U8 => u8::try_from(int()?).ok().map(u64::from),
-            Self::I16 => i16::try_from(int()?)
-                .ok()
-                .map(|v| u64::from(v.cast_unsigned())),
-            Self::U16 => u16::try_from(int()?).ok().map(u64::from),
-            Self::I32 => i32::try_from(int()?)
-                .ok()
-                .map(|v| u64::from(v.cast_unsigned())),
-            Self::U32 => u32::try_from(int()?).ok().map(u64::from),
-            Self::I64 => i64::try_from(int()?).ok().map(i64::cast_unsigned),
-            Self::U64 => u64::try_from(int()?).ok(),
+            Self::I8 => int::<i8>(s).map(|v| u64::from(v.cast_unsigned())),
+            Self::U8 => int::<u8>(s).map(u64::from),
+            Self::I16 => int::<i16>(s).map(|v| u64::from(v.cast_unsigned())),
+            Self::U16 => int::<u16>(s).map(u64::from),
+            Self::I32 => int::<i32>(s).map(|v| u64::from(v.cast_unsigned())),
+            Self::U32 => int::<u32>(s).map(u64::from),
+            Self::I64 => int::<i64>(s).map(i64::cast_unsigned),
+            Self::U64 => int::<u64>(s),
             Self::F32 => s.parse::<f32>().ok().map(|v| u64::from(v.to_bits())),
             Self::F64 => s.parse::<f64>().ok().map(f64::to_bits),
         }
@@ -303,6 +296,13 @@ impl Scalar {
         }
         usize::try_from(self.to_i64(raw)).ok()
     }
+}
+
+/// The integer written as `s`, also as an integral float token; `None` if out of range.
+///
+/// Plain integers take the fast standard parse, as large ASCII files are mostly those.
+fn int<T: std::str::FromStr + TryFrom<i128>>(s: &str) -> Option<T> {
+    s.parse().ok().or_else(|| T::try_from(integral(s)?).ok())
 }
 
 /// The value of a decimal token that is a whole number, such as `1.0`, `-0` or `1e3`.
