@@ -42,6 +42,7 @@ pub mod ply;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
 
@@ -79,18 +80,35 @@ pub fn write_ascii(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<()> {
 }
 
 fn write_as(path: &Path, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let is_ply = is_ply(path)?;
-    // Encode in memory first so that an unwritable cloud never truncates an existing file.
-    let mut data = Vec::new();
-    if is_ply {
-        ply::write(&mut data, cloud, encoding)?;
-    } else {
-        pcd::write(&mut data, cloud, encoding)?;
+    // Through a symlink to its target, so that the rename below keeps the link.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{name}.{}.{id}.tmp", std::process::id()));
+    // A failure halfway, such as a full disk, leaves an existing file as it was.
+    let written = (|| {
+        let mut w = BufWriter::new(File::create_new(&tmp)?);
+        if is_ply {
+            ply::write(&mut w, cloud, encoding)?;
+        } else {
+            pcd::write(&mut w, cloud, encoding)?;
+        }
+        let file = w
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        if let Ok(old) = std::fs::metadata(&target) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let mut file = BufWriter::new(File::create(path)?);
-    file.write_all(&data)?;
-    file.flush()?;
-    Ok(())
+    written
 }
 
 fn is_ply(path: &Path) -> Result<bool> {
@@ -897,6 +915,30 @@ pub(crate) mod tests {
         assert!(matches!(write(&path, &batch), Err(Error::Format(_))));
         assert_eq!(read(&path).unwrap(), sample(2));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn writes_through_a_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("raum-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pcd");
+        write(&path, &sample(2)).unwrap();
+        let batch = PointCloud::batched(vec![0.0; 6], vec![0, 1, 2]).unwrap();
+        assert!(write(&path, &batch).is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.pcd"], "no temporary file is left behind");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.pcd");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            write(&link, &sample(3)).unwrap();
+            assert!(link.symlink_metadata().unwrap().is_symlink());
+            assert_eq!(read(&path).unwrap(), sample(3));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
