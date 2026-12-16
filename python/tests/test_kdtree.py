@@ -85,3 +85,25 @@ def test_rejects_bad_input(pts: np.ndarray) -> None:
         tree.radius(pts[:1], -1.0)
     with pytest.raises(ValueError, match="radius"):
         tree.hybrid(pts[:1], float("nan"), 1)
+
+
+def test_batched_tree_searches_within_each_cloud() -> None:
+    """Query cloud b of a batch only finds points of cloud b."""
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float32)
+    tree = raum.KdTree(raum.PointCloud.batched(pts, [0, 2, 3]))
+    queries = raum.PointCloud.batched(np.zeros((2, 3)), [0, 1, 2])
+    idx, _ = tree.knn(queries, 2)
+    np.testing.assert_array_equal(idx, [[0, 1], [2, -1]])
+    idx, _, offsets = tree.radius(queries, 0.5)
+    np.testing.assert_array_equal(idx, [0, 2])
+    np.testing.assert_array_equal(offsets, [0, 1, 2])
+    idx, _ = tree.hybrid(queries, 0.5, 2)
+    np.testing.assert_array_equal(idx, [[0, -1], [2, -1]])
+    with pytest.raises(ValueError, match="segments"):
+        tree.knn(np.zeros((1, 3)), 1)
+
+
+def test_huge_k_raises_memory_error(pts: np.ndarray) -> None:
+    """A result that cannot be allocated raises instead of aborting."""
+    with pytest.raises(MemoryError):
+        raum.KdTree(pts).knn(pts[:2], 2**62)
