@@ -46,12 +46,12 @@ fn read_attribute(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Attribute> {
         },
     };
     if float {
-        let (data, shape) = copy::<f32>(&cast::<f32>(&arr)?)?;
+        let (data, shape) = copy::<f32>(&cast::<f32>(&arr, name)?)?;
         Ok(Attribute::F32(
             Buffer::new(data, shape).map_err(|e| py_err(&e))?,
         ))
     } else {
-        let (data, shape) = copy::<i32>(&cast::<i32>(&arr)?)?;
+        let (data, shape) = copy::<i32>(&cast::<i32>(&arr, name)?)?;
         Ok(Attribute::I32(
             Buffer::new(data, shape).map_err(|e| py_err(&e))?,
         ))
@@ -113,7 +113,7 @@ impl PointCloud {
         covariances: Option<&Bound<'_, PyAny>>,
         labels: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let data = array::read::<f32>(positions, &[None, Some(3)])?;
+        let data = array::read::<f32>(positions, "positions", &[None, Some(3)])?;
         let mut cloud = Self(raum::PointCloud::new(data).map_err(|e| py_err(&e))?);
         for (name, value) in [
             (raum::PointCloud::NORMALS, normals),
@@ -132,8 +132,8 @@ impl PointCloud {
     /// at 0, never decrease and end at `N`.
     #[staticmethod]
     fn batched(positions: &Bound<'_, PyAny>, offsets: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let data = array::read::<f32>(positions, &[None, Some(3)])?;
-        let offsets = array::read::<i64>(offsets, &[None])?
+        let data = array::read::<f32>(positions, "positions", &[None, Some(3)])?;
+        let offsets = array::read::<i64>(offsets, "offsets", &[None])?
             .into_iter()
             .map(usize::try_from)
             .collect::<Result<_, _>>()
@@ -271,7 +271,7 @@ impl PointCloud {
     /// use the cloud then raise `RuntimeError` (already mutably borrowed) instead of reading
     /// half-moved points.
     fn transform(&mut self, py: Python<'_>, matrix: &Bound<'_, PyAny>) -> PyResult<()> {
-        let m = array::read::<f32>(matrix, &[Some(4), Some(4)])?;
+        let m = array::read::<f32>(matrix, "matrix", &[Some(4), Some(4)])?;
         let tf =
             raum::transform_from_matrix(&Matrix4::from_row_slice(&m)).map_err(|e| py_err(&e))?;
         let cloud = &mut self.0;
@@ -325,7 +325,7 @@ impl KdTree {
             let cloud = &cloud.try_borrow()?.0;
             return py.detach(|| search(cloud));
         }
-        let data = array::read::<f32>(queries, &[None, Some(3)])?;
+        let data = array::read::<f32>(queries, "queries", &[None, Some(3)])?;
         let cloud = raum::PointCloud::new(data).map_err(|e| py_err(&e))?;
         py.detach(|| search(&cloud))
     }
@@ -367,7 +367,7 @@ impl KdTree {
             let cloud = &cloud.try_borrow()?.0;
             py.detach(|| raum::spatial::KdTree::from_cloud(cloud))
         } else {
-            let data = array::read::<f32>(points, &[None, Some(3)])?;
+            let data = array::read::<f32>(points, "points", &[None, Some(3)])?;
             py.detach(|| raum::spatial::KdTree::new(data.as_chunks().0))
         };
         tree.map(Self).map_err(|e| py_err(&e))
