@@ -208,6 +208,49 @@ impl PointCloud {
         })
     }
 
+    /// One batch of the clouds of every input, in order, with their attributes.
+    ///
+    /// # Errors
+    /// [`Error::Value`] when the clouds do not have the same attribute names, [`Error::Dtype`]
+    /// or [`Error::Shape`] when an attribute differs in element type or row shape.
+    pub fn from_clouds<'a>(clouds: impl IntoIterator<Item = &'a Self>) -> Result<Self> {
+        let clouds: Vec<&Self> = clouds.into_iter().collect();
+        let mut positions = Vec::new();
+        let mut offsets = vec![0];
+        for c in &clouds {
+            let base = positions.len() / 3;
+            positions.extend_from_slice(c.positions.as_slice()?);
+            offsets.extend(c.offsets[1..].iter().map(|o| base + o));
+        }
+        let mut out = Self::batched(positions, offsets)?;
+        let Some(first) = clouds.first() else {
+            return Ok(out);
+        };
+        let names = |c: &Self| c.attributes.keys().cloned().collect::<Vec<_>>();
+        if let Some(c) = clouds.iter().find(|c| names(c) != names(first)) {
+            return Err(Error::Value(format!(
+                "clouds with attributes {:?} and {:?} cannot be batched",
+                names(first),
+                names(c)
+            )));
+        }
+        for (name, attr) in &first.attributes {
+            let parts = clouds.iter().map(|c| &c.attributes[name]);
+            let joined = match attr {
+                Attribute::F32(b) => Attribute::F32(concat(name, b, parts, |a| match a {
+                    Attribute::F32(b) => Some(b),
+                    Attribute::I32(_) => None,
+                })?),
+                Attribute::I32(b) => Attribute::I32(concat(name, b, parts, |a| match a {
+                    Attribute::I32(b) => Some(b),
+                    Attribute::F32(_) => None,
+                })?),
+            };
+            out.set_attribute(name.clone(), joined)?;
+        }
+        Ok(out)
+    }
+
     /// The number of points over all clouds.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -315,6 +358,31 @@ impl PointCloud {
             }
         }
     }
+}
+
+/// The rows of the attribute `name` of every cloud, one buffer; `first` gives the row shape and
+/// `pick` the buffer of each part, `None` when its element type differs.
+fn concat<'a, T: Copy + 'a>(
+    name: &str,
+    first: &Buffer<T>,
+    parts: impl Iterator<Item = &'a Attribute>,
+    pick: impl Fn(&'a Attribute) -> Option<&'a Buffer<T>>,
+) -> Result<Buffer<T>> {
+    let row = &first.shape[1..];
+    let (mut data, mut rows) = (Vec::new(), 0);
+    for part in parts {
+        let b = pick(part)
+            .ok_or_else(|| Error::Dtype(format!("attribute {name:?} differs in element type")))?;
+        if &b.shape[1..] != row {
+            return Err(Error::Shape(format!(
+                "attribute {name:?} has rows of shape {row:?} and {:?}",
+                &b.shape[1..]
+            )));
+        }
+        data.extend_from_slice(b.as_slice()?);
+        rows += b.rows();
+    }
+    Buffer::new(data, [&[rows], row].concat())
 }
 
 /// A rigid transform, stored and applied in f32.
@@ -436,6 +504,71 @@ mod tests {
         assert_eq!(
             PointCloud::batched(vec![], vec![0]).unwrap().batch_size(),
             0
+        );
+    }
+
+    #[test]
+    fn from_clouds_concatenates_segments_and_attributes() {
+        let labelled = |pts: Vec<f32>, labels: Vec<i32>| {
+            let n = labels.len();
+            let mut pc = PointCloud::new(pts).unwrap();
+            pc.set_attribute(
+                PointCloud::LABELS,
+                Attribute::I32(Buffer::new(labels, vec![n]).unwrap()),
+            )
+            .unwrap();
+            pc
+        };
+        let a = labelled(vec![0.0; 6], vec![1, 2]);
+        let mut b = labelled(vec![1.0; 3], vec![3]);
+        b.offsets = vec![0, 0, 1];
+        let pc = PointCloud::from_clouds([&a, &b]).unwrap();
+        assert_eq!(pc.offsets(), &[0, 2, 2, 3]);
+        assert_eq!(pc.positions().as_slice().unwrap()[6..], [1.0; 3]);
+        let Some(Attribute::I32(l)) = pc.attribute(PointCloud::LABELS) else {
+            panic!()
+        };
+        assert_eq!(l.as_slice().unwrap(), &[1, 2, 3]);
+        assert_eq!(l.shape(), &[3]);
+
+        let empty = PointCloud::from_clouds([]).unwrap();
+        assert_eq!((empty.len(), empty.batch_size()), (0, 0));
+
+        let bare = PointCloud::new(vec![0.0; 3]).unwrap();
+        assert!(matches!(
+            PointCloud::from_clouds([&a, &bare]),
+            Err(Error::Value(_))
+        ));
+        // Built-in names refuse f32 labels, so set the field directly.
+        let mut floats = bare.clone();
+        floats.attributes.insert(
+            PointCloud::LABELS.into(),
+            Attribute::F32(Buffer::new(vec![0.0], vec![1]).unwrap()),
+        );
+        assert!(matches!(
+            PointCloud::from_clouds([&a, &floats]),
+            Err(Error::Dtype(_))
+        ));
+        let feat = |cols: usize| {
+            let mut pc = bare.clone();
+            pc.set_attribute(
+                "feat",
+                Attribute::F32(Buffer::new(vec![0.0; cols], vec![1, cols]).unwrap()),
+            )
+            .unwrap();
+            pc
+        };
+        assert!(matches!(
+            PointCloud::from_clouds([&feat(2), &feat(3)]),
+            Err(Error::Shape(_))
+        ));
+        assert_eq!(
+            PointCloud::from_clouds([&feat(2), &feat(2)])
+                .unwrap()
+                .attribute("feat")
+                .unwrap()
+                .shape(),
+            &[2, 2]
         );
     }
 
