@@ -22,6 +22,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 - `Dockerfile` is the only image, used for development and CI.
 - Python tools are listed in the `dev` group of `pyproject.toml`.
 - Compiled crates are cached by sccache on the `raum-sccache` Docker volume, shared by every worktree and container.
+- `./dev.sh make bench` times raum against the reference libraries; see `python/benchmarks/README.md`.
 
 ## Pre-push hook
 - Enable it once per clone, on the host: `make hooks` (sets `core.hooksPath` to `.githooks`).
@@ -32,7 +33,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
   A pull request whose head is behind main still runs the `ci` job, since it tests the merge.
   Without a `gh` token for the repository owner, nothing is posted and remote CI runs in full.
 - `TRUST_PRE_PUSH: false` in `.github/workflows/ci.yaml` turns the skip off.
-- The nightly workflow runs the full gate, every release build without publishing and `cargo deny check advisories` on main; it never skips.
+- The nightly workflow runs the full gate, every release build without publishing, `cargo deny check advisories` and the benchmarks on synthetic data on main; it never skips.
 
 ## Linting
 - `make lint` must pass: rustfmt, clippy pedantic with `-D warnings`, rustdoc, cargo-deny, ruff (all rules), ty (all rules as errors).

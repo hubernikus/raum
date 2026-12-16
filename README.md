@@ -44,6 +44,8 @@ Bool arrays and dtypes numpy cannot import through DLPack (such as bfloat16) rai
 
 `./dev.sh make ci` lints and tests the Rust crate and the Python package in the dev container (needs Docker).
 
+`./dev.sh make bench` times raum against Open3D, small_gicp and scipy; see [python/benchmarks](python/benchmarks/README.md).
+
 `make hooks` (on the host) enables a pre-push hook that runs the same gate on every pushed commit.
 Skip it with `git push --no-verify` or `RAUM_SKIP_PRE_PUSH=1 git push`.
 

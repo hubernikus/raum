@@ -39,6 +39,7 @@ module-name = "raum._raum"
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
+pythonpath = ["python"]
 addopts = ["--strict-markers", "--strict-config", "-ra"]
 xfail_strict = true
 filterwarnings = ["error"]

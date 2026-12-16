@@ -1,0 +1,406 @@
+"""The benchmark tasks: raum against the reference libraries, one decorated setup per library.
+
+Each setup runs untimed and returns the call to time. Inputs are converted to each library's
+own types during setup, so only the operation itself is timed.
+"""
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+from benchmarks.data import CACHE, Data, voxel_centroids
+from benchmarks.harness import Solve, Timed, Unavailable, need, registration, task
+
+KNN_FEATURES = 20
+OUTLIER_STD = 2.0
+
+
+def raum_module() -> Any:  # noqa: ANN401 -- matches need()
+    """Import raum."""
+    return need("raum")
+
+
+def o3d_cloud(points: NDArray[np.float32]) -> Any:  # noqa: ANN401 -- Open3D is untyped
+    """Make a legacy Open3D cloud of `points`."""
+    o3d = need("open3d")
+    return o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points.astype(np.float64)))
+
+
+def radius_m(d: Data) -> float:
+    """Return the median distance to the 30th nearest neighbour of 1000 sampled points."""
+    spatial = need("scipy.spatial")
+    sample = np.random.default_rng(0).choice(len(d.points), min(1000, len(d.points)), replace=False)
+    dist, _ = spatial.cKDTree(d.points).query(d.points[sample], 30)
+    return float(np.median(dist[:, -1]))
+
+
+kdtree_build = task("kdtree_build")
+
+
+@kdtree_build.impl("raum")
+def _build_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    return Timed(lambda: raum.KdTree(d.points))
+
+
+@kdtree_build.impl("scipy")
+def _build_scipy(d: Data, _threads: int) -> Timed:
+    spatial = need("scipy.spatial")
+    return Timed(lambda: spatial.cKDTree(d.points))
+
+
+@kdtree_build.impl("open3d")
+def _build_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    pts = o3d.core.Tensor(d.points)
+    return Timed(lambda: o3d.core.nns.NearestNeighborSearch(pts).knn_index())
+
+
+@kdtree_build.impl("small_gicp")
+def _build_small_gicp(d: Data, threads: int) -> Timed:
+    sg = need("small_gicp")
+    pc = sg.PointCloud(d.points.astype(np.float64))
+    return Timed(lambda: sg.KdTree(pc, num_threads=threads))
+
+
+def knn_task(k: int) -> None:
+    """Register the k-nearest-neighbour search of every point of the cloud."""
+    t = task(f"knn{k}")
+
+    @t.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        tree = raum_module().KdTree(d.points)
+        return Timed(lambda: tree.knn(d.points, k))
+
+    @t.impl("scipy")
+    def _(d: Data, threads: int) -> Timed:
+        tree = need("scipy.spatial").cKDTree(d.points)
+        return Timed(lambda: tree.query(d.points, k, workers=threads))
+
+    @t.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        o3d = need("open3d")
+        pts = o3d.core.Tensor(d.points)
+        nns = o3d.core.nns.NearestNeighborSearch(pts)
+        nns.knn_index()
+        return Timed(lambda: nns.knn_search(pts, k))
+
+    @t.impl("small_gicp")
+    def _(d: Data, threads: int) -> Timed:
+        sg = need("small_gicp")
+        pts = d.points.astype(np.float64)
+        tree = sg.KdTree(sg.PointCloud(pts), num_threads=threads)
+        return Timed(lambda: tree.batch_knn_search(pts, k, num_threads=threads))
+
+
+knn_task(1)
+knn_task(10)
+
+
+radius = task("radius")
+
+
+@radius.impl("raum")
+def _radius_raum(d: Data, _threads: int) -> Timed:
+    r, tree = radius_m(d), raum_module().KdTree(d.points)
+    return Timed(lambda: tree.radius(d.points, r))
+
+
+@radius.impl("scipy")
+def _radius_scipy(d: Data, threads: int) -> Timed:
+    r, tree = radius_m(d), need("scipy.spatial").cKDTree(d.points)
+    return Timed(lambda: tree.query_ball_point(d.points, r, workers=threads, return_sorted=True))
+
+
+@radius.impl("open3d")
+def _radius_o3d(d: Data, _threads: int) -> Timed:
+    o3d, r = need("open3d"), radius_m(d)
+    pts = o3d.core.Tensor(d.points)
+    nns = o3d.core.nns.NearestNeighborSearch(pts)
+    nns.fixed_radius_index(r)
+    return Timed(lambda: nns.fixed_radius_search(pts, r, sort=True))
+
+
+normals = task("normals")
+
+
+@normals.impl("raum")
+def _normals_raum(d: Data, _threads: int) -> Timed:
+    cloud = raum_module().PointCloud(d.points)
+    return Timed(lambda: cloud.estimate_normals(knn=KNN_FEATURES))
+
+
+@normals.impl("open3d")
+def _normals_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    cloud = o3d_cloud(d.points)
+    param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
+
+    def reset() -> None:
+        # With normals present, Open3D also orients the new ones towards them.
+        cloud.normals = o3d.utility.Vector3dVector()
+
+    return Timed(lambda: cloud.estimate_normals(param), reset)
+
+
+@normals.impl("small_gicp")
+def _normals_small_gicp(d: Data, threads: int) -> Timed:
+    sg = need("small_gicp")
+    pc = sg.PointCloud(d.points.astype(np.float64))
+
+    # raum and Open3D search their own tree, so small_gicp's build is timed too.
+    def run() -> None:
+        tree = sg.KdTree(pc, num_threads=threads)
+        sg.estimate_normals(pc, tree, num_neighbors=KNN_FEATURES, num_threads=threads)
+
+    return Timed(run)
+
+
+covariances = task("covariances")
+
+
+@covariances.impl("raum")
+def _cov_raum(d: Data, _threads: int) -> Timed:
+    cloud = raum_module().PointCloud(d.points)
+    return Timed(lambda: cloud.estimate_covariances(knn=KNN_FEATURES))
+
+
+@covariances.impl("open3d")
+def _cov_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    cloud = o3d_cloud(d.points)
+    param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
+    return Timed(lambda: cloud.estimate_covariances(param))
+
+
+# small_gicp regularises every covariance to the plane model (eigenvalues 1e-3, 1, 1).
+covariances_gicp = task("covariances_gicp")
+
+
+@covariances_gicp.impl("raum")
+def _cov_gicp_raum(d: Data, _threads: int) -> Timed:
+    cloud = raum_module().PointCloud(d.points)
+    return Timed(lambda: cloud.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=1e-3))
+
+
+@covariances_gicp.impl("small_gicp")
+def _cov_gicp_small_gicp(d: Data, threads: int) -> Timed:
+    sg = need("small_gicp")
+    pc = sg.PointCloud(d.points.astype(np.float64))
+
+    def run() -> None:
+        tree = sg.KdTree(pc, num_threads=threads)
+        sg.estimate_covariances(pc, tree, num_neighbors=KNN_FEATURES, num_threads=threads)
+
+    return Timed(run)
+
+
+def raum_filter() -> Any:  # noqa: ANN401 -- matches need()
+    """Raum's filter bindings, or Unavailable before they exist."""
+    raum = raum_module()
+    if not hasattr(raum, "filter"):
+        msg = "raum.filter has no Python bindings yet"
+        raise Unavailable(msg)
+    return raum.filter
+
+
+def count(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's cloud
+    """Count the points a filter kept, to show that every library did the same work."""
+    if isinstance(result, tuple):
+        result = result[0]
+    if callable(getattr(result, "size", None)):  # small_gicp
+        n = result.size()
+    elif hasattr(result, "points"):  # Open3D
+        n = len(result.points)
+    else:
+        n = len(result)
+    return {"points_out": float(n)}
+
+
+voxel = task("voxel_downsample", metrics=count)
+
+
+@voxel.impl("raum")
+def _voxel_raum(d: Data, _threads: int) -> Timed:
+    f, cloud = raum_filter(), raum_module().PointCloud(d.points)
+    return Timed(lambda: f.voxel_downsample(cloud, d.voxel_m))
+
+
+@voxel.impl("open3d")
+def _voxel_o3d(d: Data, _threads: int) -> Timed:
+    cloud = o3d_cloud(d.points)
+    return Timed(lambda: cloud.voxel_down_sample(d.voxel_m))
+
+
+@voxel.impl("small_gicp")
+def _voxel_small_gicp(d: Data, threads: int) -> Timed:
+    sg = need("small_gicp")
+    pc = sg.PointCloud(d.points.astype(np.float64))
+    return Timed(lambda: sg.voxelgrid_sampling(pc, d.voxel_m, num_threads=threads))
+
+
+outliers = task("statistical_outliers", metrics=count)
+
+
+@outliers.impl("raum")
+def _outliers_raum(d: Data, _threads: int) -> Timed:
+    f, cloud = raum_filter(), raum_module().PointCloud(d.points)
+    return Timed(lambda: f.remove_statistical_outliers(cloud, KNN_FEATURES, OUTLIER_STD))
+
+
+@outliers.impl("open3d")
+def _outliers_o3d(d: Data, _threads: int) -> Timed:
+    cloud = o3d_cloud(d.points)
+    return Timed(lambda: cloud.remove_statistical_outlier(KNN_FEATURES, OUTLIER_STD))
+
+
+def file_mb(path: Path) -> dict[str, float]:
+    """Report the size of a written file, since libraries choose different field types."""
+    return {"file_mb": path.stat().st_size / 2**20}
+
+
+def io_tasks(ext: str) -> None:
+    """Register reading and writing a cloud of positions in binary `ext` format.
+
+    Both libraries read the same file, written by raum as float32. Each writes its own file,
+    whose size is reported.
+    """
+    read, write = task(f"{ext}_read"), task(f"{ext}_write")
+    out = CACHE / "io" / f"cloud.{ext}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def source(d: Data) -> Path:
+        raum = raum_module()
+        path = out.with_name(f"source.{ext}")
+        raum.io.write(path, raum.PointCloud(d.points))
+        return path
+
+    @read.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        path, raum = source(d), raum_module()
+        return Timed(lambda: raum.io.read(path))
+
+    @read.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        path, o3d = source(d), need("open3d")
+        return Timed(lambda: o3d.io.read_point_cloud(path))
+
+    def written(_result: object, _d: Data) -> dict[str, float]:
+        return file_mb(out)
+
+    write.metrics = written
+
+    @write.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        cloud = raum.PointCloud(d.points)
+        return Timed(lambda: raum.io.write(out, cloud))
+
+    @write.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        o3d, cloud = need("open3d"), o3d_cloud(d.points)
+        return Timed(lambda: o3d.io.write_point_cloud(out, cloud))
+
+
+io_tasks("ply")
+io_tasks("pcd")
+
+
+# Registration. Every library gets the same voxel centroids of the pair (setup) and runs only
+# the alignment from each initial guess (timed); trees, normals and covariances are built in
+# setup, as the feature tasks time them. Convergence criteria are each library's defaults.
+MAX_ITERATIONS = 30
+CORRESPONDENCE_VOXELS = 4.0
+
+
+def downsampled(d: Data) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+    """Return the source and target voxel centroids and the correspondence distance."""
+    if d.target is None:
+        msg = f"{d.name} is not a registration pair"
+        raise ValueError(msg)
+    source, target = (
+        voxel_centroids(p, d.voxel_m).astype(np.float64) for p in (d.points, d.target)
+    )
+    return source, target, CORRESPONDENCE_VOXELS * d.voxel_m
+
+
+def small_gicp_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+    """Make a setup running small_gicp's `kind` registration."""
+
+    def setup(d: Data, threads: int) -> Solve:
+        sg = need("small_gicp")
+        source, target, corr = downsampled(d)
+        src, tgt = sg.PointCloud(source), sg.PointCloud(target)
+        tree = sg.KdTree(tgt, num_threads=threads)
+        for pc, t in ((src, sg.KdTree(src, num_threads=threads)), (tgt, tree)):
+            sg.estimate_normals_covariances(pc, t, num_neighbors=KNN_FEATURES, num_threads=threads)
+        if kind == "VGICP":
+            voxels = sg.GaussianVoxelMap(corr)
+            voxels.insert(tgt)
+            target_args, options = (voxels, src), {}
+        else:
+            target_args, options = (tgt, src, tree), {"registration_type": kind}
+
+        def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
+            r = sg.align(
+                *target_args,
+                init_T_target_source=init,
+                max_correspondence_distance=corr,
+                num_threads=threads,
+                max_iterations=MAX_ITERATIONS,
+                **options,
+            )
+            return np.asarray(r.T_target_source)
+
+        return solve
+
+    return setup
+
+
+def open3d_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+    """Make a setup running Open3D's `kind` registration (point, plane or gicp)."""
+
+    def setup(d: Data, _threads: int) -> Solve:
+        o3d = need("open3d")
+        reg = o3d.pipelines.registration
+        source, target, corr = downsampled(d)
+        src, tgt = o3d_cloud(source.astype(np.float32)), o3d_cloud(target.astype(np.float32))
+        param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
+        criteria = reg.ICPConvergenceCriteria(max_iteration=MAX_ITERATIONS)
+        if kind == "gicp":
+            src.estimate_covariances(param)
+            tgt.estimate_covariances(param)
+            estimation, run = (
+                reg.TransformationEstimationForGeneralizedICP(),
+                reg.registration_generalized_icp,
+            )
+        else:
+            tgt.estimate_normals(param)
+            estimation = (
+                reg.TransformationEstimationPointToPlane()
+                if kind == "plane"
+                else reg.TransformationEstimationPointToPoint()
+            )
+            run = reg.registration_icp
+
+        def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
+            return np.asarray(run(src, tgt, corr, init, estimation, criteria).transformation)
+
+        return solve
+
+    return setup
+
+
+icp_point = registration("icp_point")
+icp_point.solver("open3d")(open3d_solver("point"))
+icp_point.solver("small_gicp")(small_gicp_solver("ICP"))
+icp_plane = registration("icp_plane")
+icp_plane.solver("open3d")(open3d_solver("plane"))
+icp_plane.solver("small_gicp")(small_gicp_solver("PLANE_ICP"))
+gicp = registration("gicp")
+gicp.solver("open3d")(open3d_solver("gicp"))
+gicp.solver("small_gicp")(small_gicp_solver("GICP"))
+vgicp = registration("vgicp")
+vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
