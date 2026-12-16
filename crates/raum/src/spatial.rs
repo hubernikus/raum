@@ -590,8 +590,10 @@ impl Hasher for VoxelHasher {
         self.write(&v.to_le_bytes());
     }
 
+    // hashbrown buckets by the low bits, which a product mixes only from the low key bits;
+    // the rotation brings the well-mixed high bits down (as rustc-hash 2).
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
