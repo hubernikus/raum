@@ -1,6 +1,7 @@
 //! raum: Robust Algorithms for Understanding and Modelling of 3D space.
 
 pub mod core;
+pub mod io;
 
 pub use crate::core::{
     Attribute, Buffer, Device, Error, PointCloud, Result, Transform, compose, transform_from_matrix,
