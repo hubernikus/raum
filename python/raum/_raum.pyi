@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from os import PathLike
-from typing import Protocol, final, type_check_only
+from typing import Literal, Protocol, final, type_check_only
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -87,6 +87,78 @@ class KdTree:
         self, queries: PointCloud | _Array, r: float, k: int
     ) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
 
+@final
+class RegistrationResult:
+    @property
+    def transformation(self) -> NDArray[np.float64]: ...
+    @property
+    def converged(self) -> bool: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def num_inliers(self) -> int: ...
+    @property
+    def fitness(self) -> float: ...
+    @property
+    def inlier_rmse(self) -> float: ...
+    @property
+    def error(self) -> float: ...
+    @property
+    def information(self) -> NDArray[np.float64]: ...
+    @property
+    def rotation_eigenvalues(self) -> NDArray[np.float64]: ...
+    @property
+    def translation_eigenvalues(self) -> NDArray[np.float64]: ...
+
+type _Method = Literal["point_to_point", "point_to_plane", "gicp", "vgicp"]
+type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
+type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]
+
+def icp(
+    source: PointCloud,
+    target: PointCloud,
+    *,
+    max_correspondence_distance: float,
+    method: _Method = "point_to_point",
+    init: _Array | None = None,
+    max_iterations: int = 30,
+    optimizer: _Optimizer = "gauss_newton",
+    kernel: _Kernel | None = None,
+    kernel_scale: float = 1.0,
+    rotation_epsilon: float = ...,
+    translation_epsilon: float = 1e-3,
+    relative_fitness: float = 1e-6,
+    relative_rmse: float = 1e-6,
+    voxel_size: float = 1.0,
+    voxel_neighbors: Literal[1, 7, 27] = 1,
+) -> RegistrationResult: ...
+def icp_batch(
+    source: PointCloud,
+    target: PointCloud,
+    *,
+    max_correspondence_distance: float,
+    method: _Method = "point_to_point",
+    init: _Array | None = None,
+    max_iterations: int = 30,
+    optimizer: _Optimizer = "gauss_newton",
+    kernel: _Kernel | None = None,
+    kernel_scale: float = 1.0,
+    rotation_epsilon: float = ...,
+    translation_epsilon: float = 1e-3,
+    relative_fitness: float = 1e-6,
+    relative_rmse: float = 1e-6,
+    voxel_size: float = 1.0,
+    voxel_neighbors: Literal[1, 7, 27] = 1,
+) -> list[RegistrationResult]: ...
+def evaluate_registration(
+    source: PointCloud,
+    target: PointCloud,
+    max_correspondence_distance: float,
+    transformation: _Array | None = None,
+) -> tuple[float, float]: ...
+def preprocess_points(
+    cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
+) -> PointCloud: ...
 def read(path: str | PathLike[str]) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
