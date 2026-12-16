@@ -57,6 +57,8 @@ const LEAF_SIZE: usize = 32;
 const LEAF: u32 = u32::MAX;
 /// Queries per parallel task: enough to amortise scheduling, few enough to balance load.
 const CHUNK: usize = 256;
+/// Subtrees with fewer points are built on one thread: below this, task overhead dominates.
+const PAR_BUILD: usize = 1 << 15;
 
 /// An inner node splits at `split` along `dim`; its left child follows it, `a` is its right
 /// child. A leaf (`dim == LEAF`) holds the points `a..b`.
@@ -86,9 +88,11 @@ struct Node {
 /// segment. The batched queries ([`KdTree::knn_batch`] and the others) take a query cloud with
 /// the same number of segments and search query segment `b` only within point segment `b`.
 /// The single-query methods search all segments.
+///
+/// Coordinates are stored per axis so that a leaf's distances vectorise.
 #[derive(Debug, Clone)]
 pub struct KdTree {
-    points: Vec<[f32; 3]>,
+    xyz: [Vec<f32>; 3],
     indices: Vec<u32>,
     nodes: Vec<Node>,
     roots: Vec<u32>,
@@ -119,21 +123,39 @@ impl KdTree {
             )));
         }
         let mut items = Vec::with_capacity(positions.len());
-        let mut nodes = Vec::new();
-        let mut roots = Vec::with_capacity(offsets.len() - 1);
+        let mut sizes = Vec::with_capacity(offsets.len() - 1);
         for w in offsets.windows(2) {
-            let start = items.len();
+            let before = items.len();
             items.extend(
                 (w[0]..w[1])
                     .filter(|&i| positions[i].iter().all(|v| v.is_finite()))
-                    .map(|i| (positions[i], i)),
+                    .map(|i| (positions[i], index_u32(i))),
             );
-            roots.push(build_node(&mut nodes, &mut items[start..], start));
+            sizes.push(items.len() - before);
         }
-        let (points, indices) = items.into_iter().map(|(p, i)| (p, index_u32(i))).unzip();
+        let leaf = Node {
+            split: 0.0,
+            dim: LEAF,
+            a: 0,
+            b: 0,
+        };
+        let mut nodes = vec![leaf; sizes.iter().map(|&n| node_count(n)).sum()];
+        let mut roots = Vec::with_capacity(sizes.len());
+        let (mut rest_items, mut rest_nodes) = (&mut items[..], &mut nodes[..]);
+        let (mut start, mut id) = (0, 0);
+        for &n in &sizes {
+            let (seg, tail) = std::mem::take(&mut rest_items).split_at_mut(n);
+            let (seg_nodes, node_tail) =
+                std::mem::take(&mut rest_nodes).split_at_mut(node_count(n));
+            build_node(seg_nodes, id, seg, start);
+            roots.push(index_u32(id));
+            (start, id) = (start + n, id + seg_nodes.len());
+            (rest_items, rest_nodes) = (tail, node_tail);
+        }
+        let axis = |d: usize| items.iter().map(|(p, _)| p[d]).collect();
         Ok(Self {
-            points,
-            indices,
+            xyz: [axis(0), axis(1), axis(2)],
+            indices: items.iter().map(|&(_, i)| i).collect(),
             nodes,
             roots,
         })
@@ -142,13 +164,13 @@ impl KdTree {
     /// The number of points in the tree, without skipped non-finite points.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.points.len()
+        self.indices.len()
     }
 
     /// Whether the tree holds no points.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.points.is_empty()
+        self.indices.is_empty()
     }
 
     /// The number of batch segments.
@@ -286,9 +308,8 @@ impl KdTree {
         for &root in roots {
             self.descend(root, &q, &mut [0.0; 3], &mut res);
         }
-        if k == UNBOUNDED {
-            res.out
-                .sort_unstable_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.index.cmp(&b.index)));
+        if res.out.len() < k {
+            sort(res.out);
         }
     }
 
@@ -301,10 +322,15 @@ impl KdTree {
         let n = self.nodes[node as usize];
         if n.dim == LEAF {
             let range = n.a as usize..n.b as usize;
-            for (p, &index) in self.points[range.clone()].iter().zip(&self.indices[range]) {
-                let d2 = dist2(p, q);
-                if d2 <= res.worst {
-                    res.push(Neighbor { index, dist2: d2 });
+            let [xs, ys, zs] = self.xyz.each_ref().map(|v| &v[range.clone()]);
+            // All distances first, in a loop without branches that the compiler vectorises.
+            let mut d2s = [0.0; LEAF_SIZE];
+            for (((d2, &x), &y), &z) in d2s.iter_mut().zip(xs).zip(ys).zip(zs) {
+                *d2 = dist2(&[x, y, z], q);
+            }
+            for (&dist2, &index) in d2s.iter().zip(&self.indices[range]) {
+                if dist2 <= res.worst {
+                    res.push(Neighbor { index, dist2 });
                 }
             }
             return;
@@ -330,7 +356,7 @@ impl KdTree {
 /// The `k` of a search without a count limit.
 const UNBOUNDED: usize = usize::MAX;
 
-/// The neighbors found so far, sorted unless `k` is [`UNBOUNDED`].
+/// The neighbors found so far, sorted once `k` are found.
 struct Results<'a> {
     k: usize,
     /// The largest squared distance a new neighbor may have: the radius until `k` are found,
@@ -341,23 +367,35 @@ struct Results<'a> {
 
 impl Results<'_> {
     /// Adds `n`, which must not be farther than `worst`.
+    ///
+    /// Unsorted pushes until `k` are found and one sort, then insertion by shifting from the
+    /// back: cheaper than keeping the list sorted from the start (as kiddo found).
     fn push(&mut self, n: Neighbor) {
-        if self.k == UNBOUNDED {
-            self.out.push(n);
+        let out = &mut *self.out;
+        if out.len() < self.k {
+            out.push(n);
+            if out.len() == self.k {
+                sort(out);
+                self.worst = out[self.k - 1].dist2;
+            }
             return;
         }
-        if self.out.len() == self.k {
-            if !before(n, self.out[self.k - 1]) {
-                return;
-            }
-            self.out.pop();
+        let mut at = self.k - 1;
+        if !before(n, out[at]) {
+            return;
         }
-        let at = self.out.partition_point(|&m| before(m, n));
-        self.out.insert(at, n);
-        if self.out.len() == self.k {
-            self.worst = self.out[self.k - 1].dist2;
+        while at > 0 && before(n, out[at - 1]) {
+            out[at] = out[at - 1];
+            at -= 1;
         }
+        out[at] = n;
+        self.worst = out[self.k - 1].dist2;
     }
+}
+
+/// Sorts `ns` into the result order.
+fn sort(ns: &mut [Neighbor]) {
+    ns.sort_unstable_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.index.cmp(&b.index)));
 }
 
 /// Whether `a` comes before `b` in the result order: closer, or as close with a lower index.
@@ -389,19 +427,28 @@ fn index_u32(i: usize) -> u32 {
     i as u32
 }
 
-/// Builds the subtree over `items`, which start at `start` in the tree's point order, and
-/// returns its node index. Splits at the median of the widest axis, so the depth is
-/// `log2(N / LEAF_SIZE)` and the build O(N log N).
-fn build_node(nodes: &mut Vec<Node>, items: &mut [([f32; 3], usize)], start: usize) -> u32 {
-    let id = index_u32(nodes.len());
+/// The number of nodes [`build_node`] makes for `n` points.
+fn node_count(n: usize) -> usize {
+    if n <= LEAF_SIZE {
+        1
+    } else {
+        1 + node_count(n / 2) + node_count(n - n / 2)
+    }
+}
+
+/// Builds the subtree over `items`, which start at `start` in the tree's point order, into
+/// `nodes`, whose first node has index `id`; the left child follows its parent. Splits at the
+/// median of the widest axis, so the depth is `log2(N / LEAF_SIZE)` and the build O(N log N).
+/// Each node's slot depends only on the point counts, so large subtrees build in parallel and
+/// the tree is the same for any number of threads.
+fn build_node(nodes: &mut [Node], id: usize, items: &mut [([f32; 3], u32)], start: usize) {
+    let [node, rest @ ..] = nodes else {
+        return;
+    };
     if items.len() <= LEAF_SIZE {
-        nodes.push(Node {
-            split: 0.0,
-            dim: LEAF,
-            a: index_u32(start),
-            b: index_u32(start + items.len()),
-        });
-        return id;
+        node.a = index_u32(start);
+        node.b = index_u32(start + items.len());
+        return;
     }
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for (p, _) in &*items {
@@ -415,16 +462,25 @@ fn build_node(nodes: &mut Vec<Node>, items: &mut [([f32; 3], usize)], start: usi
         .unwrap_or(0);
     let mid = items.len() / 2;
     items.select_nth_unstable_by(mid, |a, b| a.0[dim].total_cmp(&b.0[dim]));
-    nodes.push(Node {
+    let (left_nodes, right_nodes) = rest.split_at_mut(node_count(mid));
+    let right_id = id + 1 + left_nodes.len();
+    *node = Node {
         split: items[mid].0[dim],
         dim: index_u32(dim),
-        a: 0,
+        a: index_u32(right_id),
         b: 0,
-    });
+    };
+    let parallel = items.len() >= PAR_BUILD;
     let (left, right) = items.split_at_mut(mid);
-    build_node(nodes, left, start);
-    nodes[id as usize].a = build_node(nodes, right, start + mid);
-    id
+    if parallel {
+        rayon::join(
+            || build_node(left_nodes, id + 1, left, start),
+            || build_node(right_nodes, right_id, right, start + mid),
+        );
+    } else {
+        build_node(left_nodes, id + 1, left, start);
+        build_node(right_nodes, right_id, right, start + mid);
+    }
 }
 
 /// A sparse hash from integer voxel coordinates to the indices of the points inside.
