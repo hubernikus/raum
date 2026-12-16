@@ -17,6 +17,10 @@ pub enum Error {
     Offsets(String),
     /// A matrix is not a rigid transform.
     Transform(String),
+    /// Reading or writing a file failed.
+    Io(std::io::ErrorKind, String),
+    /// A file is malformed or uses a feature raum does not support.
+    Format(String),
 }
 
 impl fmt::Display for Error {
@@ -26,12 +30,20 @@ impl fmt::Display for Error {
             Self::Dtype(m) => ("dtype", m),
             Self::Offsets(m) => ("offsets", m),
             Self::Transform(m) => ("transform", m),
+            Self::Format(m) => ("file", m),
+            Self::Io(_, m) => return write!(f, "io error: {m}"),
         };
         write!(f, "invalid {kind}: {msg}")
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind(), e.to_string())
+    }
+}
 
 /// Result with [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
