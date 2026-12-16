@@ -24,3 +24,7 @@ workspace = true
 [[bench]]
 name = "spatial"
 harness = false
+
+[[bench]]
+name = "features"
+harness = false
