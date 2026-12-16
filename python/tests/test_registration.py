@@ -116,6 +116,20 @@ def test_batch_matches_single(pair: tuple[raum.PointCloud, raum.PointCloud]) -> 
         icp_batch(srcs, tgt, max_correspondence_distance=0.5)
 
 
+def test_init_accepts_drifted_ground_truth(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None:
+    """A pose orthonormal only to 1e-4, as in 3DMatch gt.log files, is a valid init."""
+    src, tgt = pair
+    u, s, vt = np.linalg.svd(TRUTH[:3, :3])
+    drifted = TRUTH.copy()
+    drifted[:3, :3] = u @ np.diag(s * [1.0, 1.0, 1.0 + 1e-4]) @ vt
+    r = icp(src, tgt, max_correspondence_distance=0.5, init=drifted)
+    np.testing.assert_allclose(r.transformation, TRUTH, atol=1e-5)
+    out = icp_batch(src, tgt, max_correspondence_distance=0.5, init=drifted[None])
+    np.testing.assert_array_equal(out[0].transformation, r.transformation)
+    with pytest.raises(ValueError, match="rotation"):
+        icp(src, tgt, max_correspondence_distance=0.5, init=drifted @ np.diag([-1, 1, 1, 1]))
+
+
 def test_bad_input_raises(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None:
     """Unknown names, bad shapes and missing features raise ValueError."""
     src, tgt = pair

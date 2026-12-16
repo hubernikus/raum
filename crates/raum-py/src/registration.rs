@@ -123,7 +123,7 @@ fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Tr
     let Some(init) = init else {
         return Ok(vec![Transform::identity()]);
     };
-    let (data, shape) = array::copy::<f32>(&array::cast::<f32>(&array::ndarray(init)?, "init")?)?;
+    let (data, shape) = array::copy::<f64>(&array::cast::<f64>(&array::ndarray(init)?, "init")?)?;
     let ok = match shape[..] {
         [4, 4] => true,
         [_, 4, 4] => batched,
