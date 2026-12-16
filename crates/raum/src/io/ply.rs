@@ -13,8 +13,9 @@ use crate::core::{PointCloud, Result};
 ///
 /// # Errors
 /// [`crate::Error::Format`] when the header is malformed, uses unknown types or has no
-/// `vertex` element with `x`, `y` and `z`, when the data is shorter or longer than the
-/// header says or holds invalid values; [`crate::Error::Io`] when reading fails.
+/// `vertex` element with `x`, `y` and `z`, when the data is shorter than the header says,
+/// ascii data is longer, or the data holds invalid values; [`crate::Error::Io`] when reading
+/// fails. Bytes after binary data are ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
     let (lines, body) = split_header(r, |l| l == "end_header")?;
     let (big, elements) = parse_header(&lines)?;
@@ -102,11 +103,9 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
             }
         }
     }
-    let trailing = match big {
-        Some(_) => bytes.remaining() > 0,
-        None => text.next().is_some(),
-    };
-    if trailing {
+    // Binary bytes after the last element are ignored: the PLY description does not address
+    // trailing data, PCL ignores it and some exporters append a newline.
+    if big.is_none() && text.next().is_some() {
         return Err(format_error("the data is longer than the header says"));
     }
     cloud.into_cloud()
@@ -457,10 +456,45 @@ mod tests {
             "truncated"
         );
         binary.extend_from_slice(&[0, 0]);
-        assert!(
-            matches!(read(&binary[..]), Err(Error::Format(_))),
+        assert_eq!(
+            read(&binary[..]).unwrap(),
+            read(&big_endian_file()[..]).unwrap(),
             "trailing"
         );
+    }
+
+    #[test]
+    fn ignores_bytes_after_binary_data() {
+        let garbage: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        for file in [write_vec(&sample(20), Encoding::Binary), big_endian_file()] {
+            let expected = read(&file[..]).unwrap();
+            for tail in [&b"\n"[..], &garbage] {
+                let long = [&file[..], tail].concat();
+                assert_eq!(read(&long[..]).unwrap(), expected, "{}", tail.len());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_integer_properties_written_as_floats() {
+        let file = |label: &str, red: &str| {
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\n\
+                property float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\n\
+                property int label\nelement face 1\nproperty list uchar int vertex_indices\n\
+                end_header\n1 2 3 {red} 0 0 {label}\n3.0 0 1.0 2\n"
+            )
+        };
+        let pc = read(file("-7.0", "255.0").as_bytes()).unwrap();
+        assert_eq!(i32s(&pc, PointCloud::LABELS), [-7]);
+        assert_eq!(f32s(&pc, PointCloud::COLORS), [1.0, 0.0, 0.0]);
+        assert_eq!(read(file("-0", "-0").as_bytes()).unwrap().len(), 1);
+        for (label, red) in [("1.5", "0"), ("0", "256.0"), ("0", "-1.0"), ("0", "0.5")] {
+            assert!(
+                matches!(read(file(label, red).as_bytes()), Err(Error::Format(_))),
+                "{label} {red}"
+            );
+        }
     }
 
     #[test]

@@ -19,9 +19,10 @@ const MAX_LZF_RATIO: usize = 88;
 ///
 /// # Errors
 /// [`crate::Error::Format`] when the header is malformed, uses unknown types, has no `x`,
-/// `y` and `z` fields or point counts that disagree, when the data is shorter or longer than
-/// the header says, holds invalid values or corrupt compressed data;
-/// [`crate::Error::Io`] when reading fails.
+/// `y` and `z` fields or point counts that disagree, when the data is shorter than the header
+/// says, ascii data is longer, or the data holds invalid values or corrupt compressed data;
+/// [`crate::Error::Io`] when reading fails. Bytes after binary data or the compressed block
+/// are ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
     let (lines, body) = split_header(r, |l| l.split_ascii_whitespace().next() == Some("DATA"))?;
     let header = Header::parse(&lines)?;
@@ -48,10 +49,9 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
         "binary_compressed" => decompress(&body, &header.fields, n, stride)?,
         _ => return Err(format_error(format!("unknown PCD data kind {data:?}"))),
     };
+    // Bytes after the points are ignored: the PCD format page does not address trailing data,
+    // PCL ignores it and some exporters append a newline.
     check_fits(n, stride, rows.len())?;
-    if n * stride != rows.len() {
-        return Err(format_error("the data is longer than the header says"));
-    }
     let mut cols = Columns::new(n, &slots, user);
     let mut bytes = Bytes {
         data: &rows,
@@ -277,10 +277,11 @@ fn decompress(body: &[u8], fields: &[Field], n: usize, stride: usize) -> Result<
             "the uncompressed size {raw} is not {n} points of {stride} bytes"
         )));
     }
-    if body.len() - 8 != packed || raw > packed.saturating_mul(MAX_LZF_RATIO) {
+    // Bytes after the compressed block are ignored, as in `read`.
+    if body.len() - 8 < packed || raw > packed.saturating_mul(MAX_LZF_RATIO) {
         return Err(format_error("the compressed size does not match the data"));
     }
-    let columns = lzf_decompress(&body[8..], raw)?;
+    let columns = lzf_decompress(&body[8..8 + packed], raw)?;
     let mut rows = vec![0; raw];
     let (mut start, mut offset) = (0, 0);
     for f in fields {
@@ -600,10 +601,50 @@ mod tests {
             );
         }
         let binary = write_vec(&sample(3), Encoding::Binary);
-        for cut in [binary.len() - 1, binary.len() + 1] {
-            let mut file = binary.clone();
-            file.resize(cut, 0);
-            assert!(matches!(read(&file[..]), Err(Error::Format(_))), "{cut}");
+        let mut file = binary.clone();
+        file.resize(binary.len() - 1, 0);
+        assert!(matches!(read(&file[..]), Err(Error::Format(_))), "short");
+        let mut file = binary.clone();
+        file.push(0);
+        assert_eq!(read(&file[..]).unwrap(), read(&binary[..]).unwrap(), "long");
+    }
+
+    #[test]
+    fn ignores_bytes_after_binary_data() {
+        let binary = write_vec(&sample(20), Encoding::Binary);
+        let compressed = compress(&binary, &SAMPLE_FIELDS);
+        let garbage: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        for file in [binary, compressed] {
+            let expected = read(&file[..]).unwrap();
+            for tail in [&b"\n"[..], &garbage] {
+                let long = [&file[..], tail].concat();
+                assert_eq!(read(&long[..]).unwrap(), expected, "{}", tail.len());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_integer_fields_written_as_floats() {
+        let file = |label: &str| {
+            format!(
+                "VERSION 0.7\nFIELDS x y z label\nSIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\n\
+                WIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA ascii\n1 2 3 {label}\n"
+            )
+        };
+        let labels = |l: &str| match read(file(l).as_bytes())
+            .unwrap()
+            .attribute(PointCloud::LABELS)
+        {
+            Some(Attribute::I32(b)) => b.as_slice().unwrap().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(labels("7.0"), [7]);
+        assert_eq!(labels("-0"), [0]);
+        for label in ["7.5", "-1.0", "4294967296.0"] {
+            assert!(
+                matches!(read(file(label).as_bytes()), Err(Error::Format(_))),
+                "{label}"
+            );
         }
     }
 
