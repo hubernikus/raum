@@ -185,6 +185,22 @@ impl KdTree {
         Ok(out)
     }
 
+    /// [`KdTree::hybrid`] written to `out`, reusing its allocation: for hot loops that run
+    /// one query at a time, such as the correspondence search of ICP.
+    ///
+    /// # Errors
+    /// As [`KdTree::radius`].
+    pub fn hybrid_into(
+        &self,
+        query: [f32; 3],
+        r: f32,
+        k: usize,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<()> {
+        self.search(&self.roots, query, self.knn_k(k), radius2(r)?, out);
+        Ok(())
+    }
+
     /// [`KdTree::knn`] for every point of `queries`, in parallel, within its batch segment.
     ///
     /// # Errors
@@ -537,6 +553,13 @@ impl VoxelHash {
             .map_or(&[], |&id| self.voxel_points(id))
     }
 
+    /// The number of `voxel` in the order of [`VoxelHash::iter`], `None` when it is not
+    /// occupied; lets callers keep per-voxel data in a `Vec`.
+    #[must_use]
+    pub fn index(&self, voxel: [i32; 3]) -> Option<usize> {
+        self.ids.get(&voxel).copied()
+    }
+
     /// The occupied voxels with their points, in order of their first point.
     pub fn iter(&self) -> impl Iterator<Item = ([i32; 3], &[u32])> {
         self.keys
@@ -650,6 +673,15 @@ mod tests {
         assert_eq!(ids(&t.radius([0.0; 3], 0.0).unwrap()), [0]);
         assert_eq!(ids(&t.hybrid([0.0; 3], 1.0, 2).unwrap()), [0, 1]);
         assert_eq!(ids(&t.hybrid([0.0; 3], 5.0, 9).unwrap()), [0, 1, 3, 2]);
+        let mut out = vec![Neighbor {
+            index: 7,
+            dist2: 0.0,
+        }];
+        t.hybrid_into([0.9, 0.0, 0.0], 1.0, 1, &mut out).unwrap();
+        assert_eq!(ids(&out), [1]);
+        t.hybrid_into([0.0, 9.0, 0.0], 1.0, 1, &mut out).unwrap();
+        assert_eq!(out, []);
+        assert!(t.hybrid_into([0.0; 3], -1.0, 1, &mut out).is_err());
         for bad in [-1.0, f32::NAN] {
             assert!(matches!(t.radius([0.0; 3], bad), Err(Error::Value(_))));
             assert!(matches!(t.hybrid([0.0; 3], bad, 1), Err(Error::Value(_))));
@@ -701,6 +733,8 @@ mod tests {
         assert_eq!(h.points([5, 5, 5]), [] as [u32; 0]);
         let all: Vec<_> = h.iter().map(|(k, _)| k).collect();
         assert_eq!(all, [[0, 0, 0], [1, 0, 0], [-1, 0, 0]]);
+        assert_eq!(h.index([-1, 0, 0]), Some(2));
+        assert_eq!(h.index([5, 5, 5]), None);
         let near: Vec<_> = h
             .neighbors([0, 0, 0])
             .map(|(k, p)| (k, p.to_vec()))
