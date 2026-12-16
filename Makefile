@@ -5,7 +5,7 @@ PYTHON ?= 1
 MATURIN_TARGET := CARGO_TARGET_DIR=target/maturin
 NO_PY := $(if $(filter 0,$(PYTHON)),--exclude raum-py,)
 
-.PHONY: build wheel fmt lint test ci
+.PHONY: build wheel fmt lint test ci hooks
 
 build:
 	cargo build --workspace --all-targets --all-features $(NO_PY)
@@ -44,3 +44,7 @@ ci: export RUSTFLAGS := -D warnings
 ci: export RUSTDOCFLAGS := -D warnings
 ci: export CARGO_INCREMENTAL := 0
 ci: lint test
+
+# On the host, not in the container: the pre-push hook runs this gate on every pushed commit.
+hooks:
+	git config core.hooksPath .githooks
