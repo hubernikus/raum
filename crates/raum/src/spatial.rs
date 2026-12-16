@@ -5,6 +5,7 @@
 //! returned.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rayon::prelude::*;
 
@@ -428,7 +429,7 @@ fn build_node(nodes: &mut Vec<Node>, items: &mut [([f32; 3], usize)], start: usi
 #[derive(Debug, Clone)]
 pub struct VoxelHash {
     voxel_size: f32,
-    ids: HashMap<[i32; 3], usize>,
+    ids: HashMap<[i32; 3], usize, BuildHasherDefault<VoxelHasher>>,
     keys: Vec<[i32; 3]>,
     offsets: Vec<usize>,
     indices: Vec<u32>,
@@ -453,25 +454,33 @@ impl VoxelHash {
                 positions.len()
             )));
         }
-        let mut ids = HashMap::new();
-        let mut keys = Vec::new();
-        let mut point_voxel = Vec::with_capacity(positions.len());
-        for p in positions {
-            let Some(key) = voxel_key(*p, voxel_size) else {
-                if p.iter().all(|v| v.is_finite()) {
-                    return Err(Error::Value(format!(
-                        "point {p:?} is outside the voxel range at voxel size {voxel_size}"
-                    )));
-                }
-                point_voxel.push(None);
-                continue;
-            };
-            let id = *ids.entry(key).or_insert_with(|| {
-                keys.push(key);
-                keys.len() - 1
-            });
-            point_voxel.push(Some(id));
+        let point_keys: Vec<_> = positions
+            .par_iter()
+            .map(|p| voxel_key(*p, voxel_size))
+            .collect();
+        if let Some(p) = positions
+            .iter()
+            .zip(&point_keys)
+            .find(|(p, k)| k.is_none() && p.iter().all(|v| v.is_finite()))
+            .map(|(p, _)| p)
+        {
+            return Err(Error::Value(format!(
+                "point {p:?} is outside the voxel range at voxel size {voxel_size}"
+            )));
         }
+        let mut ids = HashMap::with_hasher(BuildHasherDefault::<VoxelHasher>::default());
+        let mut keys = Vec::new();
+        let point_voxel: Vec<Option<usize>> = point_keys
+            .into_iter()
+            .map(|key| {
+                key.map(|key| {
+                    *ids.entry(key).or_insert_with(|| {
+                        keys.push(key);
+                        keys.len() - 1
+                    })
+                })
+            })
+            .collect();
         let mut offsets = vec![0; keys.len() + 1];
         for &id in point_voxel.iter().flatten() {
             offsets[id + 1] += 1;
@@ -554,6 +563,35 @@ impl VoxelHash {
 
     fn voxel_points(&self, id: usize) -> &[u32] {
         &self.indices[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
+/// A multiplicative hash (as rustc's `FxHasher`) for voxel keys: several times faster than
+/// the default `SipHash`, whose resistance to chosen keys a voxel grid does not need.
+#[derive(Debug, Default)]
+struct VoxelHasher(u64);
+
+impl Hasher for VoxelHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<4>();
+        for w in words {
+            self.write_u32(u32::from_le_bytes(*w));
+        }
+        for &b in rest {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
