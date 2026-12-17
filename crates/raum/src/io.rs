@@ -234,25 +234,28 @@ fn check_finite_origin(origin: [f64; 3]) -> Result<()> {
 
 /// `p - origin` as f32, or [`Error::Value`] when rounding moves a coordinate by more than
 /// its `tolerance_m`.
+#[inline]
 fn relative(p: [f64; 3], origin: [f64; 3], tolerance_m: [f64; 3]) -> Result<[f32; 3]> {
-    let mut out = [0.0; 3];
-    for k in 0..3 {
-        let v = p[k] - origin[k];
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the rounding is checked right after"
-        )]
-        let f = v as f32;
-        if (f64::from(f) - v).abs() > tolerance_m[k] {
-            return Err(Error::Value(format!(
-                "coordinate {} m minus the origin {} m rounds to f32 by more than {} m; read \
-                 with an origin near the data, such as [{:.0}, {:.0}, {:.0}]",
-                p[k], origin[k], tolerance_m[k], p[0], p[1], p[2]
-            )));
-        }
-        out[k] = f;
+    let exact = [0, 1, 2].map(|k| p[k] - origin[k]);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the rounding is checked right after"
+    )]
+    let rounded = exact.map(|v| v as f32);
+    match (0..3).find(|&k| (f64::from(rounded[k]) - exact[k]).abs() > tolerance_m[k]) {
+        None => Ok(rounded),
+        Some(k) => Err(rounding_error(p, origin[k], tolerance_m[k], k)),
     }
-    Ok(out)
+}
+
+/// Kept out of [`relative`], which runs per point, so that it stays small enough to inline.
+#[cold]
+fn rounding_error(p: [f64; 3], origin: f64, tolerance_m: f64, k: usize) -> Error {
+    Error::Value(format!(
+        "coordinate {} m minus the origin {origin} m rounds to f32 by more than {tolerance_m} m; \
+         read with an origin near the data, such as [{:.0}, {:.0}, {:.0}]",
+        p[k], p[0], p[1], p[2]
+    ))
 }
 
 /// How a file stores its values.

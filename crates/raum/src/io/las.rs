@@ -27,9 +27,13 @@ pub const GPS_TIME_S: &str = "gps_time_s";
 /// Nanoseconds of the GPS time within its second, i32 in `[0, 1e9)`; see [`crate::io`].
 pub const GPS_TIME_NS: &str = "gps_time_ns";
 
-/// Points are read in chunks of about this many bytes, so that memory grows with the data
-/// actually there, not with the point count a header claims.
-const CHUNK_BYTES: usize = 1 << 24;
+/// Points are read and written in chunks of about this many bytes, so that memory grows with
+/// the data actually there, not with the point count a header claims; a buffer this size
+/// stays in cache.
+const LAS_CHUNK_BYTES: usize = 1 << 20;
+/// LAZ chunks span several `LASzip` chunks (50000 points by default), which are
+/// (de)compressed in parallel.
+const LAZ_CHUNK_BYTES: usize = 1 << 24;
 
 /// The LAS 1.4 header size; 1.0 to 1.2 headers are its first 227 bytes, 1.3 its first 235.
 const HEADER_LEN: u16 = 375;
@@ -291,8 +295,8 @@ impl Columns {
         } = h.layout;
         for rec in buf.chunks_exact(h.record_len) {
             let raw = [0, 4, 8].map(|at| f64::from(i32::from_le_bytes(le(rec, at))));
-            let p = [0, 1, 2].map(|k| raw[k] * h.scale[k] + h.offset[k]);
-            self.positions.extend(relative(p, origin, tolerance_m)?);
+            let file = [0, 1, 2].map(|k| raw[k] * h.scale[k] + h.offset[k]);
+            self.positions.extend(relative(file, origin, tolerance_m)?);
             self.intensity.push(u16::from_le_bytes(le(rec, 12)).into());
             // Return number, number of returns and classification (R15, tables 7 and 13).
             let (ret, nret, class) = if extended {
@@ -328,7 +332,7 @@ type Points<'a> = Box<dyn FnMut(&mut [u8]) -> Result<()> + 'a>;
 /// Reads a LAS or LAZ file; positions are the file coordinates minus `origin`, in metres.
 ///
 /// LAS 1.0 to 1.4 with point formats 0 to 10 are read; extra bytes and waveform data are
-/// skipped. Offsets in the file count from the start of `r`.
+/// skipped. `r` is read from its beginning, where the offsets in a LAS file count from.
 ///
 /// # Errors
 /// [`Error::Value`] when `origin` is not finite or a coordinate moves by more than the larger
@@ -344,7 +348,12 @@ pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> R
     check_evlrs(&mut r, h.evlrs, file_len)?;
     r.seek(SeekFrom::Start(h.point_offset))?;
     let tolerance_m = h.scale.map(|s| (s.abs() / 2.0).max(MAX_ROUNDING_M));
-    let chunk = (CHUNK_BYTES / h.record_len).max(1);
+    let chunk_bytes = if h.laz.is_some() {
+        LAZ_CHUNK_BYTES
+    } else {
+        LAS_CHUNK_BYTES
+    };
+    let chunk = (chunk_bytes / h.record_len).max(1);
     let mut cols = Columns::default();
     let mut points: Points<'_> = match h.laz.take() {
         None => {
@@ -425,7 +434,8 @@ pub fn write<W: Write + Seek + Send + Sync + 'static>(
     let fields = Fields::of(cloud)?;
     let pos = cloud.positions().as_slice()?;
     let n = cloud.len();
-    let scale = scales(pos)?;
+    let extent = extent(pos)?;
+    let scale = scales(extent);
     let extended = fields
         .class
         .as_ref()
@@ -458,14 +468,19 @@ pub fn write<W: Write + Seek + Send + Sync + 'static>(
     let vlr_len = laz.as_ref().map(|(_, data)| data.len());
     w.write_all(&header(
         format,
-        record_len,
         vlr_len,
         scale,
         origin,
-        pos,
+        n,
+        extent,
         fields.ret.as_deref(),
     )?)?;
-    let chunk = (CHUNK_BYTES / record_len).max(1);
+    let chunk_bytes = if compress {
+        LAZ_CHUNK_BYTES
+    } else {
+        LAS_CHUNK_BYTES
+    };
+    let chunk = (chunk_bytes / record_len).max(1);
     let mut bytes = Vec::with_capacity(chunk.min(n) * record_len);
     let encode = |start: usize, bytes: &mut Vec<u8>| {
         bytes.clear();
@@ -501,21 +516,21 @@ pub fn write<W: Write + Seek + Send + Sync + 'static>(
     Ok(w)
 }
 
-/// The LAS 1.4 header (R15, table 3) of a file of `pos` with one VLR of `vlr_len` bytes if
+/// The LAS 1.4 header (R15, table 3) of `n` points within `[lo, hi]` with one VLR of `vlr_len` bytes if
 /// given, the `LASzip` VLR of a compressed file.
 fn header(
     format: u8,
-    record_len: usize,
     vlr_len: Option<usize>,
     scale: [f64; 3],
     origin: [f64; 3],
-    pos: &[f32],
+    n: usize,
+    [lo, hi]: [[f32; 3]; 2],
     ret: Option<&[u8]>,
 ) -> Result<[u8; HEADER_LEN as usize]> {
     let mut h = [0; HEADER_LEN as usize];
     let mut put = |at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
     let extended = format >= 6;
-    let n = pos.len() / 3;
+    let record_len = Layout::of(format).map_or(0, |l| l.len);
     put(0, b"LASF");
     // Global encoding: the WKT bit, which R15 requires for point formats 6 to 10.
     put(6, &(u16::from(extended) << 4).to_le_bytes());
@@ -560,18 +575,12 @@ fn header(
     for k in 0..3 {
         put(131 + 8 * k, &scale[k].to_le_bytes());
         put(155 + 8 * k, &origin[k].to_le_bytes());
-        let axis = pos
-            .iter()
-            .skip(k)
-            .step_by(3)
-            .map(|&p| (f64::from(p) / scale[k]).round());
-        let (min, max) = axis.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-            (lo.min(v), hi.max(v))
-        });
+        // The stored coordinates, as `record` rounds them; rounding keeps the order.
+        let stored = |p: f32| (f64::from(p) / scale[k]).round() * scale[k] + origin[k];
         let (min, max) = if n == 0 {
             (0.0, 0.0)
         } else {
-            (min * scale[k] + origin[k], max * scale[k] + origin[k])
+            (stored(lo[k]), stored(hi[k]))
         };
         put(179 + 16 * k, &max.to_le_bytes());
         put(187 + 16 * k, &min.to_le_bytes());
@@ -678,32 +687,41 @@ impl<'a> Fields<'a> {
     /// Appends the point record of point `i` in the layout of LAS 1.4 point formats 0 to 3
     /// (legacy) or 6 and 7 (extended).
     fn record(&self, i: usize, pos: &[f32], scale: [f64; 3], extended: bool, out: &mut Vec<u8>) {
+        // Assembled in place and appended once: per-field appends dominate the write time.
+        let mut rec = [0; 36];
         for (k, scale) in scale.into_iter().enumerate() {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "the scale fits every coordinate into 31 bits"
             )]
             let raw = (f64::from(pos[3 * i + k]) / scale).round() as i32;
-            out.extend_from_slice(&raw.to_le_bytes());
+            rec[4 * k..4 * k + 4].copy_from_slice(&raw.to_le_bytes());
         }
         let at = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, |v| v[i]);
         let intensity = self.intensity.as_ref().map_or(0, |v| v[i]);
-        out.extend_from_slice(&intensity.to_le_bytes());
+        rec[12..14].copy_from_slice(&intensity.to_le_bytes());
         let (ret, nret, class) = (at(&self.ret), at(&self.nret), at(&self.class));
         let gps = self
             .gps
             .map_or(0.0, |(s, ns)| f64::from(s[i]) + f64::from(ns[i]) * 1e-9);
-        if extended {
-            // Returns, flags, classification, user data, scan angle (i16), point source id.
-            out.extend_from_slice(&[ret | (nret << 4), 0, class, 0, 0, 0, 0, 0]);
-            out.extend_from_slice(&gps.to_le_bytes());
+        // Then: returns, flags, classification, user data, scan angle (i16), point source id,
+        // GPS time (extended), or returns, classification, scan angle rank, user data, point
+        // source id, GPS time if any (legacy); colors last.
+        let mut len = if extended {
+            rec[14] = ret | (nret << 4);
+            rec[16] = class;
+            rec[22..30].copy_from_slice(&gps.to_le_bytes());
+            30
         } else {
-            // Returns, classification, scan angle rank, user data, point source id.
-            out.extend_from_slice(&[ret | (nret << 3), class, 0, 0, 0, 0]);
+            rec[14] = ret | (nret << 3);
+            rec[15] = class;
             if self.gps.is_some() {
-                out.extend_from_slice(&gps.to_le_bytes());
+                rec[20..28].copy_from_slice(&gps.to_le_bytes());
+                28
+            } else {
+                20
             }
-        }
+        };
         if let Some(c) = self.colors {
             for v in &c[3 * i..3 * i + 3] {
                 #[expect(
@@ -712,9 +730,11 @@ impl<'a> Fields<'a> {
                     reason = "clamped to [0, 65535] first; NaN becomes 0"
                 )]
                 let v = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                out.extend_from_slice(&v.to_le_bytes());
+                rec[len..len + 2].copy_from_slice(&v.to_le_bytes());
+                len += 2;
             }
         }
+        out.extend_from_slice(&rec[..len]);
     }
 }
 
@@ -779,19 +799,32 @@ fn narrow<T: TryFrom<u32>>(v: Option<Vec<u32>>) -> Option<Vec<T>> {
     v.map(|v| v.into_iter().filter_map(|x| T::try_from(x).ok()).collect())
 }
 
-/// Per axis, the power-of-two scale that fits the largest coordinate into 31 bits.
-fn scales(pos: &[f32]) -> Result<[f64; 3]> {
+/// The smallest and largest coordinate per axis, `[0; 3]` for no points.
+fn extent(pos: &[f32]) -> Result<[[f32; 3]; 2]> {
     if pos.iter().any(|p| !p.is_finite()) {
         return Err(Error::Value(
             "LAS cannot store positions that are NaN or infinite".into(),
         ));
     }
-    Ok([0, 1, 2].map(|k| {
-        let max = pos
-            .iter()
-            .skip(k)
-            .step_by(3)
-            .fold(0.0_f64, |m, &p| m.max(f64::from(p).abs()));
+    if pos.is_empty() {
+        return Ok([[0.0; 3]; 2]);
+    }
+    // All three axes in one pass: three independent min/max chains instead of strided folds.
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in pos.as_chunks::<3>().0 {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    Ok([lo, hi])
+}
+
+/// Per axis, the power-of-two scale that fits the largest coordinate into 31 bits.
+fn scales([lo, hi]: [[f32; 3]; 2]) -> [f64; 3] {
+    [0, 1, 2].map(|k| {
+        let max = f64::from(lo[k].abs().max(hi[k].abs()));
         // 2^e >= max, so max / 2^(e - 30) <= 2^30 fits an i32 with room for rounding.
         #[expect(
             clippy::cast_possible_truncation,
@@ -803,7 +836,7 @@ fn scales(pos: &[f32]) -> Result<[f64; 3]> {
             0
         };
         2.0_f64.powi(e - 30)
-    }))
+    })
 }
 
 fn io_error(e: std::io::Error) -> Error {
