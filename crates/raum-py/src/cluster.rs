@@ -2,7 +2,10 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use raum::cluster::{self, HdbscanSettings, KMeansInit, Selection};
+use raum::cluster::{
+    self, Extraction, HdbscanSettings, KMeansInit, MeanShiftSettings, MixtureInit, OpticsSettings,
+    Selection,
+};
 
 use crate::array::{self, copy_out, count, scalar};
 use crate::{PointCloud, py_err};
@@ -110,30 +113,202 @@ fn kmeans<'py>(
             let data = array::read::<f32>(c, "init", &[None, Some(3)])?;
             KMeansInit::Centers(data.as_chunks().0.to_vec())
         }
-        (None, s) => KMeansInit::PlusPlus {
-            seed: s.map_or(Ok(0), |s| {
-                u64::try_from(scalar::<i64>(s, "seed")?)
-                    .map_err(|_| PyValueError::new_err("seed must not be negative"))
-            })?,
-        },
+        (None, s) => KMeansInit::PlusPlus { seed: seed_of(s)? },
     };
     let r = with_points(points, |c| cluster::kmeans(c, k, &init, max_iter, tol))?;
     let py = points.py();
-    let iterations: Vec<i64> = r
-        .iterations
-        .iter()
-        .map(|&i| i64::try_from(i).unwrap_or(i64::MAX))
-        .collect();
     Ok((
         labels_out(py, &r.labels)?,
         copy_out(py, r.centers.as_flattened(), &[r.centers.len(), 3])?,
         copy_out(py, &r.inertia, &[r.inertia.len()])?,
-        copy_out(py, &iterations, &[iterations.len()])?,
+        i64_out(py, &r.iterations)?,
+    ))
+}
+
+fn seed_of(seed: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+    seed.map_or(Ok(0), |s| {
+        u64::try_from(scalar::<i64>(s, "seed")?)
+            .map_err(|_| PyValueError::new_err("seed must not be negative"))
+    })
+}
+
+fn i64_out<'py>(py: Python<'py>, values: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    let v: Vec<i64> = values
+        .iter()
+        .map(|&i| i64::try_from(i).unwrap_or(i64::MAX))
+        .collect();
+    copy_out(py, &v, &[v.len()])
+}
+
+/// OPTICS, as scikit-learn's `OPTICS` with the same arguments. Returns int32 labels `[N]`
+/// (-1 for noise, numbered per cloud of a batch), the int64 visiting order `[N]` (per cloud,
+/// its point indices) and float64 reachability distances `[N]`.
+#[pyfunction]
+#[pyo3(signature = (
+    points, min_samples = None, *, max_eps = None, cluster_method = "xi", eps = None, xi = None,
+    min_cluster_size = None, predecessor_correction = true
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scikit-learn's keyword arguments"
+)]
+fn optics<'py>(
+    points: &Bound<'py, PyAny>,
+    min_samples: Option<&Bound<'_, PyAny>>,
+    max_eps: Option<&Bound<'_, PyAny>>,
+    cluster_method: &str,
+    eps: Option<&Bound<'_, PyAny>>,
+    xi: Option<&Bound<'_, PyAny>>,
+    min_cluster_size: Option<&Bound<'_, PyAny>>,
+    predecessor_correction: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let max_eps = max_eps.map_or(Ok(f32::INFINITY), |e| scalar::<f32>(e, "max_eps"))?;
+    let extraction = match cluster_method {
+        "xi" => Extraction::Xi {
+            xi: xi.map_or(Ok(0.05), |x| scalar::<f64>(x, "xi"))?,
+            min_cluster_size: min_cluster_size
+                .map(|m| count(m, "min_cluster_size"))
+                .transpose()?,
+            predecessor_correction,
+        },
+        "dbscan" => Extraction::Dbscan {
+            eps: eps.map_or(Ok(max_eps), |e| scalar::<f32>(e, "eps"))?,
+        },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "cluster_method must be 'xi' or 'dbscan', not {other:?}"
+            )));
+        }
+    };
+    let settings = OpticsSettings {
+        min_samples: min_samples.map_or(Ok(5), |m| count(m, "min_samples"))?,
+        max_eps,
+        extraction,
+    };
+    let r = with_points(points, |c| cluster::optics(c, &settings))?;
+    let py = points.py();
+    Ok((
+        labels_out(py, &r.labels)?,
+        i64_out(py, &r.ordering)?,
+        copy_out(py, &r.reachability, &[r.reachability.len()])?,
+    ))
+}
+
+/// Mean shift with a flat kernel of `bandwidth` meters, as scikit-learn's `MeanShift`. Returns
+/// int32 labels `[N]` (-1 for noise, numbered per cloud of a batch), the float32 modes
+/// `[M, 3]` and int64 offsets `[B + 1]`: the modes of cloud `b` are rows
+/// `offsets[b]:offsets[b + 1]`.
+#[pyfunction]
+#[pyo3(signature = (
+    points, bandwidth, *, bin_seeding = false, min_bin_freq = None, cluster_all = true,
+    max_iter = None
+))]
+fn mean_shift<'py>(
+    points: &Bound<'py, PyAny>,
+    bandwidth: &Bound<'_, PyAny>,
+    bin_seeding: bool,
+    min_bin_freq: Option<&Bound<'_, PyAny>>,
+    cluster_all: bool,
+    max_iter: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let bandwidth = scalar::<f32>(bandwidth, "bandwidth")?;
+    let settings = MeanShiftSettings {
+        bin_seeding,
+        min_bin_freq: min_bin_freq.map_or(Ok(1), |m| count(m, "min_bin_freq"))?,
+        cluster_all,
+        max_iterations: max_iter.map_or(Ok(300), |m| count(m, "max_iter"))?,
+    };
+    let r = with_points(points, |c| cluster::mean_shift(c, bandwidth, &settings))?;
+    let py = points.py();
+    Ok((
+        labels_out(py, &r.labels)?,
+        copy_out(py, r.centers.as_flattened(), &[r.centers.len(), 3])?,
+        i64_out(py, &r.offsets)?,
+    ))
+}
+
+type MixtureOut<'py> = (
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+);
+
+/// A Gaussian mixture with full covariances, as scikit-learn's
+/// `GaussianMixture(n_components)`. Initial `weights`, `means` and `covariances` go together
+/// (scikit-learn takes their inverses as `precisions_init`); otherwise k-means with `seed`
+/// starts. Returns int32 labels `[N]`, float32 weights `[B * k]`, means `[B * k, 3]` and
+/// covariances `[B * k, 3, 3]`, float64 mean log-likelihoods `[B]` and int64 iteration counts
+/// `[B]`, one per cloud of a batch.
+#[pyfunction]
+#[pyo3(signature = (
+    points, n_components, *, weights = None, means = None, covariances = None, seed = None,
+    max_iter = None, tol = None, reg_covar = None
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scikit-learn's keyword arguments"
+)]
+fn gaussian_mixture<'py>(
+    points: &Bound<'py, PyAny>,
+    n_components: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
+    means: Option<&Bound<'_, PyAny>>,
+    covariances: Option<&Bound<'_, PyAny>>,
+    seed: Option<&Bound<'_, PyAny>>,
+    max_iter: Option<&Bound<'_, PyAny>>,
+    tol: Option<&Bound<'_, PyAny>>,
+    reg_covar: Option<&Bound<'_, PyAny>>,
+) -> PyResult<MixtureOut<'py>> {
+    let k = count(n_components, "n_components")?;
+    let max_iter = max_iter.map_or(Ok(100), |m| count(m, "max_iter"))?;
+    let tol = tol.map_or(Ok(1e-3), |t| scalar::<f64>(t, "tol"))?;
+    let reg_covar = reg_covar.map_or(Ok(1e-6), |r| scalar::<f64>(r, "reg_covar"))?;
+    let init = match (weights, means, covariances) {
+        (None, None, None) => MixtureInit::KMeans {
+            seed: seed_of(seed)?,
+        },
+        (Some(w), Some(m), Some(c)) if seed.is_none() => MixtureInit::Given {
+            weights: array::read::<f32>(w, "weights", &[None])?,
+            means: array::read::<f32>(m, "means", &[None, Some(3)])?
+                .as_chunks()
+                .0
+                .to_vec(),
+            covariances: array::read::<f32>(c, "covariances", &[None, Some(3), Some(3)])?
+                .as_chunks::<3>()
+                .0
+                .as_chunks::<3>()
+                .0
+                .to_vec(),
+        },
+        _ => {
+            return Err(PyValueError::new_err(
+                "set weights, means and covariances together, or seed",
+            ));
+        }
+    };
+    let r = with_points(points, |c| {
+        cluster::gaussian_mixture(c, k, &init, max_iter, tol, reg_covar)
+    })?;
+    let py = points.py();
+    let n = r.weights.len();
+    Ok((
+        labels_out(py, &r.labels)?,
+        copy_out(py, &r.weights, &[n])?,
+        copy_out(py, r.means.as_flattened(), &[n, 3])?,
+        copy_out(py, r.covariances.as_flattened().as_flattened(), &[n, 3, 3])?,
+        copy_out(py, &r.lower_bound, &[r.lower_bound.len()])?,
+        i64_out(py, &r.iterations)?,
     ))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dbscan, m)?)?;
     m.add_function(wrap_pyfunction!(hdbscan, m)?)?;
-    m.add_function(wrap_pyfunction!(kmeans, m)?)
+    m.add_function(wrap_pyfunction!(kmeans, m)?)?;
+    m.add_function(wrap_pyfunction!(optics, m)?)?;
+    m.add_function(wrap_pyfunction!(mean_shift, m)?)?;
+    m.add_function(wrap_pyfunction!(gaussian_mixture, m)?)
 }

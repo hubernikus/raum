@@ -65,6 +65,54 @@ def test_hdbscan_known_groups() -> None:
     assert len(cluster.hdbscan(points)) == len(points)
 
 
+def test_optics_known_result() -> None:
+    """Pairs are reached at their distance, each pair's first point is unreachable."""
+    labels, ordering, reach = cluster.optics(SQUARE, 2, cluster_method="dbscan", eps=2.0)
+    assert (labels.dtype, ordering.dtype, reach.dtype) == (np.int32, np.int64, np.float64)
+    np.testing.assert_array_equal(labels, [0, 0, 1, 1])
+    np.testing.assert_array_equal(ordering, [0, 1, 2, 3])
+    np.testing.assert_array_equal(reach, [np.inf, 1.0, 10.0, 1.0])
+    labels, _, _ = cluster.optics(SQUARE, 2, max_eps=2.0, cluster_method="dbscan")
+    np.testing.assert_array_equal(labels, [0, 0, 1, 1])
+    assert len(cluster.optics(SQUARE, 2)[0]) == len(SQUARE)
+
+
+def test_mean_shift_known_result() -> None:
+    """Each pair shifts to its mean; batches number and offset their modes per cloud."""
+    labels, centers, offsets = cluster.mean_shift(SQUARE, 2.0)
+    assert (labels.dtype, centers.dtype, offsets.dtype) == (np.int32, np.float32, np.int64)
+    # Equal counts rank by decreasing coordinates, as in scikit-learn.
+    np.testing.assert_array_equal(labels, [1, 1, 0, 0])
+    np.testing.assert_array_equal(centers, [[10, 0, 0.5], [0, 0, 0.5]])
+    np.testing.assert_array_equal(offsets, [0, 2])
+    batch = raum.PointCloud.batched(np.array(SQUARE[:2] + SQUARE, np.float32), [0, 2, 6])
+    labels, centers, offsets = cluster.mean_shift(batch, 2.0, bin_seeding=True)
+    np.testing.assert_array_equal(labels, [0, 0, 1, 1, 0, 0])
+    np.testing.assert_array_equal(offsets, [0, 1, 3])
+
+
+def test_gaussian_mixture_known_result() -> None:
+    """Two pairs give two components at the pair means with the pair covariances."""
+    eye = np.repeat(np.eye(3, dtype=np.float32)[None], 2, 0)
+    labels, weights, means, covs, lower_bound, n_iter = cluster.gaussian_mixture(
+        SQUARE, 2, weights=[0.5, 0.5], means=[[0, 0, 0], [10, 0, 0]], covariances=eye
+    )
+    assert (weights.dtype, covs.dtype, lower_bound.dtype, n_iter.dtype) == (
+        np.float32,
+        np.float32,
+        np.float64,
+        np.int64,
+    )
+    np.testing.assert_array_equal(labels, [0, 0, 1, 1])
+    np.testing.assert_allclose(weights, [0.5, 0.5], rtol=1e-6)
+    np.testing.assert_allclose(means, [[0, 0, 0.5], [10, 0, 0.5]], atol=1e-6)
+    expected = np.diag([1e-6, 1e-6, 0.25 + 1e-6])
+    np.testing.assert_allclose(covs, [expected, expected], rtol=1e-6, atol=1e-12)
+    assert covs.shape == (2, 3, 3)
+    labels = cluster.gaussian_mixture(SQUARE, 2, seed=1)[0]
+    assert labels[0] == labels[1] != labels[2] == labels[3]
+
+
 def test_argument_validation() -> None:
     """Bad arguments raise the errors of the other bindings."""
     with pytest.raises(ValueError, match="eps"):
@@ -87,6 +135,28 @@ def test_argument_validation() -> None:
         cluster.kmeans(SQUARE, 5)
     with pytest.raises(ValueError, match="shape"):
         cluster.dbscan([[0.0, 1.0]], 1.0)
+    with pytest.raises(ValueError, match="min_samples"):
+        cluster.optics(SQUARE, 1)
+    with pytest.raises(ValueError, match="cluster_method"):
+        cluster.optics(SQUARE, cluster_method="tree")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="eps"):
+        cluster.optics(SQUARE, 2, max_eps=1.0, cluster_method="dbscan", eps=2.0)
+    with pytest.raises(ValueError, match="bandwidth"):
+        cluster.mean_shift(SQUARE, -1.0)
+    with pytest.raises(ValueError, match="negative"):
+        cluster.mean_shift(SQUARE, 1.0, max_iter=-1)
+    with pytest.raises(ValueError, match="together"):
+        cluster.gaussian_mixture(SQUARE, 2, weights=[0.5, 0.5])
+    with pytest.raises(ValueError, match="sum to 1"):
+        cluster.gaussian_mixture(
+            SQUARE, 1, weights=[0.5], means=[[0, 0, 0]], covariances=[np.eye(3)]
+        )
+    with pytest.raises(ValueError, match="ill-defined"):
+        cluster.gaussian_mixture(
+            SQUARE, 1, weights=[1.0], means=[[0, 0, 0]], covariances=[-np.eye(3)]
+        )
+    with pytest.raises(ValueError, match="shape"):
+        cluster.gaussian_mixture(SQUARE, 1, weights=[1.0], means=[[0, 0, 0]], covariances=[1.0])
 
 
 def test_empty_input() -> None:
@@ -94,6 +164,8 @@ def test_empty_input() -> None:
     empty = np.empty((0, 3), np.float32)
     assert len(cluster.dbscan(empty, 1.0)) == 0
     assert len(cluster.hdbscan(empty)) == 0
+    assert len(cluster.optics(empty)[0]) == 0
+    assert cluster.mean_shift(empty, 1.0)[1].shape == (0, 3)
 
 
 sklearn = pytest.importorskip("sklearn.cluster", reason="scikit-learn is in the bench image only")
@@ -200,4 +272,83 @@ def test_kmeans_plus_plus_inertia_is_comparable_to_sklearn() -> None:
     theirs = np.median([sklearn.KMeans(8, random_state=s).fit(x).inertia_ for s in range(5)])
     assert ours <= theirs * 1.01
     labels = cluster.kmeans(points, 8, seed=0)[0]
+    assert metrics.adjusted_rand_score(labels[truth >= 0], truth[truth >= 0]) > 0.9  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"min_samples": 20, "xi": 0.1},
+        {"min_samples": 5, "max_eps": 0.5},
+        {"min_samples": 10, "cluster_method": "dbscan", "eps": 0.3},
+        {"min_samples": 10, "min_cluster_size": 50, "predecessor_correction": False},
+    ],
+)
+def test_optics_equals_sklearn(kwargs: dict[str, object]) -> None:
+    """The very same ordering, reachability and labels as scikit-learn."""
+    points, _ = blobs(5000)
+    expected = sklearn.OPTICS(**kwargs).fit(points.astype(np.float64))
+    labels, ordering, reach = cluster.optics(points, **kwargs)  # ty: ignore[invalid-argument-type]
+    np.testing.assert_array_equal(ordering, expected.ordering_)
+    np.testing.assert_array_equal(reach, expected.reachability_)
+    np.testing.assert_array_equal(labels, expected.labels_)
+
+
+@pytest.mark.parametrize(
+    ("bandwidth", "kwargs"),
+    [
+        (0.8, {}),
+        (0.8, {"bin_seeding": True}),
+        (1.5, {"bin_seeding": True, "min_bin_freq": 5, "cluster_all": False}),
+    ],
+)
+def test_mean_shift_equals_sklearn(bandwidth: float, kwargs: dict[str, object]) -> None:
+    """The same modes, in the same order, and the same labels as scikit-learn."""
+    points, _ = blobs(2000)
+    expected = sklearn.MeanShift(bandwidth=bandwidth, **kwargs).fit(points.astype(np.float64))
+    labels, centers, offsets = cluster.mean_shift(points, bandwidth, **kwargs)  # ty: ignore[invalid-argument-type]
+    np.testing.assert_allclose(centers, expected.cluster_centers_, rtol=0, atol=1e-6)
+    np.testing.assert_array_equal(labels, expected.labels_)
+    np.testing.assert_array_equal(offsets, [0, len(centers)])
+
+
+mixture = pytest.importorskip("sklearn.mixture")
+
+
+@pytest.mark.parametrize(("k", "seed"), [(8, 0), (3, 1), (12, 2)])
+def test_gaussian_mixture_from_given_parameters_equals_sklearn(k: int, seed: int) -> None:
+    """Same parameters in, same labels, parameters, likelihood and iteration count out."""
+    points, _ = blobs(5000)
+    x = points.astype(np.float64)
+    weights = np.full(k, 1 / k, np.float32)
+    means = points[np.random.default_rng(seed).choice(len(points), k, replace=False)]
+    covs = np.repeat(np.eye(3, dtype=np.float32)[None], k, 0)
+    expected = mixture.GaussianMixture(
+        k,
+        weights_init=weights / weights.sum(dtype=np.float64),
+        means_init=means.astype(np.float64),
+        precisions_init=np.linalg.inv(covs.astype(np.float64)),
+    ).fit(x)
+    labels, w, m, c, lower_bound, n_iter = cluster.gaussian_mixture(
+        points, k, weights=weights, means=means, covariances=covs
+    )
+    np.testing.assert_array_equal(labels, expected.predict(x))
+    np.testing.assert_allclose(w, expected.weights_, rtol=0, atol=1e-7)
+    np.testing.assert_allclose(m, expected.means_, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(c, expected.covariances_, rtol=0, atol=1e-6)
+    assert lower_bound[0] == pytest.approx(expected.lower_bound_, rel=1e-12)
+    assert n_iter[0] == expected.n_iter_
+
+
+def test_gaussian_mixture_likelihood_is_comparable_to_sklearn() -> None:
+    """Own k-means starts reach sklearn's log-likelihood on the median of 5 seeds."""
+    points, truth = blobs(5000)
+    x = points.astype(np.float64)
+    ours = np.median([cluster.gaussian_mixture(points, 8, seed=s)[4][0] for s in range(5)])
+    theirs = np.median(
+        [mixture.GaussianMixture(8, random_state=s).fit(x).lower_bound_ for s in range(5)]
+    )
+    assert ours >= theirs - 1e-3
+    labels = cluster.gaussian_mixture(points, 8, seed=0)[0]
     assert metrics.adjusted_rand_score(labels[truth >= 0], truth[truth >= 0]) > 0.9  # noqa: PLR2004

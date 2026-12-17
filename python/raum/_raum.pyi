@@ -201,3 +201,42 @@ def kmeans(
     max_iter: int = 300,
     tol: float = 1e-4,
 ) -> tuple[NDArray[np.int32], NDArray[np.float32], NDArray[np.float64], NDArray[np.int64]]: ...
+def optics(
+    points: PointCloud | _Array,
+    min_samples: int = 5,
+    *,
+    max_eps: float = ...,
+    cluster_method: Literal["xi", "dbscan"] = "xi",
+    eps: float | None = None,
+    xi: float = 0.05,
+    min_cluster_size: int | None = None,
+    predecessor_correction: bool = True,
+) -> tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.float64]]: ...
+def mean_shift(
+    points: PointCloud | _Array,
+    bandwidth: float,
+    *,
+    bin_seeding: bool = False,
+    min_bin_freq: int = 1,
+    cluster_all: bool = True,
+    max_iter: int = 300,
+) -> tuple[NDArray[np.int32], NDArray[np.float32], NDArray[np.int64]]: ...
+def gaussian_mixture(
+    points: PointCloud | _Array,
+    n_components: int,
+    *,
+    weights: _Array | None = None,
+    means: _Array | None = None,
+    covariances: _Array | None = None,
+    seed: int | None = None,
+    max_iter: int = 100,
+    tol: float = 1e-3,
+    reg_covar: float = 1e-6,
+) -> tuple[
+    NDArray[np.int32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float64],
+    NDArray[np.int64],
+]: ...

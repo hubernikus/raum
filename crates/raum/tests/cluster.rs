@@ -2,7 +2,10 @@
 #![cfg(test)]
 
 use raum::PointCloud;
-use raum::cluster::{HdbscanSettings, KMeansInit, NOISE, Selection, dbscan, hdbscan, kmeans};
+use raum::cluster::{
+    Extraction, HdbscanSettings, KMeansInit, MeanShiftSettings, MixtureInit, NOISE, OpticsSettings,
+    Selection, dbscan, gaussian_mixture, hdbscan, kmeans, mean_shift, optics,
+};
 use raum::spatial::dist2;
 
 /// A deterministic generator for test data (splitmix64).
@@ -317,6 +320,368 @@ fn results_do_not_depend_on_thread_count() {
     };
     let one = run(1);
     assert!(one.1.iter().any(|&l| l > 0));
+    assert_eq!(run(4), one);
+    assert_eq!(run(7), one);
+}
+
+fn dist64(a: &[f32; 3], b: &[f32; 3]) -> f64 {
+    (0..3)
+        .map(|d| (f64::from(a[d]) - f64::from(b[d])).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn round15(x: f64) -> f64 {
+    (x * 1e15).round_ties_even() / 1e15
+}
+
+/// scikit-learn's `compute_optics_graph` by brute force: ordering and reachability.
+fn optics_reference(
+    points: &[[f32; 3]],
+    min_samples: usize,
+    max_eps: f64,
+) -> (Vec<usize>, Vec<f64>) {
+    let n = points.len();
+    let core: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut d: Vec<f64> = (0..n).map(|j| dist64(&points[i], &points[j])).collect();
+            d.sort_by(f64::total_cmp);
+            let c = d[min_samples - 1];
+            if c > max_eps {
+                f64::INFINITY
+            } else {
+                round15(c)
+            }
+        })
+        .collect();
+    let mut reach = vec![f64::INFINITY; n];
+    let mut done = vec![false; n];
+    let mut ordering = Vec::new();
+    for _ in 0..n {
+        let p = (0..n)
+            .filter(|&i| !done[i])
+            .min_by(|&a, &b| reach[a].total_cmp(&reach[b]).then(a.cmp(&b)))
+            .unwrap();
+        done[p] = true;
+        ordering.push(p);
+        if core[p].is_finite() {
+            for q in (0..n).filter(|&q| !done[q]) {
+                let d = dist64(&points[p], &points[q]);
+                if d <= max_eps {
+                    let r = round15(d.max(core[p]));
+                    if r < reach[q] {
+                        reach[q] = r;
+                    }
+                }
+            }
+        }
+    }
+    (ordering, reach)
+}
+
+#[test]
+fn optics_visits_points_as_the_reference() {
+    let mut rng = Rng(21);
+    let mut pts = rng.cube(150, [0.0, 0.0, 0.0], 1.0);
+    pts.extend(rng.cube(150, [3.0, 0.0, 0.0], 0.5));
+    pts.extend(rng.cube(40, [1.5, 1.5, 1.5], 8.0));
+    for (min_samples, max_eps) in [(5, f32::INFINITY), (10, 0.4), (2, 1.0)] {
+        let settings = OpticsSettings {
+            min_samples,
+            max_eps,
+            ..OpticsSettings::default()
+        };
+        let r = optics(&cloud(&pts), &settings).unwrap();
+        let (ordering, reach) = optics_reference(&pts, min_samples, f64::from(max_eps));
+        assert_eq!(r.ordering, ordering, "{min_samples} {max_eps}");
+        assert_eq!(r.reachability, reach, "{min_samples} {max_eps}");
+    }
+}
+
+#[test]
+fn optics_extracts_clusters() {
+    let mut rng = Rng(22);
+    let mut pts = rng.cube(100, [0.0, 0.0, 0.0], 0.5);
+    pts.extend(rng.cube(100, [5.0, 0.0, 0.0], 0.5));
+    pts.push([20.0, 20.0, 20.0]);
+    let c = cloud(&pts);
+    let xi = optics(&c, &OpticsSettings::default()).unwrap().labels;
+    let db = optics(
+        &c,
+        &OpticsSettings {
+            extraction: Extraction::Dbscan { eps: 1.0 },
+            ..OpticsSettings::default()
+        },
+    )
+    .unwrap()
+    .labels;
+    // The first point is visited first, so its group is cluster 0.
+    let mut expected = vec![0; 100];
+    expected.extend([1; 100]);
+    expected.push(NOISE);
+    assert_eq!(db, expected);
+    // Xi also splits the uniform groups at steep fluctuations, as scikit-learn, but never
+    // joins them.
+    assert!(
+        xi[..100]
+            .iter()
+            .all(|&l| l == NOISE || !xi[100..].contains(&l))
+    );
+    assert_eq!(xi[200], NOISE);
+}
+
+#[test]
+fn optics_edge_cases() {
+    let bad = |s: OpticsSettings| optics(&cloud(&[[0.0; 3]; 3]), &s).is_err();
+    let d = OpticsSettings::default();
+    assert!(bad(OpticsSettings {
+        min_samples: 1,
+        ..d
+    }));
+    assert!(bad(OpticsSettings {
+        max_eps: f32::NAN,
+        ..d
+    }));
+    assert!(bad(OpticsSettings {
+        max_eps: 1.0,
+        extraction: Extraction::Dbscan { eps: 2.0 },
+        ..d
+    }));
+    assert!(bad(OpticsSettings {
+        extraction: Extraction::Xi {
+            xi: 1.5,
+            min_cluster_size: None,
+            predecessor_correction: true
+        },
+        ..d
+    }));
+    let r = optics(&cloud(&[]), &d).unwrap();
+    assert!(r.labels.is_empty() && r.ordering.is_empty());
+    let r = optics(
+        &cloud(&[[0.0; 3], [f32::NAN, 0.0, 0.0], [0.1, 0.0, 0.0]]),
+        &d,
+    )
+    .unwrap();
+    assert_eq!(r.labels, [NOISE; 3]);
+    assert_eq!(r.ordering, [0, 2, 1]);
+    assert!(r.reachability.iter().all(|v| v.is_infinite()));
+}
+
+#[test]
+fn mean_shift_finds_the_modes() {
+    let mut rng = Rng(23);
+    let mut pts = rng.cube(200, [0.0, 0.0, 0.0], 0.4);
+    pts.extend(rng.cube(100, [3.0, 0.0, 0.0], 0.4));
+    pts.push([10.0, 0.0, 0.0]);
+    let mean = |r: std::ops::Range<usize>| {
+        let n = f64::from(u32::try_from(r.len()).unwrap());
+        [0, 1, 2].map(|d| pts[r.clone()].iter().map(|p| f64::from(p[d])).sum::<f64>() / n)
+    };
+    let c = cloud(&pts);
+    for bin_seeding in [false, true] {
+        let s = MeanShiftSettings {
+            bin_seeding,
+            ..MeanShiftSettings::default()
+        };
+        let r = mean_shift(&c, 1.0, &s).unwrap();
+        assert_eq!(r.offsets, [0, 3]);
+        for (center, group) in r.centers.iter().zip([mean(0..200), mean(200..300)]) {
+            for d in 0..3 {
+                assert!(
+                    (f64::from(center[d]) - group[d]).abs() < 1e-5,
+                    "{center:?} {group:?}"
+                );
+            }
+        }
+        assert_eq!(r.centers[2], [10.0, 0.0, 0.0]);
+        let mut expected = vec![0; 200];
+        expected.extend([1; 100]);
+        expected.push(2);
+        assert_eq!(r.labels, expected);
+    }
+    // Without the outlier's mode, the outlier is beyond the bandwidth of every mode.
+    let r = mean_shift(&cloud(&pts[..300]), 1.0, &MeanShiftSettings::default()).unwrap();
+    assert_eq!(r.centers.len(), 2);
+    let mut with_outlier = pts[..300].to_vec();
+    with_outlier.push([f32::INFINITY, 0.0, 0.0]);
+    let s = MeanShiftSettings {
+        cluster_all: false,
+        min_bin_freq: 2,
+        bin_seeding: true,
+        ..MeanShiftSettings::default()
+    };
+    let mut far = with_outlier.clone();
+    far.push([10.0, 0.0, 0.0]);
+    let r = mean_shift(&cloud(&far), 1.0, &s).unwrap();
+    assert_eq!(r.centers.len(), 2);
+    assert_eq!(r.labels[300..], [NOISE, NOISE]);
+}
+
+#[test]
+fn mean_shift_edge_cases() {
+    let d = MeanShiftSettings::default();
+    assert!(mean_shift(&cloud(&[[0.0; 3]]), 0.0, &d).is_err());
+    assert!(mean_shift(&cloud(&[[0.0; 3]]), f32::INFINITY, &d).is_err());
+    assert!(
+        mean_shift(
+            &cloud(&[[0.0; 3]]),
+            1.0,
+            &MeanShiftSettings {
+                min_bin_freq: 0,
+                ..d
+            }
+        )
+        .is_err()
+    );
+    let r = mean_shift(&cloud(&[]), 1.0, &d).unwrap();
+    assert!(r.labels.is_empty() && r.centers.is_empty());
+    assert_eq!(r.offsets, [0, 0]);
+    let batch = PointCloud::batched(
+        vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+        vec![0, 1, 3],
+    )
+    .unwrap();
+    let r = mean_shift(&batch, 1.0, &d).unwrap();
+    assert_eq!(r.labels, [0, 0, 0]);
+    assert_eq!(r.centers, [[0.0; 3], [5.0, 0.0, 0.0]]);
+    assert_eq!(r.offsets, [0, 1, 2]);
+}
+
+#[test]
+fn gaussian_mixture_of_one_component_is_the_sample_gaussian() {
+    let mut rng = Rng(24);
+    let pts: Vec<[f32; 3]> = rng
+        .cube(500, [1.0, 2.0, 3.0], 1.0)
+        .into_iter()
+        .map(|p| [p[0], p[1] * 0.5 + p[0] * 0.3, p[2] * 0.2])
+        .collect();
+    let n = f64::from(u32::try_from(pts.len()).unwrap());
+    let mean = [0, 1, 2].map(|d| pts.iter().map(|p| f64::from(p[d])).sum::<f64>() / n);
+    let cov = [0, 1, 2].map(|a| {
+        [0, 1, 2].map(|b| {
+            pts.iter()
+                .map(|p| (f64::from(p[a]) - mean[a]) * (f64::from(p[b]) - mean[b]))
+                .sum::<f64>()
+                / n
+        })
+    });
+    let det = cov[0][0] * (cov[1][1] * cov[2][2] - cov[1][2] * cov[2][1])
+        - cov[0][1] * (cov[1][0] * cov[2][2] - cov[1][2] * cov[2][0])
+        + cov[0][2] * (cov[1][0] * cov[2][1] - cov[1][1] * cov[2][0]);
+    let init = MixtureInit::Given {
+        weights: vec![1.0],
+        means: vec![[0.0; 3]],
+        covariances: vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
+    };
+    let r = gaussian_mixture(&cloud(&pts), 1, &init, 100, 1e-3, 0.0).unwrap();
+    assert_eq!(r.labels, vec![0; 500]);
+    assert_eq!(r.weights, [1.0]);
+    // The first step reaches the maximum likelihood; the next two see no change.
+    assert_eq!(r.iterations, [3]);
+    for a in 0..3 {
+        assert!((f64::from(r.means[0][a]) - mean[a]).abs() < 1e-6);
+        for b in 0..3 {
+            assert!((f64::from(r.covariances[0][a][b]) - cov[a][b]).abs() < 1e-7);
+        }
+    }
+    // The mean log-likelihood of the sample Gaussian, where the Mahalanobis term averages to 3.
+    let expected = -0.5 * (3.0 * (2.0 * std::f64::consts::PI).ln() + det.ln() + 3.0);
+    assert!(
+        (r.lower_bound[0] - expected).abs() < 1e-9,
+        "{} {expected}",
+        r.lower_bound[0]
+    );
+}
+
+#[test]
+fn gaussian_mixture_separates_groups() {
+    let mut rng = Rng(25);
+    let mut pts = rng.cube(300, [0.0, 0.0, 0.0], 1.0);
+    pts.extend(rng.cube(100, [5.0, 5.0, 0.0], 1.0));
+    let r = gaussian_mixture(
+        &cloud(&pts),
+        2,
+        &MixtureInit::KMeans { seed: 3 },
+        100,
+        1e-3,
+        1e-6,
+    )
+    .unwrap();
+    let first = r.labels[0];
+    assert!(r.labels[..300].iter().all(|&l| l == first));
+    assert!(r.labels[300..].iter().all(|&l| l == 1 - first));
+    let w = r.weights[usize::try_from(first).unwrap()];
+    assert!((w - 0.75).abs() < 1e-6, "{w}");
+}
+
+#[test]
+fn gaussian_mixture_edge_cases() {
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let c = cloud(&pts);
+    let km = MixtureInit::KMeans { seed: 0 };
+    assert!(gaussian_mixture(&c, 0, &km, 100, 1e-3, 1e-6).is_err());
+    assert!(gaussian_mixture(&c, 1, &km, 0, 1e-3, 1e-6).is_err());
+    assert!(gaussian_mixture(&c, 1, &km, 100, f64::NAN, 1e-6).is_err());
+    assert!(gaussian_mixture(&c, 1, &km, 100, 1e-3, -1.0).is_err());
+    assert!(gaussian_mixture(&c, 5, &km, 100, 1e-3, 1e-6).is_err());
+    let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let given = |weights: Vec<f32>, cov: [[f32; 3]; 3]| MixtureInit::Given {
+        weights,
+        means: vec![[0.0; 3]; 2],
+        covariances: vec![cov; 2],
+    };
+    assert!(gaussian_mixture(&c, 2, &given(vec![0.5, 0.6], eye), 100, 1e-3, 1e-6).is_err());
+    let mut skew = eye;
+    skew[0][1] = 0.5;
+    assert!(gaussian_mixture(&c, 2, &given(vec![0.5, 0.5], skew), 100, 1e-3, 1e-6).is_err());
+    let mut indefinite = eye;
+    indefinite[2][2] = -1.0;
+    assert!(gaussian_mixture(&c, 2, &given(vec![0.5, 0.5], indefinite), 100, 1e-3, 1e-6).is_err());
+    assert!(gaussian_mixture(&c, 2, &given(vec![0.5, 0.5], eye), 100, 1e-3, 1e-6).is_ok());
+    // A component of one point collapses without regularization.
+    let two = cloud(&[[0.0; 3], [9.0, 9.0, 9.0]]);
+    assert!(gaussian_mixture(&two, 2, &km, 100, 1e-3, 0.0).is_err());
+    let r = gaussian_mixture(&two, 2, &km, 100, 1e-3, 1e-6).unwrap();
+    assert_ne!(r.labels[0], r.labels[1]);
+}
+
+#[test]
+fn optics_mean_shift_and_mixtures_do_not_depend_on_thread_count() {
+    let mut rng = Rng(26);
+    let mut pts = Vec::new();
+    for c in 0..4_u8 {
+        pts.extend(rng.cube(5000, [f32::from(c) * 2.0, 0.0, 0.0], 1.0));
+    }
+    pts.extend(rng.cube(1000, [4.0, 0.0, 0.0], 12.0));
+    let c = cloud(&pts);
+    let run = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            (
+                optics(&c, &OpticsSettings::default()).unwrap(),
+                mean_shift(
+                    &c,
+                    0.8,
+                    &MeanShiftSettings {
+                        bin_seeding: true,
+                        ..MeanShiftSettings::default()
+                    },
+                )
+                .unwrap(),
+                gaussian_mixture(&c, 4, &MixtureInit::KMeans { seed: 1 }, 100, 1e-3, 1e-6).unwrap(),
+            )
+        })
+    };
+    let one = run(1);
+    assert!(one.0.labels.iter().any(|&l| l > 0));
     assert_eq!(run(4), one);
     assert_eq!(run(7), one);
 }

@@ -1,23 +1,28 @@
 // Derived from scikit-learn 1.10.0 (BSD-3-Clause), sklearn/cluster/_dbscan_inner.pyx,
 // sklearn/cluster/_hdbscan/{hdbscan.py,_linkage.pyx,_tree.pyx}, sklearn/cluster/_kmeans.py,
-// sklearn/cluster/_k_means_lloyd.pyx and sklearn/cluster/_k_means_common.pyx.
+// sklearn/cluster/_k_means_lloyd.pyx, sklearn/cluster/_k_means_common.pyx,
+// sklearn/cluster/_optics.py, sklearn/cluster/_mean_shift.py, sklearn/mixture/_base.py and
+// sklearn/mixture/_gaussian_mixture.py.
 // Copyright (c) 2007-2026 The scikit-learn developers.
 
-//! Clustering of 3D points: DBSCAN, HDBSCAN and k-means, as scikit-learn.
+//! Clustering of 3D points as scikit-learn: DBSCAN, HDBSCAN, OPTICS, k-means, Gaussian
+//! mixtures and mean shift.
 //!
 //! Every function clusters each batch segment on its own and returns one `i32` label per
 //! point, numbered from 0 within each segment; -1 marks noise. Points with a NaN or infinite
 //! coordinate are never clustered: they get -1 and are left out of every computation, where
-//! scikit-learn's DBSCAN and k-means refuse them and its HDBSCAN labels them -2 or -3.
+//! scikit-learn refuses them (its HDBSCAN labels them -2 or -3).
 //!
 //! Results do not depend on the number of threads.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
 use crate::core::{Error, PointCloud, Result};
-use crate::spatial::{KdTree, MIXED, Sink, UNBOUNDED};
+use crate::spatial::{KdTree, MIXED, NO_NODE, Sink, UNBOUNDED};
 
 /// The noise label.
 pub const NOISE: i32 = -1;
@@ -46,7 +51,7 @@ pub fn dbscan(cloud: &PointCloud, eps: f32, min_samples: usize) -> Result<Vec<i3
             "eps must be positive and finite and min_samples positive, not {eps} and {min_samples}"
         )));
     }
-    per_segment(cloud, |points| {
+    per_segment(cloud, NOISE, |points| {
         dbscan_segment(points, eps * eps, min_samples)
     })
 }
@@ -215,7 +220,7 @@ pub fn hdbscan(cloud: &PointCloud, settings: &HdbscanSettings) -> Result<Vec<i32
              cluster_selection_epsilon non-negative and finite, not {s:?}"
         )));
     }
-    per_segment(cloud, |points| {
+    per_segment(cloud, NOISE, |points| {
         let min_samples = s.min_samples.unwrap_or(s.min_cluster_size);
         if points.len() < min_samples.max(2) {
             return Ok(vec![NOISE; points.len()]);
@@ -749,7 +754,7 @@ pub fn kmeans(
         iterations: Vec::new(),
     };
     let mut segment = 0;
-    let labels = per_segment(cloud, |points| {
+    let labels = per_segment(cloud, NOISE, |points| {
         if points.len() < k {
             return Err(Error::Value(format!(
                 "k = {k} needs as many finite points, segment {segment} has {}",
@@ -1026,14 +1031,1040 @@ impl SplitMix64 {
     }
 }
 
-/// Runs `f` on the finite points of each segment of `cloud` and scatters its labels back,
-/// -1 for the non-finite points.
-fn per_segment(
+/// How [`optics`] extracts clusters from the reachability ordering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Extraction {
+    /// scikit-learn's default `cluster_method="xi"`: clusters start and end at steep regions
+    /// of the reachability plot, where reachability changes by a factor of at least
+    /// `1 - xi` from one point to the next.
+    Xi {
+        /// The minimum steepness, in `[0, 1]`.
+        xi: f64,
+        /// The fewest points of a cluster, at least 2; `None` takes `min_samples`.
+        min_cluster_size: Option<usize>,
+        /// Whether to shorten clusters to points whose predecessor lies inside, as
+        /// scikit-learn by default.
+        predecessor_correction: bool,
+    },
+    /// `cluster_method="dbscan"`: the DBSCAN clusters at `eps` meters, at most `max_eps`.
+    Dbscan {
+        /// The radius in meters.
+        eps: f32,
+    },
+}
+
+impl Default for Extraction {
+    fn default() -> Self {
+        Self::Xi {
+            xi: 0.05,
+            min_cluster_size: None,
+            predecessor_correction: true,
+        }
+    }
+}
+
+/// The parameters of [`optics`], named and defaulted as in scikit-learn's `OPTICS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpticsSettings {
+    /// The core distance of a point is the distance to its `min_samples`-th nearest point,
+    /// itself included; at least 2.
+    pub min_samples: usize,
+    /// The largest neighborhood radius in meters, infinite by default; points with a larger
+    /// core distance are never core points.
+    pub max_eps: f32,
+    /// How clusters are extracted.
+    pub extraction: Extraction,
+}
+
+impl Default for OpticsSettings {
+    fn default() -> Self {
+        Self {
+            min_samples: 5,
+            max_eps: f32::INFINITY,
+            extraction: Extraction::default(),
+        }
+    }
+}
+
+/// The result of [`optics`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Optics {
+    /// The cluster of each point, -1 for noise.
+    pub labels: Vec<i32>,
+    /// Per segment, its point indices (into the cloud) in the order visited, scikit-learn's
+    /// `ordering_`; non-finite points come last.
+    pub ordering: Vec<usize>,
+    /// The reachability distance of each point in meters, scikit-learn's `reachability_`:
+    /// infinite for the first point visited of each connected part and for non-finite points.
+    pub reachability: Vec<f64>,
+}
+
+/// OPTICS clustering as scikit-learn's `OPTICS`: points are visited in order of their
+/// reachability distance from the points visited before, `max(core distance of p, |p - q|)`
+/// minimized over visited core points `p`, then clusters are extracted from that ordering.
+///
+/// scikit-learn computes all distances from every visited point, `O(n^2)` at the default
+/// infinite `max_eps`; here a heap holds the nearest unvisited point of each visited core
+/// point, found in the kd-tree, which visits the points in the same order. Candidates are
+/// compared by squared f32 distance, ties going to the lower index as in scikit-learn;
+/// reported distances are recomputed in f64 and rounded to 15 decimals as scikit-learn does.
+/// Pairs within a few f32 ulps of each other may be visited in another order than in
+/// scikit-learn, which moves a few points between clusters. A segment with fewer points than
+/// `min_samples` is all noise (scikit-learn refuses it).
+///
+/// # Errors
+/// [`Error::Value`] when `min_samples` is below 2, `max_eps` is negative or NaN, `xi` is not in
+/// `[0, 1]`, `min_cluster_size` is below 2, or `eps` is negative, NaN or above `max_eps`;
+/// [`Error::Shape`] when a segment has more than `i32::MAX` points.
+pub fn optics(cloud: &PointCloud, settings: &OpticsSettings) -> Result<Optics> {
+    let s = settings;
+    let valid = s.min_samples >= 2
+        && s.max_eps >= 0.0
+        && match s.extraction {
+            Extraction::Xi {
+                xi,
+                min_cluster_size,
+                ..
+            } => (0.0..=1.0).contains(&xi) && min_cluster_size.is_none_or(|m| m >= 2),
+            Extraction::Dbscan { eps } => eps >= 0.0 && eps <= s.max_eps,
+        };
+    if !valid {
+        return Err(Error::Value(format!(
+            "min_samples and min_cluster_size must be at least 2, max_eps non-negative, xi in \
+             [0, 1] and eps in [0, max_eps], not {s:?}"
+        )));
+    }
+    let per = per_segment(cloud, (NOISE, f64::INFINITY, u32::MAX), |points| {
+        optics_segment(points, s)
+    })?;
+    let mut ordering = Vec::with_capacity(per.len());
+    for w in cloud.offsets().windows(2) {
+        let start = ordering.len();
+        ordering.extend(w[0]..w[1]);
+        ordering[start..].sort_unstable_by_key(|&i| (per[i].2, i));
+    }
+    Ok(Optics {
+        labels: per.iter().map(|p| p.0).collect(),
+        ordering,
+        reachability: per.iter().map(|p| p.1).collect(),
+    })
+}
+
+/// No predecessor, in [`optics_segment`].
+const NO_PREDECESSOR: u32 = u32::MAX;
+
+/// OPTICS on one segment of finite points: per point its label, reachability and rank in the
+/// ordering.
+fn optics_segment(points: &[[f32; 3]], settings: &OpticsSettings) -> Result<Vec<(i32, f64, u32)>> {
+    let n = points.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let g = optics_graph(points, settings)?;
+    let labels = optics_labels(&g, settings);
+    let mut rank = vec![0_u32; n];
+    for (pos, &i) in g.ordering.iter().enumerate() {
+        rank[i] = u32_index(pos);
+    }
+    Ok((0..n)
+        .map(|i| (labels[i], g.reachability[i], rank[i]))
+        .collect())
+}
+
+/// scikit-learn's `ordering_`, `core_distances_`, `reachability_` and `predecessor_`.
+struct OpticsGraph {
+    ordering: Vec<usize>,
+    core: Vec<f64>,
+    reachability: Vec<f64>,
+    predecessor: Vec<u32>,
+}
+
+fn optics_graph(points: &[[f32; 3]], settings: &OpticsSettings) -> Result<OpticsGraph> {
+    let n = points.len();
+    let tree = KdTree::new(points)?;
+    let max_eps = f64::from(settings.max_eps);
+    let min_samples = settings.min_samples;
+    // Per point the squared f32 core distance that orders candidates and the f64 one reported.
+    let core: Vec<(f32, f64)> = tree.map_where(
+        points,
+        &[0, n],
+        tree.knn_k(min_samples),
+        f32::INFINITY,
+        |_| true,
+        |i, nb| match nb.get(min_samples - 1) {
+            Some(last) => {
+                let c = dist64(&points[i], &points[last.index as usize]);
+                if c > max_eps {
+                    (f32::INFINITY, f64::INFINITY)
+                } else {
+                    (last.dist2, round15(c))
+                }
+            }
+            None => (f32::INFINITY, f64::INFINITY),
+        },
+    );
+    let (parent, leaf) = tree.node_parents(n);
+    let mut left = vec![0_u32; parent.len()];
+    for &l in &leaf {
+        let mut node = l;
+        while node != NO_NODE {
+            left[node as usize] += 1;
+            node = parent[node as usize];
+        }
+    }
+    let r2 = settings.max_eps * settings.max_eps;
+    let nearest_unvisited = |p: usize, visited: &[bool], left: &[u32]| {
+        let mut sink = Unvisited {
+            own: core[p].0,
+            best: r2,
+            index: NO_PREDECESSOR,
+            visited,
+            left,
+        };
+        tree.descend_all(&points[p], &mut sink);
+        (sink.index != NO_PREDECESSOR).then_some((sink.best.to_bits(), sink.index))
+    };
+    // Lazy Prim: an entry `(key, q, rank of p, p)` bounds the best candidate of `p` from below
+    // and is renewed once `q` is taken. Non-negative f32 order as their bits.
+    let mut heap = BinaryHeap::new();
+    let mut visited = vec![false; n];
+    let mut reachability = vec![f64::INFINITY; n];
+    let mut predecessor = vec![NO_PREDECESSOR; n];
+    let mut ordering = Vec::with_capacity(n);
+    let mut cursor = 0;
+    for pos in 0..u32_index(n) {
+        let mut from = None;
+        while let Some(Reverse((_, q, rank_p, p))) = heap.pop() {
+            if !visited[q as usize] {
+                from = Some((q as usize, rank_p, p));
+                break;
+            }
+            if let Some((key, q)) = nearest_unvisited(p as usize, &visited, &left) {
+                heap.push(Reverse((key, q, rank_p, p)));
+            }
+        }
+        let q = from.map_or_else(
+            || {
+                while visited[cursor] {
+                    cursor += 1;
+                }
+                cursor
+            },
+            |f| f.0,
+        );
+        visited[q] = true;
+        let mut node = leaf[q];
+        while node != NO_NODE {
+            left[node as usize] -= 1;
+            node = parent[node as usize];
+        }
+        ordering.push(q);
+        if let Some((_, rank_p, p)) = from {
+            let pi = p as usize;
+            reachability[q] = round15(core[pi].1.max(dist64(&points[pi], &points[q])));
+            predecessor[q] = p;
+            if let Some((key, j)) = nearest_unvisited(pi, &visited, &left) {
+                heap.push(Reverse((key, j, rank_p, p)));
+            }
+        }
+        if core[q].1.is_finite()
+            && let Some((key, j)) = nearest_unvisited(q, &visited, &left)
+        {
+            heap.push(Reverse((key, j, pos, u32_index(q))));
+        }
+    }
+    Ok(OpticsGraph {
+        ordering,
+        core: core.into_iter().map(|c| c.1).collect(),
+        reachability,
+        predecessor,
+    })
+}
+
+/// The labels of [`OpticsSettings::extraction`] from the graph `g`.
+fn optics_labels(g: &OpticsGraph, settings: &OpticsSettings) -> Vec<i32> {
+    let n = g.ordering.len();
+    let (ordering, reachability) = (&g.ordering, &g.reachability);
+    match settings.extraction {
+        Extraction::Xi {
+            xi,
+            min_cluster_size,
+            predecessor_correction,
+        } => {
+            let plot: Vec<f64> = ordering.iter().map(|&i| reachability[i]).collect();
+            let preds: Vec<u32> = ordering.iter().map(|&i| g.predecessor[i]).collect();
+            let order: Vec<u32> = ordering.iter().map(|&i| u32_index(i)).collect();
+            let clusters = xi_clusters(
+                &plot,
+                &preds,
+                &order,
+                xi,
+                settings.min_samples,
+                min_cluster_size.unwrap_or(settings.min_samples),
+                predecessor_correction,
+            );
+            let mut plot_labels = vec![NOISE; n];
+            let mut next = 0;
+            for (a, b) in clusters {
+                if plot_labels[a..=b].iter().all(|&l| l == NOISE) {
+                    plot_labels[a..=b].fill(next);
+                    next += 1;
+                }
+            }
+            let mut labels = vec![NOISE; n];
+            for (&i, l) in ordering.iter().zip(plot_labels) {
+                labels[i] = l;
+            }
+            labels
+        }
+        Extraction::Dbscan { eps } => {
+            let eps = f64::from(eps);
+            let mut labels = vec![NOISE; n];
+            let mut next = -1;
+            for &i in ordering {
+                let far = reachability[i] > eps;
+                let near = g.core[i] <= eps;
+                if far && near {
+                    next += 1;
+                }
+                labels[i] = if far && !near { NOISE } else { next };
+            }
+            labels
+        }
+    }
+}
+
+/// The unvisited point of least reachability `max(own, d2)` from a visited core point, ties to
+/// the lower index; subtrees without unvisited points are skipped.
+struct Unvisited<'a> {
+    own: f32,
+    best: f32,
+    index: u32,
+    visited: &'a [bool],
+    left: &'a [u32],
+}
+
+impl Sink for Unvisited<'_> {
+    fn worst(&self) -> f32 {
+        self.best
+    }
+
+    fn leaf(&mut self, d2s: &[f32], indices: &[u32]) {
+        for (&d2, &j) in d2s.iter().zip(indices) {
+            if d2 <= self.best && !self.visited[j as usize] {
+                let w = d2.max(self.own);
+                if (w, j) < (self.best, self.index) {
+                    (self.best, self.index) = (w, j);
+                }
+            }
+        }
+    }
+
+    fn enter(&self, node: u32) -> bool {
+        self.left[node as usize] > 0
+    }
+}
+
+/// A steep down area of [`xi_clusters`].
+struct SteepDown {
+    start: usize,
+    end: usize,
+    mib: f64,
+}
+
+/// The clusters of the reachability `plot` as `(first, last)` plot positions, a port of
+/// scikit-learn's `_xi_cluster`.
+fn xi_clusters(
+    plot: &[f64],
+    preds: &[u32],
+    ordering: &[u32],
+    xi: f64,
+    min_samples: usize,
+    min_cluster_size: usize,
+    predecessor_correction: bool,
+) -> Vec<(usize, usize)> {
+    let n = plot.len();
+    let mut r = plot.to_vec();
+    r.push(f64::INFINITY);
+    let xc = 1.0 - xi;
+    // NaN ratios of infinite neighbors compare false, as in numpy.
+    let ratio: Vec<f64> = (0..n).map(|i| r[i] / r[i + 1]).collect();
+    let steep_up: Vec<bool> = ratio.iter().map(|&q| q <= xc).collect();
+    let steep_down: Vec<bool> = ratio.iter().map(|&q| q >= 1.0 / xc).collect();
+    let down: Vec<bool> = ratio.iter().map(|&q| q > 1.0).collect();
+    let up: Vec<bool> = ratio.iter().map(|&q| q < 1.0).collect();
+    let mut sdas: Vec<SteepDown> = Vec::new();
+    let mut clusters = Vec::new();
+    let (mut index, mut mib) = (0, 0.0_f64);
+    for steep in (0..n).filter(|&i| steep_up[i] || steep_down[i]) {
+        if steep < index {
+            continue;
+        }
+        mib = r[index..=steep].iter().fold(mib, |m, &v| m.max(v));
+        if mib.is_infinite() {
+            sdas.clear();
+        } else {
+            sdas.retain(|d| mib <= r[d.start] * xc);
+            for d in &mut sdas {
+                d.mib = d.mib.max(mib);
+            }
+        }
+        if steep_down[steep] {
+            let end = extend_region(&steep_down, &up, steep, min_samples);
+            sdas.push(SteepDown {
+                start: steep,
+                end,
+                mib: 0.0,
+            });
+            index = end + 1;
+            mib = r[index];
+            continue;
+        }
+        let u_start = steep;
+        let u_end = extend_region(&steep_up, &down, u_start, min_samples);
+        index = u_end + 1;
+        mib = r[index];
+        let mut found = Vec::new();
+        for d in &sdas {
+            let (mut c_start, mut c_end) = (d.start, u_end);
+            if r[c_end + 1] * xc < d.mib {
+                continue;
+            }
+            let d_max = r[d.start];
+            if d_max * xc >= r[c_end + 1] {
+                while r[c_start + 1] > r[c_end + 1] && c_start < d.end {
+                    c_start += 1;
+                }
+            } else if r[c_end + 1] * xc >= d_max {
+                while c_end > u_start && r[c_end - 1] > d_max {
+                    c_end -= 1;
+                }
+            }
+            if predecessor_correction {
+                match correct_predecessor(&r, preds, ordering, c_start, c_end) {
+                    Some(c) => (c_start, c_end) = c,
+                    None => continue,
+                }
+            }
+            if c_end + 1 - c_start < min_cluster_size || c_start > d.end || c_end < u_start {
+                continue;
+            }
+            found.push((c_start, c_end));
+        }
+        clusters.extend(found.into_iter().rev());
+    }
+    clusters
+}
+
+/// The end of the steep region from `start`: scikit-learn's `_extend_region`.
+fn extend_region(steep: &[bool], xward: &[bool], start: usize, min_samples: usize) -> usize {
+    let (mut other, mut end) = (0, start);
+    for i in start..steep.len() {
+        if steep[i] {
+            other = 0;
+            end = i;
+        } else if !xward[i] {
+            other += 1;
+            if other > min_samples {
+                break;
+            }
+        } else {
+            return end;
+        }
+    }
+    end
+}
+
+/// scikit-learn's `_correct_predecessor`: shortens the cluster `s..=e` from its end until the
+/// predecessor of the last point lies inside.
+fn correct_predecessor(
+    r: &[f64],
+    preds: &[u32],
+    ordering: &[u32],
+    s: usize,
+    mut e: usize,
+) -> Option<(usize, usize)> {
+    while s < e {
+        if r[s] > r[e] || ordering[s..e].contains(&preds[e]) {
+            return Some((s, e));
+        }
+        e -= 1;
+    }
+    None
+}
+
+fn dist64(a: &[f32; 3], b: &[f32; 3]) -> f64 {
+    (0..3)
+        .map(|d| (f64::from(a[d]) - f64::from(b[d])).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// `numpy.around(x, 15)`, which scikit-learn's OPTICS applies to its distances.
+fn round15(x: f64) -> f64 {
+    (x * 1e15).round_ties_even() / 1e15
+}
+
+/// The parameters of [`mean_shift`] besides the bandwidth, named and defaulted as in
+/// scikit-learn's `MeanShift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeanShiftSettings {
+    /// Seed from the occupied cells of a grid with the bandwidth as cell size instead of from
+    /// every point: much faster on dense clouds.
+    pub bin_seeding: bool,
+    /// With `bin_seeding`, the fewest points of a cell that seeds; at least 1.
+    pub min_bin_freq: usize,
+    /// Label every point with its nearest mode; otherwise points beyond the bandwidth of every
+    /// mode are noise.
+    pub cluster_all: bool,
+    /// The most mean shift steps per seed.
+    pub max_iterations: usize,
+}
+
+impl Default for MeanShiftSettings {
+    fn default() -> Self {
+        Self {
+            bin_seeding: false,
+            min_bin_freq: 1,
+            cluster_all: true,
+            max_iterations: 300,
+        }
+    }
+}
+
+/// The result of [`mean_shift`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeanShift {
+    /// The index of each point's mode within its segment, -1 for noise.
+    pub labels: Vec<i32>,
+    /// The modes in meters, those of segment `b` at `offsets[b]..offsets[b + 1]`, ordered by
+    /// decreasing number of points within the bandwidth.
+    pub centers: Vec<[f32; 3]>,
+    /// The start of each segment's modes in `centers`, and their total count last.
+    pub offsets: Vec<usize>,
+}
+
+/// Mean shift clustering with a flat kernel of radius `bandwidth` meters, as scikit-learn's
+/// `MeanShift(bandwidth)`: each seed moves to the mean of the points within the bandwidth
+/// until it moves less than a thousandth of the bandwidth; the modes reached are ranked by
+/// their number of points, a mode within the bandwidth of a higher-ranked one is dropped, and
+/// each point takes its nearest mode.
+///
+/// Means are computed in f64; neighborhoods are searched in f32 from the f32-rounded mean, so a
+/// point within a few ulps of the bandwidth may count differently than in scikit-learn, which
+/// can move a mode slightly. There is no default bandwidth: scikit-learn's
+/// `estimate_bandwidth` takes `O(n^2)` time.
+///
+/// # Errors
+/// [`Error::Value`] when `bandwidth` is not positive and finite or `min_bin_freq` is 0;
+/// [`Error::Shape`] when a segment has more than `i32::MAX` points.
+pub fn mean_shift(
     cloud: &PointCloud,
-    mut f: impl FnMut(&[[f32; 3]]) -> Result<Vec<i32>>,
-) -> Result<Vec<i32>> {
+    bandwidth: f32,
+    settings: &MeanShiftSettings,
+) -> Result<MeanShift> {
+    if !(bandwidth.is_finite() && bandwidth > 0.0) || settings.min_bin_freq == 0 {
+        return Err(Error::Value(format!(
+            "bandwidth must be positive and finite and min_bin_freq positive, not {bandwidth} \
+             and {}",
+            settings.min_bin_freq
+        )));
+    }
+    let mut centers = Vec::new();
+    let mut offsets = vec![0];
+    let labels = per_segment(cloud, NOISE, |points| {
+        let (labels, modes) = mean_shift_segment(points, bandwidth, settings)?;
+        centers.extend(modes);
+        offsets.push(centers.len());
+        Ok(labels)
+    })?;
+    Ok(MeanShift {
+        labels,
+        centers,
+        offsets,
+    })
+}
+
+fn mean_shift_segment(
+    points: &[[f32; 3]],
+    bandwidth: f32,
+    s: &MeanShiftSettings,
+) -> Result<(Vec<i32>, Vec<[f32; 3]>)> {
+    if points.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let tree = KdTree::new(points)?;
+    let to64 = |p: &[f32; 3]| p.map(f64::from);
+    let seeds: Vec<V3> = s
+        .bin_seeding
+        .then(|| bin_seeds(points, bandwidth, s.min_bin_freq))
+        .flatten()
+        .unwrap_or_else(|| points.iter().map(to64).collect());
+    let stop = 1e-3 * f64::from(bandwidth);
+    let climbed: Vec<(V3, usize)> = seeds
+        .par_iter()
+        .map(|&seed| {
+            let mut mean = seed;
+            let mut steps = 0;
+            loop {
+                let nb = tree.radius(mean.map(to_f32), bandwidth)?;
+                if nb.is_empty() {
+                    return Ok((mean, 0));
+                }
+                let old = mean;
+                let mut sum = [0.0; 3];
+                for m in &nb {
+                    for d in 0..3 {
+                        sum[d] += f64::from(points[m.index as usize][d]);
+                    }
+                }
+                mean = sum.map(|v| v / count_f64(nb.len()));
+                if d2(&mean, &old).sqrt() <= stop || steps == s.max_iterations {
+                    return Ok((mean, nb.len()));
+                }
+                steps += 1;
+            }
+        })
+        .collect::<Result<_>>()?;
+    // A dict keyed by the mode, as scikit-learn's: a later seed reaching the same mode wins.
+    let mut modes: HashMap<[u64; 3], (V3, usize)> = HashMap::new();
+    for (mean, count) in climbed {
+        if count > 0 {
+            let mean = mean.map(|v| v + 0.0);
+            modes.insert(mean.map(f64::to_bits), (mean, count));
+        }
+    }
+    let mut ranked: Vec<(V3, usize)> = modes.into_values().collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            (0..3).fold(std::cmp::Ordering::Equal, |o, d| {
+                o.then(b.0[d].total_cmp(&a.0[d]))
+            })
+        })
+    });
+    let ranked: Vec<[f32; 3]> = ranked.iter().map(|m| m.0.map(to_f32)).collect();
+    let ranked_tree = KdTree::new(&ranked)?;
+    let mut unique = vec![true; ranked.len()];
+    for i in 0..ranked.len() {
+        if unique[i] {
+            for m in ranked_tree.radius(ranked[i], bandwidth)? {
+                unique[m.index as usize] = false;
+            }
+            unique[i] = true;
+        }
+    }
+    let centers: Vec<[f32; 3]> = ranked
+        .iter()
+        .zip(&unique)
+        .filter_map(|(c, &u)| u.then_some(*c))
+        .collect();
+    let centers_tree = KdTree::new(&centers)?;
+    let r2 = if s.cluster_all {
+        f32::INFINITY
+    } else {
+        bandwidth * bandwidth
+    };
+    let labels = points
+        .par_iter()
+        .with_min_len(CHUNK)
+        .map_init(Vec::new, |out, p| {
+            centers_tree.nearest_into(*p, r2, out);
+            out.first().map_or(NOISE, |m| index_i32(m.index as usize))
+        })
+        .collect();
+    Ok((labels, centers))
+}
+
+/// scikit-learn's `get_bin_seeds`: the cells of a grid of `bandwidth` meters holding at least
+/// `min_freq` points, in order of their first point; `None` when every point would seed.
+fn bin_seeds(points: &[[f32; 3]], bandwidth: f32, min_freq: usize) -> Option<Vec<V3>> {
+    let bin = f64::from(bandwidth);
+    let mut counts: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut cells = Vec::new();
+    for p in points {
+        // `+ 0.0` turns -0.0 into 0.0, which Python's dict does not tell apart.
+        let cell = p.map(|v| (f64::from(v) / bin).round_ties_even() + 0.0);
+        let count = counts.entry(cell.map(f64::to_bits)).or_insert(0);
+        if *count == 0 {
+            cells.push(cell);
+        }
+        *count += 1;
+    }
+    let seeds: Vec<V3> = cells
+        .iter()
+        .filter(|c| counts[&c.map(f64::to_bits)] >= min_freq)
+        .map(|c| c.map(|v| f64::from(to_f32(v) * bandwidth)))
+        .collect();
+    (seeds.len() != points.len()).then_some(seeds)
+}
+
+/// How [`gaussian_mixture`] picks its initial parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixtureInit {
+    /// From the clusters of [`kmeans`] with k-means++ seeded with `seed`, as scikit-learn's
+    /// default `init_params="kmeans"`; scikit-learn's generator differs, so its start does too.
+    KMeans {
+        /// The seed of the generator.
+        seed: u64,
+    },
+    /// These parameters, `k` per batch segment, as scikit-learn's `weights_init`, `means_init`
+    /// and `precisions_init` (the inverse covariances) together.
+    Given {
+        /// The component weights, summing to 1 per segment.
+        weights: Vec<f32>,
+        /// The means in meters.
+        means: Vec<[f32; 3]>,
+        /// Symmetric positive definite covariances in square meters.
+        covariances: Vec<[[f32; 3]; 3]>,
+    },
+}
+
+/// The result of [`gaussian_mixture`], `k` components per batch segment `b` at
+/// `b * k..(b + 1) * k`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GaussianMixture {
+    /// The most likely component of each point within its segment, -1 for non-finite points.
+    pub labels: Vec<i32>,
+    /// The component weights.
+    pub weights: Vec<f32>,
+    /// The means in meters.
+    pub means: Vec<[f32; 3]>,
+    /// The covariances in square meters.
+    pub covariances: Vec<[[f32; 3]; 3]>,
+    /// Per segment the mean log-likelihood of its points at the last iteration, scikit-learn's
+    /// `lower_bound_`.
+    pub lower_bound: Vec<f64>,
+    /// The number of EM iterations run.
+    pub iterations: Vec<usize>,
+}
+
+/// A Gaussian mixture of `k` components with full covariances fitted by expectation
+/// maximization, as scikit-learn's `GaussianMixture(k, covariance_type="full", n_init=1)`.
+///
+/// As scikit-learn: iterations stop once the mean log-likelihood changes by less than `tol`,
+/// `reg_covar` square meters are added to the diagonal of each covariance, and the labels are
+/// the most likely components under the final parameters. All in f64; the Mahalanobis
+/// distance is taken of `x - mean` (scikit-learn subtracts after projecting). Given the same
+/// initial parameters, the result matches scikit-learn's up to rounding.
+///
+/// # Errors
+/// [`Error::Value`] when `k` or `max_iterations` is 0, `tol` or `reg_covar` is negative or
+/// NaN, a segment has fewer than `k` finite points, given parameters are not `k` per segment,
+/// not finite, weights are not in `[0, 1]` or do not sum to 1 within `1e-6`, a covariance is
+/// not symmetric positive definite, or a covariance becomes singular while fitting;
+/// [`Error::Shape`] when a segment has more than `i32::MAX` points.
+pub fn gaussian_mixture(
+    cloud: &PointCloud,
+    k: usize,
+    init: &MixtureInit,
+    max_iterations: usize,
+    tol: f64,
+    reg_covar: f64,
+) -> Result<GaussianMixture> {
+    if k == 0
+        || max_iterations == 0
+        || tol.is_nan()
+        || tol < 0.0
+        || reg_covar.is_nan()
+        || reg_covar < 0.0
+    {
+        return Err(Error::Value(format!(
+            "k and max_iterations must be positive and tol and reg_covar non-negative, not \
+             {k}, {max_iterations}, {tol} and {reg_covar}"
+        )));
+    }
+    if let MixtureInit::Given {
+        weights,
+        means,
+        covariances,
+    } = init
+    {
+        check_mixture(weights, means, covariances, k, cloud.batch_size())?;
+    }
+    let mut out = GaussianMixture {
+        labels: Vec::new(),
+        weights: Vec::new(),
+        means: Vec::new(),
+        covariances: Vec::new(),
+        lower_bound: Vec::new(),
+        iterations: Vec::new(),
+    };
+    let mut segment = 0;
+    out.labels = per_segment(cloud, NOISE, |points| {
+        if points.len() < k {
+            return Err(Error::Value(format!(
+                "k = {k} needs as many finite points, segment {segment} has {}",
+                points.len()
+            )));
+        }
+        let x: Vec<V3> = points.iter().map(|p| p.map(f64::from)).collect();
+        let mut comps = match init {
+            MixtureInit::KMeans { seed } => {
+                let labels = lloyd(points, k, Start::PlusPlus(*seed), 300, 1e-4).0;
+                let mut resp = vec![0.0; x.len() * k];
+                for (i, &l) in labels.iter().enumerate() {
+                    resp[i * k + l.unsigned_abs() as usize] = 1.0;
+                }
+                estimate(&x, &resp, k, reg_covar, count_f64(x.len()))?
+            }
+            MixtureInit::Given {
+                weights,
+                means,
+                covariances,
+            } => (segment * k..(segment + 1) * k)
+                .map(|j| {
+                    let cov = covariances[j].map(|r| r.map(f64::from));
+                    component(f64::from(weights[j]), means[j].map(f64::from), cov)
+                })
+                .collect::<Result<_>>()?,
+        };
+        let mut resp = vec![0.0; x.len() * k];
+        let (mut lower, mut iterations) = (f64::NEG_INFINITY, 0);
+        while iterations < max_iterations {
+            iterations += 1;
+            let prev = lower;
+            lower = e_step(&x, &comps, &mut resp);
+            comps = estimate(&x, &resp, k, reg_covar, 0.0)?;
+            if (lower - prev).abs() < tol {
+                break;
+            }
+        }
+        let labels = x
+            .par_iter()
+            .with_min_len(CHUNK)
+            .map(|p| {
+                let mut best = (0, f64::NEG_INFINITY);
+                for (j, c) in comps.iter().enumerate() {
+                    let v = c.log_prob(p);
+                    if v > best.1 {
+                        best = (j, v);
+                    }
+                }
+                index_i32(best.0)
+            })
+            .collect();
+        for c in &comps {
+            out.weights.push(to_f32(c.weight));
+            out.means.push(c.mean.map(to_f32));
+            out.covariances.push(c.cov.map(|r| r.map(to_f32)));
+        }
+        out.lower_bound.push(lower);
+        out.iterations.push(iterations);
+        segment += 1;
+        Ok(labels)
+    })?;
+    Ok(out)
+}
+
+fn check_mixture(
+    weights: &[f32],
+    means: &[[f32; 3]],
+    covariances: &[[[f32; 3]; 3]],
+    k: usize,
+    segments: usize,
+) -> Result<()> {
+    let n = k * segments;
+    if weights.len() != n || means.len() != n || covariances.len() != n {
+        return Err(Error::Value(format!(
+            "init needs {k} weights, means and covariances per segment, {n} in all, not {}, \
+             {} and {}",
+            weights.len(),
+            means.len(),
+            covariances.len()
+        )));
+    }
+    for w in weights.chunks(k) {
+        let sum: f64 = w.iter().map(|&v| f64::from(v)).sum();
+        if !w.iter().all(|v| (0.0..=1.0).contains(v)) || (sum - 1.0).abs() > 1e-6 {
+            return Err(Error::Value(format!(
+                "weights must be in [0, 1] and sum to 1 per segment, not {w:?}"
+            )));
+        }
+    }
+    if !means.iter().flatten().all(|v| v.is_finite()) {
+        return Err(Error::Value("means must be finite".into()));
+    }
+    for c in covariances {
+        let scale = c.iter().flatten().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let symmetric = (0..3).all(|i| (0..3).all(|j| (c[i][j] - c[j][i]).abs() <= 1e-6 * scale));
+        if !c.iter().flatten().all(|v| v.is_finite()) || !symmetric {
+            return Err(Error::Value(format!(
+                "covariances must be finite and symmetric, not {c:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+type M3 = [[f64; 3]; 3];
+
+/// A mixture component with the upper triangular `prec_chol` whose product with its transpose
+/// is the inverse covariance, as scikit-learn's `precisions_cholesky_`.
+struct Component {
+    weight: f64,
+    mean: V3,
+    cov: M3,
+    prec_chol: M3,
+    log_det: f64,
+}
+
+impl Component {
+    /// `log(weight * N(p | mean, cov))`.
+    fn log_prob(&self, p: &V3) -> f64 {
+        let diff = [0, 1, 2].map(|d| p[d] - self.mean[d]);
+        let maha: f64 = (0..3)
+            .map(|c| {
+                let y: f64 = (0..3).map(|r| diff[r] * self.prec_chol[r][c]).sum();
+                y * y
+            })
+            .sum();
+        -0.5 * (3.0 * (2.0 * std::f64::consts::PI).ln() + maha) + self.log_det + self.weight.ln()
+    }
+}
+
+/// The component of `cov`, or an error when it is not positive definite.
+fn component(weight: f64, mean: V3, cov: M3) -> Result<Component> {
+    let mut l = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..=i {
+            let s = cov[i][j] - (0..j).map(|m| l[i][m] * l[j][m]).sum::<f64>();
+            if i == j {
+                if s.is_nan() || s <= 0.0 {
+                    return Err(Error::Value(
+                        "fitting the mixture model failed because a component has an \
+                         ill-defined covariance (for instance from a single or collapsed \
+                         points); decrease k, increase reg_covar or scale the input"
+                            .into(),
+                    ));
+                }
+                l[i][i] = s.sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    // The inverse of the lower triangular `l` by forward substitution, transposed.
+    let mut prec_chol = [[0.0; 3]; 3];
+    for j in 0..3 {
+        prec_chol[j][j] = 1.0 / l[j][j];
+        for i in j + 1..3 {
+            let s: f64 = (j..i).map(|m| l[i][m] * prec_chol[j][m]).sum();
+            prec_chol[j][i] = -s / l[i][i];
+        }
+    }
+    let log_det = (0..3).map(|d| prec_chol[d][d].ln()).sum();
+    Ok(Component {
+        weight,
+        mean,
+        cov,
+        prec_chol,
+        log_det,
+    })
+}
+
+/// The E step: writes the responsibilities to `resp` and returns the mean log-likelihood.
+fn e_step(x: &[V3], comps: &[Component], resp: &mut [f64]) -> f64 {
+    let k = comps.len();
+    let parts: Vec<f64> = resp
+        .par_chunks_mut(CHUNK * k)
+        .zip(x.par_chunks(CHUNK))
+        .map(|(r, xs)| {
+            let mut sum = 0.0;
+            for (ri, p) in r.chunks_mut(k).zip(xs) {
+                for (v, c) in ri.iter_mut().zip(comps) {
+                    *v = c.log_prob(p);
+                }
+                let max = ri.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+                let norm = max + ri.iter().map(|&v| (v - max).exp()).sum::<f64>().ln();
+                for v in ri.iter_mut() {
+                    *v = (*v - norm).exp();
+                }
+                sum += norm;
+            }
+            sum
+        })
+        .collect();
+    parts.iter().sum::<f64>() / count_f64(x.len())
+}
+
+/// The M step, scikit-learn's `_estimate_gaussian_parameters`: weights are the summed
+/// responsibilities divided by `total`, or normalized when `total` is 0.
+fn estimate(
+    x: &[V3],
+    resp: &[f64],
+    k: usize,
+    reg_covar: f64,
+    total: f64,
+) -> Result<Vec<Component>> {
+    let first = chunked_fold(x.len(), 4 * k, |acc, i| {
+        for j in 0..k {
+            let r = resp[i * k + j];
+            acc[4 * j] += r;
+            for d in 0..3 {
+                acc[4 * j + 1 + d] += r * x[i][d];
+            }
+        }
+    });
+    let nk: Vec<f64> = (0..k).map(|j| first[4 * j] + 10.0 * f64::EPSILON).collect();
+    let means: Vec<V3> = (0..k)
+        .map(|j| [0, 1, 2].map(|d| first[4 * j + 1 + d] / nk[j]))
+        .collect();
+    let second = chunked_fold(x.len(), 9 * k, |acc, i| {
+        for j in 0..k {
+            let r = resp[i * k + j];
+            let diff = [0, 1, 2].map(|d| x[i][d] - means[j][d]);
+            for a in 0..3 {
+                for b in 0..3 {
+                    acc[9 * j + 3 * a + b] += r * diff[a] * diff[b];
+                }
+            }
+        }
+    });
+    let total = if total > 0.0 { total } else { nk.iter().sum() };
+    (0..k)
+        .map(|j| {
+            let mut cov = [[0.0; 3]; 3];
+            for a in 0..3 {
+                for b in 0..3 {
+                    cov[a][b] = second[9 * j + 3 * a + b] / nk[j];
+                }
+                cov[a][a] += reg_covar;
+            }
+            component(nk[j] / total, means[j], cov)
+        })
+        .collect()
+}
+
+/// Per-index sums of `len` values, added in fixed chunks so that they do not depend on threads.
+fn chunked_fold(n: usize, len: usize, add: impl Fn(&mut [f64], usize) + Sync) -> Vec<f64> {
+    let parts: Vec<Vec<f64>> = (0..n.div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|c| {
+            let mut acc = vec![0.0; len];
+            for i in c * CHUNK..((c + 1) * CHUNK).min(n) {
+                add(&mut acc, i);
+            }
+            acc
+        })
+        .collect();
+    let mut out = vec![0.0; len];
+    for p in parts {
+        for (o, v) in out.iter_mut().zip(p) {
+            *o += v;
+        }
+    }
+    out
+}
+
+/// Runs `f` on the finite points of each segment of `cloud` and scatters its per-point results
+/// back, `fill` for the non-finite points.
+fn per_segment<T: Copy>(
+    cloud: &PointCloud,
+    fill: T,
+    mut f: impl FnMut(&[[f32; 3]]) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
     let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
-    let mut labels = vec![NOISE; points.len()];
+    let mut labels = vec![fill; points.len()];
     for w in cloud.offsets().windows(2) {
         let seg = &points[w[0]..w[1]];
         if i32::try_from(seg.len()).is_err() {

@@ -369,6 +369,24 @@ impl KdTree {
         }
     }
 
+    /// Per node its parent, and per point of the `points` the tree was built from its leaf;
+    /// [`NO_NODE`] for roots and skipped points. For sinks that track what is left below a node.
+    pub(crate) fn node_parents(&self, points: usize) -> (Vec<u32>, Vec<u32>) {
+        let mut parent = vec![NO_NODE; self.nodes.len()];
+        let mut leaf = vec![NO_NODE; points];
+        for (id, n) in self.nodes.iter().enumerate() {
+            if n.dim == LEAF {
+                for &i in &self.indices[n.a as usize..n.b as usize] {
+                    leaf[i as usize] = index_u32(id);
+                }
+            } else {
+                parent[id + 1] = index_u32(id);
+                parent[n.a as usize] = index_u32(id);
+            }
+        }
+        (parent, leaf)
+    }
+
     /// Per node, the label that every point below it has in `label` (indexed by point), or
     /// [`MIXED`] when they differ; node ids are those [`Sink::enter`] receives.
     pub(crate) fn node_labels(&self, label: &[u32]) -> Vec<u32> {
@@ -490,6 +508,8 @@ const NO_POINT: u32 = u32::MAX;
 
 /// No common label, in [`KdTree::node_labels`].
 pub(crate) const MIXED: u32 = u32::MAX;
+/// No node, in [`KdTree::node_parents`].
+pub(crate) const NO_NODE: u32 = u32::MAX;
 
 /// What [`KdTree::descend`] collects.
 pub(crate) trait Sink {
