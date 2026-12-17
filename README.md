@@ -10,11 +10,12 @@ Early development: usable, but the API may still change before 1.0.
 These modules exist; everything else is planned.
 
 - `core`: columnar point clouds, batches, rigid transforms.
-- `io`: PLY and PCD reading and writing.
+- `io`: PLY, PCD, LAS and LAZ reading and writing; E57 reading.
 - `spatial`: kd-tree search.
 - `features`: normals, curvature, covariances, normal orientation.
 - `filter`: voxel downsampling, outlier removal, cropping.
 - `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
+- `cluster`: DBSCAN, HDBSCAN, OPTICS, k-means, Gaussian mixtures and mean shift, matching scikit-learn.
 
 ## Python
 

@@ -185,10 +185,16 @@ def evaluate_registration(
 def preprocess_points(
     cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
 ) -> PointCloud: ...
-def read(path: str | PathLike[str]) -> PointCloud: ...
+def read(path: str | PathLike[str], *, origin: _Array | None = None) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
-def write(path: str | PathLike[str], cloud: PointCloud, *, ascii: bool = False) -> None: ...  # noqa: A002
+def write(
+    path: str | PathLike[str],
+    cloud: PointCloud,
+    *,
+    ascii: bool = False,  # noqa: A002
+    origin: _Array | None = None,
+) -> None: ...
 
 # Filters, exposed as raum.filter; each returns the new cloud and int64 source indices.
 def voxel_downsample(
@@ -207,6 +213,99 @@ def crop_oriented_box(
     cloud: PointCloud, pose: _Array, extents: _Array
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
 
+# Clustering, exposed as raum.cluster; labels are int32, -1 for noise, numbered per cloud.
+class KMeansResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def centers(self) -> NDArray[np.float32]: ...
+    @property
+    def inertia(self) -> NDArray[np.float64]: ...
+    @property
+    def iterations(self) -> NDArray[np.int64]: ...
+
+class OpticsResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def ordering(self) -> NDArray[np.int64]: ...
+    @property
+    def reachability(self) -> NDArray[np.float64]: ...
+
+class MeanShiftResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def centers(self) -> NDArray[np.float32]: ...
+    @property
+    def offsets(self) -> NDArray[np.int64]: ...
+
+class GaussianMixtureResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def weights(self) -> NDArray[np.float32]: ...
+    @property
+    def means(self) -> NDArray[np.float32]: ...
+    @property
+    def covariances(self) -> NDArray[np.float32]: ...
+    @property
+    def lower_bound(self) -> NDArray[np.float64]: ...
+    @property
+    def iterations(self) -> NDArray[np.int64]: ...
+
+def dbscan(points: PointCloud | _Array, eps: float, min_samples: int = 5) -> NDArray[np.int32]: ...
+def hdbscan(
+    points: PointCloud | _Array,
+    min_cluster_size: int = 5,
+    *,
+    min_samples: int | None = None,
+    cluster_selection_epsilon: float = 0.0,
+    cluster_selection_method: Literal["eom", "leaf"] = "eom",
+    allow_single_cluster: bool = False,
+) -> NDArray[np.int32]: ...
+def kmeans(
+    points: PointCloud | _Array,
+    n_clusters: int,
+    *,
+    init: _Array | None = None,
+    seed: int | None = None,
+    max_iter: int = 300,
+    tol: float = 1e-4,
+) -> KMeansResult: ...
+def optics(
+    points: PointCloud | _Array,
+    min_samples: int = 5,
+    *,
+    max_eps: float = ...,
+    cluster_method: Literal["xi", "dbscan"] = "xi",
+    eps: float | None = None,
+    xi: float = 0.05,
+    min_cluster_size: int | None = None,
+    predecessor_correction: bool = True,
+) -> OpticsResult: ...
+def mean_shift(
+    points: PointCloud | _Array,
+    bandwidth: float,
+    *,
+    bin_seeding: bool = False,
+    min_bin_freq: int = 1,
+    cluster_all: bool = True,
+    max_iter: int = 300,
+) -> MeanShiftResult: ...
+def gaussian_mixture(
+    points: PointCloud | _Array,
+    n_components: int,
+    *,
+    weights: _Array | None = None,
+    means: _Array | None = None,
+    covariances: _Array | None = None,
+    seed: int | None = None,
+    max_iter: int = 100,
+    tol: float = 1e-3,
+    reg_covar: float = 1e-6,
+) -> GaussianMixtureResult: ...
+
 # FPFH, exposed as raum.features.
 def compute_fpfh_feature(
     cloud: PointCloud, *, knn: int | None = None, radius: float | None = None
@@ -217,6 +316,29 @@ def compute_faster_pfh_feature(
 def match_features(
     source: _Array, target: _Array, *, mutual: bool = True, max_ratio: float | None = None
 ) -> NDArray[np.int64]: ...
+def compute_iss_keypoints(
+    cloud: PointCloud,
+    *,
+    salient_radius: float | None = None,
+    non_max_radius: float | None = None,
+    gamma_21: float = 0.975,
+    gamma_32: float = 0.975,
+    min_neighbors: int = 5,
+) -> NDArray[np.int64]: ...
+def compute_harris_keypoints(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    threshold: float = 0.0,
+    response: Literal["harris", "noble", "lowe", "tomasi", "curvature"] = "harris",
+) -> NDArray[np.int64]: ...
+def compute_shot_feature(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    lrf_radius: float | None = None,
+    indices: _Array | None = None,
+) -> NDArray[np.float32]: ...
 
 # Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
 def euclidean_clusters(
@@ -233,3 +355,27 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
+# Supervoxels, exposed as raum.segment.
+class SupervoxelGraph:
+    def __len__(self) -> int: ...
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def offsets(self) -> NDArray[np.int64]: ...
+    @property
+    def centroids(self) -> NDArray[np.float32]: ...
+    @property
+    def normals(self) -> NDArray[np.float32]: ...
+    @property
+    def edges(self) -> NDArray[np.int64]: ...
+
+def supervoxels(
+    cloud: PointCloud,
+    voxel_size: float,
+    seed_size: float,
+    *,
+    spatial_importance: float = 0.4,
+    normal_importance: float = 1.0,
+    color_importance: float = 0.1,
+) -> SupervoxelGraph: ...
