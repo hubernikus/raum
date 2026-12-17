@@ -276,13 +276,30 @@ impl KdTree {
         f: impl Fn(usize, &[Neighbor]) -> T + Sync,
     ) -> Result<Vec<T>> {
         let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
-        let offsets = cloud.offsets();
+        Ok(self.map_where(points, cloud.offsets(), k, r2, |_| true, f))
+    }
+
+    /// [`KdTree::map_own`] on the `points` and segment `offsets` the tree was built from, only
+    /// for the points where `keep` of their index holds; the others get `T::default()`
+    /// without a search.
+    pub(crate) fn map_where<T: Default + Send>(
+        &self,
+        points: &[[f32; 3]],
+        offsets: &[usize],
+        k: usize,
+        r2: f32,
+        keep: impl Fn(usize) -> bool + Sync,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Vec<T> {
         let found: Vec<T> = self
             .indices
             .par_iter()
             .with_min_len(CHUNK)
             .map_init(Vec::new, |out, &i| {
                 let i = i as usize;
+                if !keep(i) {
+                    return T::default();
+                }
                 let seg = offsets.partition_point(|&o| o <= i) - 1;
                 self.search(&self.roots[seg..=seg], points[i], k, r2, out);
                 f(i, out)
@@ -294,11 +311,63 @@ impl KdTree {
         }
         // The tree skipped the non-finite points, which find nothing.
         for (i, p) in points.iter().enumerate() {
-            if !p.iter().all(|v| v.is_finite()) {
+            if !p.iter().all(|v| v.is_finite()) && keep(i) {
                 res[i] = f(i, &[]);
             }
         }
-        Ok(res)
+        res
+    }
+
+    /// Runs `sink` over every segment of the tree from `q`, nearer cells first, skipping the
+    /// subtrees it does not [enter](Sink::enter).
+    pub(crate) fn descend_all(&self, q: &[f32; 3], sink: &mut impl Sink) {
+        if q.iter().all(|v| v.is_finite()) {
+            for &root in &self.roots {
+                self.descend(root, q, sink);
+            }
+        }
+    }
+
+    /// Per node its parent, and per point of the `points` the tree was built from its leaf;
+    /// [`NO_NODE`] for roots and skipped points. For sinks that track what is left below a node.
+    pub(crate) fn node_parents(&self, points: usize) -> (Vec<u32>, Vec<u32>) {
+        let mut parent = vec![NO_NODE; self.nodes.len()];
+        let mut leaf = vec![NO_NODE; points];
+        for (id, n) in self.nodes.iter().enumerate() {
+            if n.dim == LEAF {
+                for &i in &self.indices[n.a as usize..n.b as usize] {
+                    leaf[i as usize] = index_u32(id);
+                }
+            } else {
+                parent[id + 1] = index_u32(id);
+                parent[n.a as usize] = index_u32(id);
+            }
+        }
+        (parent, leaf)
+    }
+
+    /// Per node, the label that every point below it has in `label` (indexed by point), or
+    /// [`MIXED`] when they differ; node ids are those [`Sink::enter`] receives.
+    pub(crate) fn node_labels(&self, label: &[u32]) -> Vec<u32> {
+        let mut out = vec![MIXED; self.nodes.len()];
+        // Children have larger ids than their parent, so they come first in reverse.
+        for id in (0..self.nodes.len()).rev() {
+            let n = self.nodes[id];
+            out[id] = if n.dim == LEAF {
+                let mut it = self.indices[n.a as usize..n.b as usize]
+                    .iter()
+                    .map(|&i| label[i as usize]);
+                match it.next() {
+                    Some(first) if it.all(|l| l == first) => first,
+                    _ => MIXED,
+                }
+            } else if out[id + 1] == out[n.a as usize] {
+                out[id + 1]
+            } else {
+                MIXED
+            };
+        }
+        out
     }
 
     /// `f` of the index and the neighbors of the points `queries` of `cloud`, the cloud the tree
@@ -368,32 +437,34 @@ impl KdTree {
         let mut top = 0;
         let (mut node, mut off) = (root, [0.0_f32; 3]);
         loop {
-            let n = self.nodes[node as usize];
-            if n.dim != LEAF {
-                let d = n.dim as usize;
-                let diff = q[d] - n.split;
-                let (near, far) = if diff < 0.0 {
-                    (node + 1, n.a)
-                } else {
-                    (n.a, node + 1)
-                };
-                let mut far_off = off;
-                far_off[d] = diff.abs();
-                let bound =
-                    far_off[0] * far_off[0] + far_off[1] * far_off[1] + far_off[2] * far_off[2];
-                stack[top] = (far, far_off, bound);
-                top += 1;
-                node = near;
-                continue;
+            if res.enter(node) {
+                let n = self.nodes[node as usize];
+                if n.dim != LEAF {
+                    let d = n.dim as usize;
+                    let diff = q[d] - n.split;
+                    let (near, far) = if diff < 0.0 {
+                        (node + 1, n.a)
+                    } else {
+                        (n.a, node + 1)
+                    };
+                    let mut far_off = off;
+                    far_off[d] = diff.abs();
+                    let bound =
+                        far_off[0] * far_off[0] + far_off[1] * far_off[1] + far_off[2] * far_off[2];
+                    stack[top] = (far, far_off, bound);
+                    top += 1;
+                    node = near;
+                    continue;
+                }
+                let range = n.a as usize..n.b as usize;
+                let [xs, ys, zs] = self.xyz.each_ref().map(|v| &v[range.clone()]);
+                // All distances first, in a loop without branches that the compiler vectorizes.
+                let mut d2s = [0.0; LEAF_SIZE];
+                for (((d2, &x), &y), &z) in d2s.iter_mut().zip(xs).zip(ys).zip(zs) {
+                    *d2 = dist2(&[x, y, z], q);
+                }
+                res.leaf(&d2s, &self.indices[range]);
             }
-            let range = n.a as usize..n.b as usize;
-            let [xs, ys, zs] = self.xyz.each_ref().map(|v| &v[range.clone()]);
-            // All distances first, in a loop without branches that the compiler vectorises.
-            let mut d2s = [0.0; LEAF_SIZE];
-            for (((d2, &x), &y), &z) in d2s.iter_mut().zip(xs).zip(ys).zip(zs) {
-                *d2 = dist2(&[x, y, z], q);
-            }
-            res.leaf(&d2s, &self.indices[range]);
             loop {
                 if top == 0 {
                     return;
@@ -477,12 +548,21 @@ pub(crate) const UNBOUNDED: usize = usize::MAX;
 /// No point found yet; tree indices fit u32, so they never reach it.
 const NO_POINT: u32 = u32::MAX;
 
+/// No common label, in [`KdTree::node_labels`].
+pub(crate) const MIXED: u32 = u32::MAX;
+/// No node, in [`KdTree::node_parents`].
+pub(crate) const NO_NODE: u32 = u32::MAX;
+
 /// What [`KdTree::descend`] collects.
-trait Sink {
+pub(crate) trait Sink {
     /// The largest squared distance a new neighbor may have.
     fn worst(&self) -> f32;
     /// Offers the points `indices` of a leaf at the squared distances `d2s`.
     fn leaf(&mut self, d2s: &[f32], indices: &[u32]);
+    /// Whether to search the subtree of the node `node`.
+    fn enter(&self, _node: u32) -> bool {
+        true
+    }
 }
 
 /// The single nearest neighbor: `index` is [`NO_POINT`] and `dist2` the bound until one is

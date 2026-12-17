@@ -20,7 +20,17 @@ cloud: raum works without the GIL and torch ignores read-only flags, so a shared
 could be written by another thread while raum reads it.
 """
 
-from raum import features, filter, io, registration, segment, spatial  # noqa: A004  # the module name matches the docs, as raum.io
+from raum import cluster, features, filter, io, registration, segment, spatial  # noqa: A004  # the module name matches the docs, as raum.io
 from raum._raum import KdTree, PointCloud
 
-__all__ = ["KdTree", "PointCloud", "features", "filter", "io", "registration", "segment", "spatial"]
+__all__ = [
+    "KdTree",
+    "PointCloud",
+    "cluster",
+    "features",
+    "filter",
+    "io",
+    "registration",
+    "segment",
+    "spatial",
+]
