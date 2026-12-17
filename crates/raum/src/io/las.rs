@@ -103,7 +103,8 @@ struct Header {
     evlrs: (u64, u32),
     /// GPS times are adjusted standard time, not week time (global encoding bit 0).
     adjusted: bool,
-    laz: Option<LazVlr>,
+    /// The `LASzip` VLR, and whether its compressor writes a chunk table.
+    laz: Option<(LazVlr, bool)>,
 }
 
 impl Header {
@@ -188,8 +189,9 @@ impl Header {
     }
 }
 
-/// The `LASzip` VLR among the `count` VLRs at the start of `vlrs` (R15, section 2.5).
-fn laszip_vlr(mut vlrs: &[u8], count: u32) -> Result<LazVlr> {
+/// The `LASzip` VLR among the `count` VLRs at the start of `vlrs` (R15, section 2.5), and
+/// whether its compressor writes a chunk table (all but the point-wise one, type 1).
+fn laszip_vlr(mut vlrs: &[u8], count: u32) -> Result<(LazVlr, bool)> {
     for _ in 0..count {
         let (head, rest) = vlrs
             .split_at_checked(VLR_HEADER_LEN)
@@ -202,7 +204,9 @@ fn laszip_vlr(mut vlrs: &[u8], count: u32) -> Result<LazVlr> {
         if user_id == LazVlr::USER_ID.as_bytes()
             && u16::from_le_bytes(le(head, 18)) == LazVlr::RECORD_ID
         {
-            return LazVlr::from_buffer(data).map_err(laz_error);
+            let vlr = LazVlr::from_buffer(data).map_err(laz_error)?;
+            // The compressor type is the first field; `from_buffer` read at least that.
+            return Ok((vlr, u16::from_le_bytes(le(data, 0)) != 1));
         }
         vlrs = rest;
     }
@@ -241,6 +245,42 @@ fn check_evlrs(
         }
         at += EVLR_HEADER_LEN as u64 + len;
     }
+    Ok(())
+}
+
+/// Fails when the LAZ chunk table claims more chunks than there are bytes of point data.
+///
+/// `laz` decodes as many entries as the table claims (up to 2^32) from an arithmetic-coded
+/// stream, in which a few megabytes of zeros decode into billions of entries; every chunk
+/// takes at least one byte. Finds the table the way `laz` does: its offset is the i64 at the
+/// start of the point data or, if that does not point past it, at the end of the file.
+/// Leaves `r` at the start of the point data.
+fn check_chunk_table(r: &mut (impl Read + Seek), point_offset: u64, file_len: u64) -> Result<()> {
+    let mut i64_at = |at: u64| -> Result<Option<u64>> {
+        let mut b = [0; 8];
+        r.seek(SeekFrom::Start(at))?;
+        r.read_exact(&mut b).map_err(io_error)?;
+        // An offset at or before the point data means no offset.
+        Ok(u64::try_from(i64::from_le_bytes(b))
+            .ok()
+            .filter(|&t| t > point_offset))
+    };
+    let table = match i64_at(point_offset)? {
+        None => i64_at(file_len.saturating_sub(8))?,
+        t => t,
+    };
+    if let Some(table) = table.filter(|t| t.checked_add(8).is_some_and(|end| end <= file_len)) {
+        let mut b = [0; 4];
+        r.seek(SeekFrom::Start(table + 4))?;
+        r.read_exact(&mut b)?;
+        let data = table.saturating_sub(point_offset.saturating_add(8));
+        if u64::from(u32::from_le_bytes(b)) > data {
+            return Err(format_error(
+                "the LAZ chunk table has more chunks than the point data has bytes",
+            ));
+        }
+    }
+    r.seek(SeekFrom::Start(point_offset))?;
     Ok(())
 }
 
@@ -379,7 +419,7 @@ pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> R
             cols.reserve(usize::try_from(h.count).unwrap_or(0), h.layout);
             Box::new(|out| r.read_exact(out).map_err(io_error))
         }
-        Some(vlr) => {
+        Some((vlr, chunked)) => {
             if vlr.items_size() != h.record_len as u64 {
                 return Err(format_error(
                     "the LASzip VLR and the header disagree on the point record length",
@@ -389,6 +429,9 @@ pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> R
                 usize::try_from(h.count).map_or(chunk, |n| n.min(chunk)),
                 h.layout,
             );
+            if chunked {
+                check_chunk_table(&mut r, h.point_offset, file_len)?;
+            }
             let mut d = decompressor(&mut r, vlr, h.point_offset)?;
             Box::new(move |out| d.decompress_many(out).map_err(laz_error))
         }
@@ -1442,6 +1485,34 @@ mod tests {
         assert_eq!(u16::from_le_bytes(le(&point_wise, 375 + 54)), 2);
         point_wise[375 + 54..375 + 56].copy_from_slice(&1_u16.to_le_bytes());
         assert_same(&read_bytes(&point_wise).unwrap(), &pc);
+    }
+
+    #[test]
+    fn chunk_table_claims_are_bounded_by_the_data() {
+        let pc = sample(200);
+        let laz = bytes_of(&pc, true);
+        let offset = usize::try_from(u32::from_le_bytes(le(&laz, 96))).unwrap();
+        let table = usize::try_from(i64::from_le_bytes(le(&laz, offset))).unwrap();
+        // 2^32 - 1 chunks over 2 MiB of zeros once decoded into tens of GB of table entries.
+        let mut bomb = laz[..table + 4].to_vec();
+        bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+        bomb.extend(std::iter::repeat_n(0, 1 << 21));
+        let r = read_bytes(&bomb);
+        assert!(matches!(&r, Err(Error::Format(m)) if m.contains("chunk table")));
+        // Also when the offset is only found at the end of the file.
+        let data = u32::try_from(table - offset - 8).unwrap();
+        let mut at_end = laz[..table + 4].to_vec();
+        at_end.extend_from_slice(&(data + 1).to_le_bytes());
+        at_end.extend_from_slice(&laz[table + 8..]);
+        at_end.extend_from_slice(&laz[offset..offset + 8]);
+        at_end[offset..offset + 8].copy_from_slice(&(-1_i64).to_le_bytes());
+        let r = read_bytes(&at_end);
+        assert!(matches!(&r, Err(Error::Format(m)) if m.contains("chunk table")));
+        // The bound itself does not reject a valid table found at the end.
+        let mut valid_end = laz.clone();
+        valid_end.extend_from_slice(&laz[offset..offset + 8]);
+        valid_end[offset..offset + 8].copy_from_slice(&(-1_i64).to_le_bytes());
+        assert_same(&read_bytes(&valid_end).unwrap(), &pc);
     }
 
     #[test]
