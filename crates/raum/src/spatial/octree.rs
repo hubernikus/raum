@@ -364,8 +364,8 @@ impl Octree {
     /// farther than the worst neighbor so far.
     fn descend(&self, root: usize, q: &[f32; 3], res: &mut impl Sink) {
         // At most 7 siblings wait per level, plus the 8 children of the deepest node.
-        let mut stack = [(0_usize, 0.0_f32); 8 * (MAX_OCTREE_DEPTH as usize + 1)];
-        stack[0] = (root, self.bound(root, q));
+        let mut stack = [(0_u32, 0.0_f32); 8 * (MAX_OCTREE_DEPTH as usize + 1)];
+        stack[0] = (index_u32(root), self.bound(root, q));
         let mut top = 1;
         while top > 0 {
             top -= 1;
@@ -374,24 +374,25 @@ impl Octree {
             if bound > res.worst() {
                 continue;
             }
-            let n = &self.nodes[node];
+            let n = &self.nodes[node as usize];
             if n.is_leaf() {
                 self.leaf(n, q, res);
                 continue;
             }
-            let children = n.children();
-            let mut near = [(0_usize, 0.0_f32); 8];
-            let count = children.len();
-            for (slot, c) in near.iter_mut().zip(children) {
-                *slot = (c, self.bound(c, q));
-            }
-            // Farthest pushed first, so that the nearest is searched first.
-            near[..count].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-            for &c in &near[..count] {
-                if c.1 <= res.worst() {
-                    stack[top] = c;
-                    top += 1;
+            // Children sorted farthest first by insertion, so that the nearest is searched first.
+            let base = top;
+            for c in n.children() {
+                let b = self.bound(c, q);
+                if b > res.worst() {
+                    continue;
                 }
+                let mut at = top;
+                while at > base && stack[at - 1].1 < b {
+                    stack[at] = stack[at - 1];
+                    at -= 1;
+                }
+                stack[at] = (index_u32(c), b);
+                top += 1;
             }
         }
     }
