@@ -5,6 +5,7 @@
 //! memory; `torch.from_dlpack` shares it. The `array` module explains why.
 
 mod array;
+mod cluster;
 mod features;
 mod global_registration;
 mod region;
@@ -726,6 +727,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_filters(m)?;
     registration::register(m)?;
     global_registration::register(m)?;
+    cluster::register(m)?;
     features::register(m)?;
     region::register(m)?;
     supervoxel::register(m)?;
