@@ -519,6 +519,109 @@ ndt.solver("raum")(
     raum_solver("normal_distributions", voxel_neighbors=7, kernel="cauchy", kernel_scale=2.0)
 )
 ndt.solver("open3d")(open3d_variant_solver("ndt"))
+# FPFH. Every library gets the same voxel centroids and, for FPFH, the same normals (setup);
+# the radii follow KISS-Matcher: normals within 3 voxels, histograms within 5.
+FPFH_MAX_NN = 100
+FPFH_RADIUS_VOXELS = 5.0
+NORMAL_RADIUS_VOXELS = 3.0
+# KISS-Matcher refuses voxels below 5 mm, so smaller datasets are scaled up for every library.
+KISS_MIN_VOXEL_M = 5e-3
+
+
+def fpfh_input(d: Data) -> tuple[Any, float]:
+    """Return a raum cloud of the voxel centroids with normals and the FPFH radius."""
+    cloud = raum_module().PointCloud(voxel_centroids(d.points, d.voxel_m))
+    cloud.estimate_normals(knn=KNN_FEATURES)
+    return cloud, FPFH_RADIUS_VOXELS * d.voxel_m
+
+
+fpfh = task("fpfh", metrics=lambda r, _d: {"points_out": float(len(np.asarray(r)))})
+
+
+@fpfh.impl("raum")
+def _fpfh_raum(d: Data, _threads: int) -> Timed:
+    features = raum_module().features
+    cloud, r = fpfh_input(d)
+    return Timed(lambda: features.compute_fpfh_feature(cloud, knn=FPFH_MAX_NN, radius=r))
+
+
+@fpfh.impl("open3d")
+def _fpfh_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    cloud, r = fpfh_input(d)
+    pc = o3d_cloud(cloud.positions)
+    pc.normals = o3d.utility.Vector3dVector(cloud.normals.astype(np.float64))
+    param = o3d.geometry.KDTreeSearchParamHybrid(r, FPFH_MAX_NN)
+    return Timed(lambda: o3d.pipelines.registration.compute_fpfh_feature(pc, param).data.T)
+
+
+def matching_input(d: Data) -> tuple[NDArray[np.float32], NDArray[np.float32], float, float]:
+    """Return the source and target voxel centroids, the voxel and the scale applied to both."""
+    if d.target is None:
+        msg = f"{d.name} is not a registration pair"
+        raise ValueError(msg)
+    scale = 10.0 if d.voxel_m < KISS_MIN_VOXEL_M else 1.0
+    source, target = (
+        voxel_centroids(p, d.voxel_m) * np.float32(scale) for p in (d.points, d.target)
+    )
+    return source, target, d.voxel_m * scale, scale
+
+
+def matching_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- (source, target) points
+    """Count the correspondences and the fraction within 2 voxels under the ground truth."""
+    src, tgt = (np.asarray(p, np.float64).reshape(-1, 3) for p in result[:2])
+    _, _, voxel, scale = matching_input(d)
+    if d.t_target_source is None or len(src) == 0:
+        return {"correspondences": float(len(src))}
+    rot, trans = d.t_target_source[:3, :3], d.t_target_source[:3, 3] * scale
+    err2 = ((src @ rot.T + trans - tgt) ** 2).sum(axis=1)
+    return {
+        "correspondences": float(len(src)),
+        "inlier_ratio": float((err2 < (2 * voxel) ** 2).mean()),
+    }
+
+
+# Faster-PFH of both clouds plus mutual matching with KISS-Matcher's ratio test. KISS-Matcher has
+# no call for only that: its `match` also prunes the matches (ROBIN), which is timed with it.
+feature_matching = task("feature_matching", pair=True, metrics=matching_metrics)
+
+
+@feature_matching.impl("raum")
+def _matching_raum(d: Data, _threads: int) -> Timed:
+    features = raum_module().features
+    source, target, voxel, _ = matching_input(d)
+    clouds = [raum_module().PointCloud(p) for p in (source, target)]
+    radii = {
+        "normal_radius": NORMAL_RADIUS_VOXELS * voxel,
+        "fpfh_radius": FPFH_RADIUS_VOXELS * voxel,
+    }
+
+    def run() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        (si, sf), (ti, tf) = (features.compute_faster_pfh_feature(c, **radii) for c in clouds)
+        # As KISS-Matcher: query from the smaller cloud, ratio 0.9 on squared distances.
+        from_source = len(sf) < len(tf)
+        q, r = (sf, tf) if from_source else (tf, sf)
+        pairs = features.match_features(q, r, max_ratio=np.sqrt(0.9))
+        pairs = pairs if from_source else pairs[:, ::-1]
+        return source[si[pairs[:, 0]]], target[ti[pairs[:, 1]]]
+
+    return Timed(run)
+
+
+@feature_matching.impl("kiss_matcher")
+def _matching_kiss(d: Data, _threads: int) -> Timed:
+    km = need("kiss_matcher")
+    source, target, voxel, _ = matching_input(d)
+    matcher = km.KISSMatcher(km.KISSMatcherConfig(voxel_size=voxel, use_voxel_sampling=False))
+    src, tgt = source.astype(np.float64).T, target.astype(np.float64).T
+
+    def run() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        matcher.match(src, tgt)
+        ks, kt = (np.asarray(k, np.float32) for k in matcher.get_keypoints_from_faster_pfh())
+        corr = np.asarray(matcher.get_initial_correspondences(), np.int64).reshape(-1, 2)
+        return ks[corr[:, 0]], kt[corr[:, 1]]
+
+    return Timed(run)
 
 
 # Region segmentation. Euclidean clusters are the connected components of the radius graph, so
