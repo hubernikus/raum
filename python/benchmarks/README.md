@@ -1,6 +1,6 @@
 # Benchmarks
 
-raum against its reference libraries (Open3D, small_gicp, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
+raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
 
 ## Run
 
@@ -47,6 +47,8 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `fpfh` | raum, Open3D | voxel centroids with raum's normals from `k`, hybrid search of at most 100 neighbors within 5 `voxel`; raum counts points at exactly the radius, Open3D does not |
+| `feature_matching` | raum, KISS-Matcher | Faster-PFH of both voxel-centroid clouds (normals within 3 `voxel`, histograms within 5) and mutual matching with KISS-Matcher's ratio test; KISS-Matcher's `match` also prunes the matches (ROBIN) inside the timed call. Datasets with voxels below 5 mm are scaled by 10 for both, as KISS-Matcher refuses them. Reported: correspondences and the fraction within 2 voxels under the ground truth |
 | `euclidean_clusters` | raum, scipy, Open3D, scikit-learn | tolerance half the median distance to the 30th neighbor; scipy: connected components of `query_pairs`, the exact reference (ARI reported against it); Open3D `cluster_dbscan` and scikit-learn `DBSCAN` with one minimum point, the same partition |
 | `region_growing` | raum | PCL's settings with 10 degrees and at least 100 points per region, normals from `k` built in setup; no Python package has PCL's region growing; on `scan` the ARI against the room's faces (points within 5 cm of one) |
 

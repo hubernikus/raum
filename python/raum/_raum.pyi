@@ -181,6 +181,17 @@ def crop_oriented_box(
     cloud: PointCloud, pose: _Array, extents: _Array
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
 
+# FPFH, exposed as raum.features.
+def compute_fpfh_feature(
+    cloud: PointCloud, *, knn: int | None = None, radius: float | None = None
+) -> NDArray[np.float32]: ...
+def compute_faster_pfh_feature(
+    cloud: PointCloud, *, normal_radius: float, fpfh_radius: float, max_linearity: float = 1.0
+) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
+def match_features(
+    source: _Array, target: _Array, *, mutual: bool = True, max_ratio: float | None = None
+) -> NDArray[np.int64]: ...
+
 # Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
 def euclidean_clusters(
     cloud: PointCloud, tolerance: float, *, min_size: int = 1, max_size: int | None = None
