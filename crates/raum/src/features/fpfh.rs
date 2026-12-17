@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::f64::consts::PI;
 use std::sync::atomic::{self, AtomicU32};
 
-use nalgebra::{SymmetricEigen, Vector3};
+use nalgebra::{DMatrix, SymmetricEigen, Vector3};
 use rayon::prelude::*;
 
 use super::{Search, covariance, index_u32, normals, to_f32};
@@ -415,7 +415,7 @@ fn weighted<'a>(terms: impl Iterator<Item = (&'a Histogram, f64)>) -> Histogram 
 /// distance of at most 900; `Open3D`'s `correspondences_from_features` keeps the mutual pairs only when
 /// they are enough and otherwise all source-to-target pairs.
 ///
-/// The search is exact (a kd-tree over the features), in parallel, and its result does not
+/// The search is exact (see `FeatureTree`), in parallel, and its result does not
 /// depend on the number of threads.
 ///
 /// # Errors
@@ -482,83 +482,149 @@ pub fn match_features<const D: usize>(
         .collect())
 }
 
-/// Points per leaf of a [`FeatureTree`].
-const FEATURE_LEAF: usize = 16;
+/// Principal components of the features that bound their distances from below.
+const FEATURE_RANK: usize = 8;
 
-/// An exact kd-tree over feature vectors: FPFH signatures have a low intrinsic dimension, so it
-/// prunes most of the set, as `FLANN`'s single kd-tree does in KISS-Matcher and `Open3D`.
+/// Features sampled to estimate the principal axes; the axes only steer the pruning, so any
+/// sample keeps the search exact.
+const FEATURE_SAMPLE: usize = 1024;
+
+/// An exact nearest-neighbor index for high-dimensional features (FPFH, SHOT), where a
+/// kd-tree prunes little: the features sorted along their principal axis in blocks of 8,
+/// scanned outward from the query until the gap along that axis exceeds the second best
+/// distance; the distance in the first [`FEATURE_RANK`] principal components, 8 lanes at a
+/// time, skips most features before their exact [`dist2`].
 struct FeatureTree<'a, const D: usize> {
     set: &'a [[f32; D]],
+    mean: [f64; D],
+    axes: [[f64; D]; FEATURE_RANK],
     order: Vec<u32>,
-    /// `(dim, split, a, b)`: an inner node splits along `dim` at `split` with children `a` (at
-    /// most `split`) and `b` (at least `split`); a leaf (`dim == u32::MAX`) holds
-    /// `order[a..b]`.
-    nodes: Vec<(u32, f32, u32, u32)>,
+    /// The principal components of `order`'s features, transposed per block of 8.
+    blocks: Vec<[[f32; 8]; FEATURE_RANK]>,
+    /// Their squared norms, infinite past the end.
+    norms: Vec<[f32; 8]>,
+    /// The largest squared distance of a feature from `mean`.
+    spread: f64,
 }
 
 impl<'a, const D: usize> FeatureTree<'a, D> {
     fn new(set: &'a [[f32; D]]) -> Self {
         let mut tree = Self {
             set,
-            order: (0..set.len()).map(index_u32).collect(),
-            nodes: Vec::new(),
+            mean: [0.0; D],
+            axes: [[0.0; D]; FEATURE_RANK],
+            order: Vec::new(),
+            blocks: Vec::new(),
+            norms: Vec::new(),
+            spread: 0.0,
         };
-        if !set.is_empty() {
-            tree.build(0, set.len());
+        if set.is_empty() {
+            return tree;
+        }
+        // Below 4 D features the eigendecomposition costs more than the exhaustive scan that
+        // zero axes make.
+        if set.len() >= 4 * D {
+            tree.find_axes();
+        }
+        let projected: Vec<([f32; FEATURE_RANK], f64)> =
+            set.par_iter().map(|f| tree.project(f)).collect();
+        tree.spread = projected.iter().map(|p| p.1).fold(0.0, f64::max);
+        tree.order = (0..set.len()).map(index_u32).collect();
+        tree.order.sort_unstable_by(|&a, &b| {
+            projected[a as usize].0[0]
+                .total_cmp(&projected[b as usize].0[0])
+                .then(a.cmp(&b))
+        });
+        for block in tree.order.chunks(8) {
+            // Past the end, the last feature again, so that lane 7 holds the block's largest
+            // first component.
+            let x = |j: usize| projected[block[j.min(block.len() - 1)] as usize].0;
+            tree.blocks
+                .push(std::array::from_fn(|a| std::array::from_fn(|j| x(j)[a])));
+            tree.norms.push(std::array::from_fn(|j| {
+                if j < block.len() {
+                    norm2(&x(j))
+                } else {
+                    f32::INFINITY
+                }
+            }));
         }
         tree
     }
 
-    fn build(&mut self, start: usize, end: usize) -> u32 {
-        let id = index_u32(self.nodes.len());
-        if end - start <= FEATURE_LEAF {
-            self.nodes
-                .push((u32::MAX, 0.0, index_u32(start), index_u32(end)));
-            return id;
+    /// The principal axes of a sample of the features, by decreasing variance.
+    fn find_axes(&mut self) {
+        let sample: Vec<&[f32; D]> = self
+            .set
+            .iter()
+            .step_by(self.set.len().div_ceil(FEATURE_SAMPLE))
+            .collect();
+        #[expect(clippy::cast_precision_loss, reason = "at most FEATURE_SAMPLE")]
+        let n = sample.len() as f64;
+        for f in &sample {
+            for (m, v) in self.mean.iter_mut().zip(*f) {
+                *m += f64::from(*v) / n;
+            }
         }
-        let set = self.set;
-        let range = &mut self.order[start..end];
-        let spread = |d: usize| {
-            let (lo, hi) = range
-                .iter()
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &i| {
-                    let v = set[i as usize][d];
-                    (lo.min(v), hi.max(v))
-                });
-            hi - lo
-        };
-        let dim = (0..D).max_by(|&a, &b| spread(a).total_cmp(&spread(b)).then(b.cmp(&a)));
-        let dim = dim.unwrap_or(0);
-        let mid = range.len() / 2;
-        range.select_nth_unstable_by(mid, |&a, &b| {
-            set[a as usize][dim]
-                .total_cmp(&set[b as usize][dim])
-                .then(a.cmp(&b))
+        let x = DMatrix::from_fn(sample.len(), D, |i, k| {
+            f64::from(sample[i][k]) - self.mean[k]
         });
-        let split = set[range[mid] as usize][dim];
-        self.nodes.push((index_u32(dim), split, 0, 0));
-        let a = self.build(start, start + mid);
-        let b = self.build(start + mid, end);
-        self.nodes[id as usize].2 = a;
-        self.nodes[id as usize].3 = b;
-        id
+        let eig = SymmetricEigen::new(x.transpose() * x);
+        let mut by_variance: Vec<usize> = (0..D).collect();
+        by_variance.sort_by(|&a, &b| eig.eigenvalues[b].total_cmp(&eig.eigenvalues[a]));
+        for (axis, &c) in self.axes.iter_mut().zip(&by_variance) {
+            *axis = std::array::from_fn(|k| eig.eigenvectors[(k, c)]);
+        }
+    }
+
+    /// The first principal components of `f`, and its squared distance from the mean.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rounded once, which the search's slack covers"
+    )]
+    fn project(&self, f: &[f32; D]) -> ([f32; FEATURE_RANK], f64) {
+        let c: [f64; D] = std::array::from_fn(|k| f64::from(f[k]) - self.mean[k]);
+        let x = self
+            .axes
+            .map(|axis| axis.iter().zip(&c).map(|(a, v)| a * v).sum::<f64>() as f32);
+        (x, c.iter().map(|v| v * v).sum())
     }
 
     /// The index of the nearest feature to `q` (ties to the lowest index), its squared distance
     /// and the second smallest squared distance (infinite with one feature); exactly what an
     /// exhaustive search finds.
     fn nearest(&self, q: &[f32; D]) -> Option<(u32, f32, f32)> {
-        let mut best = [(f32::INFINITY, u32::MAX); 2];
-        if !self.nodes.is_empty() {
-            self.visit(0, q, &mut best);
+        if self.blocks.is_empty() {
+            return None;
         }
-        (best[0].1 != u32::MAX).then_some((best[0].1, best[0].0, best[1].0))
-    }
-
-    fn visit(&self, node: u32, q: &[f32; D], best: &mut [(f32, u32); 2]) {
-        let (dim, split, a, b) = self.nodes[node as usize];
-        if dim == u32::MAX {
-            for &i in &self.order[a as usize..b as usize] {
+        let (x, spread) = self.project(q);
+        let nx = norm2(&x);
+        // Every bound below is within (FEATURE_RANK + D / 4 + 50) u (|q - mean|² + spread) of
+        // the true one, and the true bounds are below the exact distance's; underflow adds at
+        // most a few `MIN_POSITIVE`. Overflow makes the slack infinite and visits everything.
+        #[expect(clippy::cast_possible_truncation, reason = "saturates to infinity")]
+        #[expect(clippy::cast_precision_loss, reason = "a slack factor")]
+        let slack = ((D as f64 + 64.0)
+            * (0.5 * f64::from(f32::EPSILON) * (spread + self.spread)
+                + f64::from(f32::MIN_POSITIVE))) as f32;
+        let mut best = [(f32::INFINITY, u32::MAX); 2];
+        let visit = |b: usize, best: &mut [(f32, u32); 2]| {
+            let mut dot = [0.0_f32; 8];
+            for (xa, row) in x.iter().zip(&self.blocks[b]) {
+                for (d, r) in dot.iter_mut().zip(row) {
+                    *d += xa * r;
+                }
+            }
+            let bound = std::array::from_fn::<f32, 8, _>(|j| nx + self.norms[b][j] - 2.0 * dot[j]);
+            let limit = best[1].0 + slack;
+            if bound.iter().all(|&l| l > limit) {
+                return;
+            }
+            for (&i, l) in self.order[8 * b..].iter().zip(bound) {
+                // Not `<=`: a NaN bound from overflow must not skip the feature.
+                if l > best[1].0 + slack {
+                    continue;
+                }
                 let c = (dist2(q, &self.set[i as usize]), i);
                 let less =
                     |x: (f32, u32), y: (f32, u32)| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).is_lt();
@@ -569,25 +635,50 @@ impl<'a, const D: usize> FeatureTree<'a, D> {
                     best[1] = c;
                 }
             }
-            return;
+        };
+        let start = self
+            .blocks
+            .partition_point(|block| block[0][7] < x[0])
+            .min(self.blocks.len() - 1);
+        for (b, block) in self.blocks.iter().enumerate().skip(start) {
+            let gap = block[0][0] - x[0];
+            if gap > 0.0 && gap * gap > best[1].0 + slack {
+                break;
+            }
+            visit(b, &mut best);
         }
-        let diff = q[dim as usize] - split;
-        let (near, far) = if diff < 0.0 { (a, b) } else { (b, a) };
-        self.visit(near, q, best);
-        // The margin keeps every point whose rounded distance could tie or beat the second best.
-        if diff * diff * (1.0 - 1e-5) <= best[1].0 {
-            self.visit(far, q, best);
+        for (b, block) in self.blocks[..start].iter().enumerate().rev() {
+            let gap = x[0] - block[0][7];
+            if gap > 0.0 && gap * gap > best[1].0 + slack {
+                break;
+            }
+            visit(b, &mut best);
         }
+        Some((best[0].1, best[0].0, best[1].0))
     }
+}
+
+/// The squared norm, summed in `f64` and rounded once.
+#[expect(clippy::cast_possible_truncation, reason = "rounded once")]
+fn norm2(x: &[f32; FEATURE_RANK]) -> f32 {
+    x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() as f32
 }
 
 /// The squared distance in eight lanes, so that it vectorizes; the order is fixed, so the
 /// result is too.
 fn dist2<const D: usize>(a: &[f32; D], b: &[f32; D]) -> f32 {
     let mut acc = [0.0_f32; 8];
-    for (k, (x, y)) in a.iter().zip(b).enumerate() {
+    // Lane `k % 8` takes term `k`, in whole chunks of 8 so that long features vectorize too.
+    let ((a8, a_tail), (b8, b_tail)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, y) in a8.iter().zip(b8) {
+        for (s, (x, y)) in acc.iter_mut().zip(x.iter().zip(y)) {
+            let d = x - y;
+            *s += d * d;
+        }
+    }
+    for (s, (x, y)) in acc.iter_mut().zip(a_tail.iter().zip(b_tail)) {
         let d = x - y;
-        acc[k % 8] += d * d;
+        *s += d * d;
     }
     acc.iter().sum()
 }
@@ -1082,6 +1173,37 @@ mod tests {
             FeatureTree::new(&set[..1]).nearest(&queries[0]).unwrap().2,
             f32::INFINITY
         );
+    }
+
+    #[test]
+    fn feature_tree_is_exact_at_any_scale() {
+        let mut x = 777_u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            f32::from(u8::try_from((x >> 16) % 5).unwrap())
+        };
+        let set: Vec<[f32; 33]> = (0..300).map(|_| std::array::from_fn(|_| next())).collect();
+        let queries: Vec<[f32; 33]> = (0..60).map(|_| std::array::from_fn(|_| next())).collect();
+        // Squares that underflow to zero or to subnormals, ordinary ones and squares that
+        // overflow to infinity.
+        for scale in [1e-25_f32, 3e-21, 1e-3, 1.0, 7.0, 1e20] {
+            let scaled = |f: &[f32; 33]| f.map(|v| v * scale);
+            let set: Vec<_> = set.iter().map(scaled).collect();
+            let tree = FeatureTree::new(&set);
+            for q in queries.iter().map(scaled) {
+                let mut want = [(f32::INFINITY, u32::MAX); 2];
+                for (j, f) in set.iter().enumerate() {
+                    // Infinite distances still pick the lowest index.
+                    let c = (dist2(&q, f), index_u32(j));
+                    if c.0 < want[0].0 || want[0].1 == u32::MAX {
+                        want = [c, want[0]];
+                    } else if c.0 < want[1].0 || want[1].1 == u32::MAX {
+                        want[1] = c;
+                    }
+                }
+                assert_eq!(tree.nearest(&q), Some((want[0].1, want[0].0, want[1].0)));
+            }
+        }
     }
 
     #[test]
