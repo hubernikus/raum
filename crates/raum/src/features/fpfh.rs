@@ -12,7 +12,9 @@
 //! `[-π, π]`, 11 to 21 for `v·n₂` and 22 to 32 for `u·d/|d|`, both over `[-1, 1]`. Angles are
 //! computed in f64.
 
+use std::cmp::Ordering;
 use std::f64::consts::PI;
+use std::sync::atomic::{self, AtomicU32};
 
 use nalgebra::{SymmetricEigen, Vector3};
 use rayon::prelude::*;
@@ -50,15 +52,13 @@ pub fn fpfh(cloud: &PointCloud, search: Search) -> Result<Vec<[f32; FPFH_BINS]>>
     if normals.iter().flatten().any(|c| !c.is_finite()) {
         return Err(Error::Value("normals must be finite".into()));
     }
-    let lists = search.neighbors(cloud)?;
-    let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
+    let local = Local::new(cloud, search, |_, nb| {
+        nb.iter().skip(1).map(|n| n.index).collect()
+    })?;
+    let (points, normals) = (&local.points, local.take(&normals));
     let at = |i: u32| point(points, i);
     let normal = |i: u32| Vector3::from(normals[i as usize]).cast::<f64>();
-    let others = |i: usize| {
-        lists
-            .get(i)
-            .map_or(&[][..], |(nb, _)| nb.get(1..).unwrap_or(&[]))
-    };
+    let others = |i: usize| &local.lists[i][..];
 
     let spfh: Vec<Histogram> = (0..points.len())
         .into_par_iter()
@@ -77,7 +77,7 @@ pub fn fpfh(cloud: &PointCloud, search: Search) -> Result<Vec<[f32; FPFH_BINS]>>
         })
         .collect();
 
-    Ok((0..points.len())
+    let features: Vec<[f32; FPFH_BINS]> = (0..points.len())
         .into_par_iter()
         .map(|i| {
             let nb = others(i);
@@ -94,7 +94,8 @@ pub fn fpfh(cloud: &PointCloud, search: Search) -> Result<Vec<[f32; FPFH_BINS]>>
             }
             f.map(to_f32)
         })
-        .collect())
+        .collect();
+    Ok(local.back(&features))
 }
 
 /// The parameters of [`faster_pfh`]; KISS-Matcher uses `3 voxel`, `5 voxel` and `1.0` for its
@@ -172,79 +173,180 @@ pub fn faster_pfh(cloud: &PointCloud, params: FasterPfh) -> Result<Keypoints> {
     if max_linearity.is_nan() {
         return Err(Error::Value("max_linearity must not be NaN".into()));
     }
-    let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
+    let all: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
     // KISS-Matcher compares f64 squared distances with the f32 square of the radius.
     let (r2, nr2) = (fpfh_radius * fpfh_radius, normal_radius * normal_radius);
     // Pads the inclusive f32 search so that its rounding drops no point the strict f64 test
     // keeps.
     let padded = Search::Radius((fpfh_radius * (1.0 + 1e-4)).min(f32::MAX));
-    let lists: Vec<Vec<(u32, f64)>> = padded.map(cloud, |i, nb| {
-        let pi = point(points, index_u32(i));
+    let local = Local::new(cloud, padded, |i, nb| {
+        let pi = point(all, index_u32(i));
         nb.iter()
-            .map(|n| (n.index, (point(points, n.index) - pi).norm_squared()))
-            .filter(|&(_, d2)| d2 < f64::from(r2))
+            .map(|n| n.index)
+            .filter(|&j| (point(all, j) - pi).norm_squared() < f64::from(r2))
             .collect()
     })?;
+    let points = &local.points[..];
+    // The f64 squared distances are cheaper to recompute than to store.
+    let near = |i: usize| {
+        let pi = point(points, index_u32(i));
+        local.lists[i]
+            .iter()
+            .map(move |&j| (j, (point(points, j) - pi).norm_squared()))
+    };
 
-    let normals: Vec<Option<Vector3<f64>>> = lists
-        .par_iter()
-        .map(|nb| kiss_normal(points, nb, nr2, max_linearity))
+    let normals: Vec<Option<Vector3<f64>>> = (0..points.len())
+        .into_par_iter()
+        .map(|i| kiss_normal(points, near(i), nr2, max_linearity))
         .collect();
-    let keypoint: Vec<bool> = lists
-        .iter()
-        .zip(&normals)
-        .map(|(nb, n)| {
-            n.is_some()
-                && nb
-                    .iter()
+    let keypoint: Vec<bool> = (0..points.len())
+        .into_par_iter()
+        .map(|i| {
+            normals[i].is_some()
+                && near(i)
                     .filter(|(j, _)| normals[*j as usize].is_some())
                     .count()
                     >= 3
         })
         .collect();
 
-    let spfh: Vec<Option<Histogram>> = (0..points.len())
+    let spfh = kiss_spfh(points, &near, &normals, &keypoint);
+
+    let features: Vec<Option<[f32; FPFH_BINS]>> = (0..points.len())
+        .into_par_iter()
+        .map(|i| {
+            keypoint[i].then(|| {
+                weighted(near(i).filter_map(|(j, d2)| {
+                    let w = if d2 == 0.0 { 1.0 } else { 1.0 / d2 };
+                    Some((spfh[j as usize].as_ref()?, w))
+                }))
+                .map(to_f32)
+            })
+        })
+        .collect();
+    let indices: Vec<u32> = (0..points.len())
+        .filter(|&i| keypoint[local.inv[i] as usize])
+        .map(index_u32)
+        .collect();
+    let features = indices
+        .par_iter()
+        .filter_map(|&i| features[local.inv[i as usize] as usize])
+        .collect();
+    Ok(Keypoints { indices, features })
+}
+
+/// The positions and neighbor lists of a search in the order of its kd-tree, in which
+/// neighbors lie close in memory: the passes over neighbors then find their data in cache,
+/// twice as fast as on a shuffled cloud. Each point sees its neighbors in the search's order,
+/// so the sums over them come out bit for bit the same.
+struct Local {
+    /// The point at each position.
+    order: Vec<u32>,
+    /// The position of each point.
+    inv: Vec<u32>,
+    points: Vec<[f32; 3]>,
+    /// The neighbors of each position, as positions.
+    lists: Vec<Vec<u32>>,
+}
+
+impl Local {
+    /// `select` picks the neighbors of a point, as point indices, from the search's.
+    fn new(
+        cloud: &PointCloud,
+        search: Search,
+        select: impl Fn(usize, &[Neighbor]) -> Vec<u32> + Sync,
+    ) -> Result<Self> {
+        let (order, mut lists) = search.map_in_order(cloud, select)?;
+        let mut inv = vec![0; order.len()];
+        for (k, &i) in order.iter().enumerate() {
+            inv[i as usize] = index_u32(k);
+        }
+        lists
+            .par_iter_mut()
+            .for_each(|nb| nb.iter_mut().for_each(|j| *j = inv[*j as usize]));
+        let all: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
+        let points = order.iter().map(|&i| all[i as usize]).collect();
+        Ok(Self {
+            order,
+            inv,
+            points,
+            lists,
+        })
+    }
+
+    /// Per-point `data` in this order.
+    fn take<T: Copy>(&self, data: &[T]) -> Vec<T> {
+        self.order.iter().map(|&i| data[i as usize]).collect()
+    }
+
+    /// Data in this order back in point order.
+    fn back<T: Copy + Send + Sync>(&self, data: &[T]) -> Vec<T> {
+        self.inv.par_iter().map(|&k| data[k as usize]).collect()
+    }
+}
+
+/// The SPFH of each keypoint of [`faster_pfh`], `None` for the other points.
+fn kiss_spfh<I: Iterator<Item = (u32, f64)>>(
+    points: &[[f32; 3]],
+    near: &(impl Fn(usize) -> I + Sync),
+    normals: &[Option<Vector3<f64>>],
+    keypoint: &[bool],
+) -> Vec<Option<Histogram>> {
+    // Bin counts per keypoint. A pair's features are the same from either end unless its
+    // projections tie, so each pair of keypoints is computed once, by its lower index; the
+    // integer counts make the result independent of the order.
+    let counts: Vec<[AtomicU32; FPFH_BINS]> = (0..points.len())
+        .map(|_| std::array::from_fn(|_| AtomicU32::new(0)))
+        .collect();
+    let add = |i: usize, f: Option<[f64; 3]>| {
+        for b in f.map(bins).into_iter().flatten() {
+            counts[i][b].fetch_add(1, atomic::Ordering::Relaxed);
+        }
+    };
+    (0..points.len())
+        .into_par_iter()
+        .filter(|&i| keypoint[i])
+        .for_each(|i| {
+            let (pi, ni) = (point(points, index_u32(i)), normals[i]);
+            for (j, _) in near(i) {
+                let j = j as usize;
+                let (Some(ni), Some(nj)) = (ni, normals[j]) else {
+                    continue;
+                };
+                if j == i || (keypoint[j] && j < i) {
+                    continue;
+                }
+                let pj = point(points, index_u32(j));
+                let f = pair_features(pi, ni, pj, nj);
+                add(i, f);
+                if keypoint[j] {
+                    add(
+                        j,
+                        if tie(pi, ni, pj, nj) {
+                            pair_features(pj, nj, pi, ni)
+                        } else {
+                            f
+                        },
+                    );
+                }
+            }
+        });
+    (0..points.len())
         .into_par_iter()
         .map(|i| {
             if !keypoint[i] {
                 return None;
             }
-            let ni = normals[i]?;
-            let pi = point(points, index_u32(i));
-            let others = || {
-                lists[i]
-                    .iter()
-                    .filter(move |(j, _)| *j as usize != i)
-                    .filter_map(|&(j, _)| Some((j, normals[j as usize]?)))
-            };
-            let incr = 100.0 / count_f64(others().count());
-            let mut h = [0.0; FPFH_BINS];
-            for (j, nj) in others() {
-                if let Some(f) = pair_features(pi, ni, point(points, j), nj) {
-                    for b in bins(f) {
-                        h[b] += incr;
-                    }
-                }
-            }
-            Some(h)
-        })
-        .collect();
-
-    let indices: Vec<u32> = (0..points.len())
-        .filter(|&i| keypoint[i])
-        .map(index_u32)
-        .collect();
-    let features = indices
-        .par_iter()
-        .map(|&i| {
-            weighted(lists[i as usize].iter().filter_map(|&(j, d2)| {
-                let w = if d2 == 0.0 { 1.0 } else { 1.0 / d2 };
-                Some((spfh[j as usize].as_ref()?, w))
+            let others = near(i)
+                .filter(|&(j, _)| j as usize != i && normals[j as usize].is_some())
+                .count();
+            let incr = 100.0 / count_f64(others);
+            // Repeated addition, bit for bit as adding `incr` once per pair.
+            Some(std::array::from_fn(|b| {
+                (0..counts[i][b].load(atomic::Ordering::Relaxed)).fold(0.0, |h, _| h + incr)
             }))
-            .map(to_f32)
         })
-        .collect();
-    Ok(Keypoints { indices, features })
+        .collect()
 }
 
 /// The normal of KISS-Matcher for a point with the neighbors `nb` and their squared distances
@@ -252,17 +354,16 @@ pub fn faster_pfh(cloud: &PointCloud, params: FasterPfh) -> Result<Keypoints> {
 /// fewer than 3 neighbors, coincident points or a linearity above `max_linearity`.
 fn kiss_normal(
     points: &[[f32; 3]],
-    nb: &[(u32, f64)],
+    nb: impl Iterator<Item = (u32, f64)> + Clone,
     nr2: f32,
     max_linearity: f32,
 ) -> Option<Vector3<f64>> {
-    if nb.len() < 3 {
+    if nb.clone().count() < 3 {
         return None;
     }
     // KISS-Matcher stores the squared distances as f32 before this comparison.
     let near: Vec<Neighbor> = nb
-        .iter()
-        .map(|&(index, d2)| Neighbor {
+        .map(|(index, d2)| Neighbor {
             index,
             dist2: to_f32(d2),
         })
@@ -500,12 +601,7 @@ fn pair_features(
     p2: Vector3<f64>,
     n2: Vector3<f64>,
 ) -> Option<[f64; 3]> {
-    let mut d = p2 - p1;
-    let dist = d.norm();
-    if dist == 0.0 {
-        return None;
-    }
-    let (a1, a2) = (n1.dot(&d) / dist, n2.dot(&d) / dist);
+    let (mut d, a1, a2) = projections(p1, n1, p2, n2)?;
     let (u, n2, f3) = if a1.abs() < a2.abs() {
         d = -d;
         (n2, n1, -a2)
@@ -520,6 +616,30 @@ fn pair_features(
     let v = v / v_norm;
     let w = u.cross(&v);
     Some([w.dot(&n2).atan2(u.dot(&n2)), v.dot(&n2), f3])
+}
+
+/// Whether [`pair_features`] differs with the points swapped: IEEE negation is exact, so the
+/// swap picks the same frame unless both normals make the same angle with `d`.
+fn tie(p1: Vector3<f64>, n1: Vector3<f64>, p2: Vector3<f64>, n2: Vector3<f64>) -> bool {
+    // Neither orientation swaps exactly when neither projection is smaller.
+    projections(p1, n1, p2, n2).is_some_and(|(_, a1, a2)| {
+        matches!(
+            a1.abs().partial_cmp(&a2.abs()),
+            Some(Ordering::Equal) | None
+        )
+    })
+}
+
+/// `d = p₂ - p₁` and the projections `n·d/|d|` of both normals; `None` when `d` is zero.
+fn projections(
+    p1: Vector3<f64>,
+    n1: Vector3<f64>,
+    p2: Vector3<f64>,
+    n2: Vector3<f64>,
+) -> Option<(Vector3<f64>, f64, f64)> {
+    let d = p2 - p1;
+    let dist = d.norm();
+    (dist != 0.0).then(|| (d, n1.dot(&d) / dist, n2.dot(&d) / dist))
 }
 
 /// The histogram bins of the pair features `f`, one per 11-bin block.
@@ -826,6 +946,82 @@ mod tests {
             for k in 0..33 {
                 let mirrored = if (11..22).contains(&k) { 32 - k } else { k };
                 assert!((x[k] - y[mirrored]).abs() < 1e-2, "{x:?} {y:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn faster_pfh_matches_the_per_point_definition() {
+        // Each pair is computed once for both ends: on the wavy patch the angles differ, on the
+        // flat grid every pair ties.
+        let mut xyz = wavy();
+        xyz.extend((0..100_u8).flat_map(|i| {
+            [
+                f32::from(i % 10) * 0.05 + 5.0,
+                f32::from(i / 10) * 0.05,
+                1.0,
+            ]
+        }));
+        let cloud = PointCloud::new(xyz).unwrap();
+        let (radius, nr) = (0.25_f32, 0.15_f32);
+        let got = faster_pfh(
+            &cloud,
+            FasterPfh {
+                normal_radius: nr,
+                fpfh_radius: radius,
+                max_linearity: 0.99,
+            },
+        )
+        .unwrap();
+        let pts: &[[f32; 3]] = cloud.positions().as_slice().unwrap().as_chunks().0;
+        let at = |i: usize| point(pts, index_u32(i));
+        let near: Vec<Vec<(u32, f64)>> = (0..pts.len())
+            .map(|i| {
+                (0..pts.len())
+                    .map(|j| (index_u32(j), (at(j) - at(i)).norm_squared()))
+                    .filter(|&(_, d2)| d2 < f64::from(radius * radius))
+                    .collect()
+            })
+            .collect();
+        let normal: Vec<_> = near
+            .iter()
+            .map(|nb| kiss_normal(pts, nb.iter().copied(), nr * nr, 0.99))
+            .collect();
+        let has = |j: u32| normal[j as usize].is_some();
+        let key: Vec<bool> = (0..pts.len())
+            .map(|i| has(index_u32(i)) && near[i].iter().filter(|n| has(n.0)).count() >= 3)
+            .collect();
+        let spfh: Vec<Option<Histogram>> = (0..pts.len())
+            .map(|i| {
+                let ni = normal[i].filter(|_| key[i])?;
+                let others: Vec<u32> = near[i]
+                    .iter()
+                    .map(|n| n.0)
+                    .filter(|&j| j as usize != i && has(j))
+                    .collect();
+                let mut hist = [0.0; FPFH_BINS];
+                for &j in &others {
+                    let nj = normal[j as usize].unwrap();
+                    let pair = pair_features(at(i), ni, at(j as usize), nj);
+                    for b in pair.map(bins).into_iter().flatten() {
+                        hist[b] += 100.0 / count_f64(others.len());
+                    }
+                }
+                Some(hist)
+            })
+            .collect();
+        assert!(key[0] && key[450]);
+        let indices: Vec<u32> = (0..pts.len()).filter(|&i| key[i]).map(index_u32).collect();
+        assert_eq!(got.indices, indices);
+        for (&i, sig) in indices.iter().zip(&got.features) {
+            let want = weighted(near[i as usize].iter().filter_map(|&(j, d2)| {
+                Some((
+                    spfh[j as usize].as_ref()?,
+                    if d2 == 0.0 { 1.0 } else { 1.0 / d2 },
+                ))
+            }));
+            for (a, b) in sig.iter().zip(want) {
+                assert!((f64::from(*a) - b).abs() < 1e-3, "{i}: {a} != {b}");
             }
         }
     }
