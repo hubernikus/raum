@@ -87,6 +87,39 @@ class KdTree:
         self, queries: PointCloud | _Array, r: float, k: int
     ) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
 
+# Octree, exposed as raum.spatial.
+@final
+class Octree:
+    def __init__(
+        self, points: PointCloud | _Array, *, leaf_size: int = 32, max_depth: int = 16
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    @property
+    def leaf_size(self) -> int: ...
+    @property
+    def max_depth(self) -> int: ...
+    @property
+    def num_nodes(self) -> int: ...
+    @property
+    def leaves(self) -> NDArray[np.int64]: ...
+    def points(self, node: int) -> NDArray[np.int64]: ...
+    def cells(
+        self, nodes: _Array
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int32]]: ...
+    def knn(
+        self, queries: PointCloud | _Array, k: int
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
+    def radius(
+        self, queries: PointCloud | _Array, r: float
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.int64]]: ...
+    def hybrid(
+        self, queries: PointCloud | _Array, r: float, k: int
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
+    def in_box(self, lo: _Array, hi: _Array) -> NDArray[np.int64]: ...
+    def ray(
+        self, origin: _Array, direction: _Array, max_distance: float | None = None
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.float32]]: ...
+
 @final
 class RegistrationResult:
     @property
@@ -399,6 +432,32 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
+# RANSAC primitive fitting, exposed as raum.segment; float64 parameters, int64 inlier indices.
+type _Primitive = Literal["plane", "sphere", "cylinder", "cone", "torus"]
+
+def fit_primitive(
+    cloud: PointCloud,
+    primitive: _Primitive,
+    distance_threshold: float,
+    *,
+    max_iterations: int = 1000,
+    probability: float = 0.99999999,
+    seed: int = 0,
+    max_normal_angle_deg: float | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...
+def extract_primitives(
+    cloud: PointCloud,
+    primitives: Sequence[_Primitive],
+    distance_threshold: float,
+    *,
+    min_inliers: int,
+    max_models: int | None = None,
+    max_iterations: int = 1000,
+    probability: float = 0.99999999,
+    seed: int = 0,
+    max_normal_angle_deg: float | None = None,
+) -> list[tuple[_Primitive, NDArray[np.float64], NDArray[np.int64]]]: ...
 
 # Supervoxels, exposed as raum.segment.
 class SupervoxelGraph:

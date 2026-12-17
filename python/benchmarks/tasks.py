@@ -5,6 +5,7 @@ own types during setup, so only the operation itself is timed.
 """
 
 import functools
+import random
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,14 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmarks.data import Data, voxel_centroids, voxel_means
+from benchmarks.data import (
+    Data,
+    inlier_f1,
+    primitive_errors,
+    primitive_scene,
+    voxel_centroids,
+    voxel_means,
+)
 from benchmarks.harness import (
     TRIALS,
     Solve,
@@ -1057,6 +1065,99 @@ def _region_raum(d: Data, _threads: int) -> Timed:
     )
 
 
+# Octree. Open3D's Octree splits every occupied cell down to its maximum depth and has no
+# neighbor search, so it appears in the build only; the queries compare raum's octree with its
+# kd-tree and scipy.
+OPEN3D_OCTREE_DEPTH = 8
+
+octree_build = task("octree_build")
+
+
+@octree_build.impl("raum")
+def _octree_build_raum(d: Data, _threads: int) -> Timed:
+    spatial = raum_module().spatial
+    return Timed(lambda: spatial.Octree(d.points))
+
+
+@octree_build.impl("raum_kdtree")
+def _octree_build_kdtree(d: Data, _threads: int) -> Timed:
+    spatial = raum_module().spatial
+    return Timed(lambda: spatial.KdTree(d.points))
+
+
+@octree_build.impl("open3d")
+def _octree_build_o3d(d: Data, _threads: int) -> Timed:
+    o3d, cloud = need("open3d"), o3d_cloud(d.points)
+
+    def build() -> object:
+        tree = o3d.geometry.Octree(OPEN3D_OCTREE_DEPTH)
+        tree.convert_from_point_cloud(cloud)
+        return tree
+
+    return Timed(build)
+
+
+@octree_build.impl("scipy")
+def _octree_build_scipy(d: Data, _threads: int) -> Timed:
+    spatial = need("scipy.spatial")
+    return Timed(lambda: spatial.cKDTree(d.points))
+
+
+@functools.cache
+def _scipy_knn10(points: bytes) -> NDArray[np.int64]:
+    p = np.frombuffer(points, np.float32).reshape(-1, 3)
+    return need("scipy.spatial").cKDTree(p).query(p, 10)[1]
+
+
+def knn_agreement(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's pair
+    """Return the fraction of queries whose 10 neighbors equal scipy's, in order."""
+    idx = next(a for a in result if np.issubdtype(np.asarray(a).dtype, np.integer))
+    reference = _scipy_knn10(d.points.tobytes())
+    return {"same_as_scipy": float(np.mean((np.asarray(idx) == reference).all(axis=1)))}
+
+
+octree_knn = task("octree_knn10", metrics=knn_agreement)
+
+
+@octree_knn.impl("raum")
+def _octree_knn_raum(d: Data, _threads: int) -> Timed:
+    tree = raum_module().spatial.Octree(d.points)
+    return Timed(lambda: tree.knn(d.points, 10))
+
+
+@octree_knn.impl("raum_kdtree")
+def _octree_knn_kdtree(d: Data, _threads: int) -> Timed:
+    tree = raum_module().spatial.KdTree(d.points)
+    return Timed(lambda: tree.knn(d.points, 10))
+
+
+@octree_knn.impl("scipy")
+def _octree_knn_scipy(d: Data, threads: int) -> Timed:
+    tree = need("scipy.spatial").cKDTree(d.points)
+    return Timed(lambda: tree.query(d.points, 10, workers=threads))
+
+
+octree_radius = task("octree_radius")
+
+
+@octree_radius.impl("raum")
+def _octree_radius_raum(d: Data, _threads: int) -> Timed:
+    r, tree = radius_m(d), raum_module().spatial.Octree(d.points)
+    return Timed(lambda: tree.radius(d.points, r))
+
+
+@octree_radius.impl("raum_kdtree")
+def _octree_radius_kdtree(d: Data, _threads: int) -> Timed:
+    r, tree = radius_m(d), raum_module().spatial.KdTree(d.points)
+    return Timed(lambda: tree.radius(d.points, r))
+
+
+@octree_radius.impl("scipy")
+def _octree_radius_scipy(d: Data, threads: int) -> Timed:
+    r, tree = radius_m(d), need("scipy.spatial").cKDTree(d.points)
+    return Timed(lambda: tree.query_ball_point(d.points, r, workers=threads, return_sorted=True))
+
+
 # Clustering, on datasets with ground-truth labels. Every library gets the same points and
 # parameters; the metrics compare the labels with the ground truth and with scikit-learn's.
 DBSCAN_EPS_M = 0.3
@@ -1295,3 +1396,93 @@ def _supervoxel_raum(d: Data, _threads: int) -> Timed:
     cloud = raum.PointCloud(d.points)
     seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
     return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
+
+
+# Primitive fitting. Every library gets the same synthetic primitive with ground truth (the
+# dataset only sets the number of points, see data.primitive_scene), the same inlier distance
+# and at most SAC_ITERATIONS hypotheses; normals for raum are estimated in setup.
+SAC_DISTANCE_M = 0.01
+SAC_ITERATIONS = 1000
+
+
+def sac_task(kind: str) -> Task:
+    """Register fitting the primitive `kind`; each library returns (params, inliers)."""
+
+    def scene(d: Data) -> Any:  # noqa: ANN401 -- data.Scene
+        return _scene(kind, len(d.points))
+
+    def metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- (params, inliers)
+        params, inliers = result
+        s = scene(d)
+        return primitive_errors(s, params) | {"f1": inlier_f1(s, inliers)}
+
+    t = task(f"sac_{kind}", metrics=metrics)
+
+    @t.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        cloud = raum.PointCloud(scene(d).points)
+        if kind not in {"plane", "sphere"}:
+            cloud.estimate_normals(knn=KNN_FEATURES)
+        return Timed(
+            lambda: raum.segment.fit_primitive(
+                cloud, kind, SAC_DISTANCE_M, max_iterations=SAC_ITERATIONS
+            )
+        )
+
+    return t
+
+
+@functools.cache
+def _scene(kind: str, n: int) -> Any:  # noqa: ANN401 -- data.Scene
+    return primitive_scene(kind, n)
+
+
+def pyransac3d_params(kind: str, result: Any) -> NDArray[np.float64]:  # noqa: ANN401 -- untyped
+    """Convert a pyransac3d result to raum.segment's parameter layout."""
+    if kind == "plane":
+        eq = np.asarray(result[0], dtype=np.float64)
+        return eq / np.linalg.norm(eq[:3])
+    if kind == "sphere":
+        return np.append(np.asarray(result[0], dtype=np.float64), result[1])
+    return np.concatenate([result[0], result[1], [result[2]]]).astype(np.float64)
+
+
+sac_plane, sac_sphere, sac_cylinder = (sac_task(k) for k in ("plane", "sphere", "cylinder"))
+sac_task("cone")
+sac_task("torus")
+
+
+@sac_plane.impl("open3d")
+def _sac_plane_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    o3d.utility.random.seed(0)
+    cloud = o3d_cloud(_scene("plane", len(d.points)).points)
+
+    def run() -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+        model, inliers = cloud.segment_plane(SAC_DISTANCE_M, 3, SAC_ITERATIONS)
+        return np.asarray(model), np.asarray(inliers)
+
+    return Timed(run)
+
+
+def _pyransac3d(t: Task, kind: str, shape: str) -> None:
+    """Register pyransac3d's `shape` (pure Python and numpy, one thread) on `kind`."""
+
+    @t.impl("pyransac3d")
+    def _(d: Data, _threads: int) -> Timed:
+        pyrsc = need("pyransac3d")
+        # pyransac3d samples with the random module.
+        random.seed(0)
+        pts = _scene(kind, len(d.points)).points.astype(np.float64)
+
+        def run() -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+            result = getattr(pyrsc, shape)().fit(pts, SAC_DISTANCE_M, SAC_ITERATIONS)
+            return pyransac3d_params(kind, result), np.asarray(result[-1])
+
+        return Timed(run)
+
+
+_pyransac3d(sac_plane, "plane", "Plane")
+_pyransac3d(sac_sphere, "sphere", "Sphere")
+_pyransac3d(sac_cylinder, "cylinder", "Cylinder")
