@@ -6,6 +6,7 @@
 
 mod array;
 mod features;
+mod region;
 mod registration;
 
 use std::path::PathBuf;
@@ -699,6 +700,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_filters(m)?;
     registration::register(m)?;
     features::register(m)?;
+    region::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)
 }
