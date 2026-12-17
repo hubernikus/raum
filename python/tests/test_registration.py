@@ -205,9 +205,13 @@ def test_prepared_target_gives_the_results_of_its_cloud(
         )
     # The target is copied: moving the cloud afterwards changes nothing.
     want = icp(src, tree, max_correspondence_distance=0.5).transformation
-    moved = raum.PointCloud(tgt.positions + 1.0)
+    moved = raum.PointCloud(tgt.positions)
+    prepared = IcpTarget(moved)
+    shift = np.eye(4)
+    shift[:3, 3] = 0.05
+    moved.transform(shift)
     np.testing.assert_array_equal(
-        icp(src, IcpTarget(tgt), max_correspondence_distance=0.5).transformation, want
+        icp(src, prepared, max_correspondence_distance=0.5).transformation, want
     )
     assert not np.array_equal(icp(src, moved, max_correspondence_distance=0.5).transformation, want)
 
