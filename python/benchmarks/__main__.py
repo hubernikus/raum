@@ -31,6 +31,7 @@ LIBS = [
     "scipy",
     "scikit-learn",
     "torch",
+    "pyransac3d",
 ]
 TIMEOUT_S = 3600
 HEADER = "| lib | threads | median ms | best ms | x raum | CPU/wall | peak MB | load | notes |"
