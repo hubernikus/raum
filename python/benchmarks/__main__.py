@@ -27,6 +27,7 @@ LIBS = [
     "open3d",
     "open3d-cpu",
     "small_gicp",
+    "kiss-matcher",
     "scipy",
     "scikit-learn",
     "torch",

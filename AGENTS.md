@@ -32,6 +32,7 @@ Reference implementations (Open3D, PCL, small_gicp and the others in the plan) a
 - Enable it once per clone, on the host: `make hooks` (sets `core.hooksPath` to `.githooks`).
 - `git push` then runs `./dev.sh make ci` on a clean export of every pushed branch commit, in `target/pre-push`, and blocks the push if it fails.
   Tags and branch deletions are not checked.
+  A commit that passed before is not checked again, so a push that died with exit 141 (GitHub dropped the SSH connection during the gate) is quick to retry.
 - Skip it with `git push --no-verify` or `RAUM_SKIP_PRE_PUSH=1 git push`; remote CI then runs in full.
 - After a pass, the hook gives the commit the GitHub status `pre-push` once the push has landed, and remote CI skips its `ci` job for exactly that commit.
   A pull request whose head is behind main still runs the `ci` job, since it tests the merge.

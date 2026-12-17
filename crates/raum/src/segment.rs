@@ -1,3 +1,4 @@
-//! Segmentation: primitive fitting by RANSAC.
+//! Segmentation of point clouds into regions and primitives.
 
+pub mod region;
 pub mod sac;
