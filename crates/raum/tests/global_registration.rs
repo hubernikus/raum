@@ -145,47 +145,46 @@ fn ransac_recovers_the_pose_up_to_90_percent_outliers() {
     }
 }
 
-/// The least-squares rigid transform of `pairs` (Kabsch), in f64.
-fn kabsch(source: &PointCloud, target: &PointCloud, pairs: &[[u32; 2]]) -> Isometry3<f64> {
-    let point = |cloud: &PointCloud, index: u32| {
-        let xyz = cloud.positions().as_slice().unwrap();
-        let at = index as usize * 3;
-        Vector3::new(xyz[at], xyz[at + 1], xyz[at + 2]).cast::<f64>()
+/// The least-squares rigid transform of the correspondences `c` (Kabsch), in f64.
+fn kabsch(s: &PointCloud, t: &PointCloud, c: &[[u32; 2]]) -> Isometry3<f64> {
+    let point = |cloud: &PointCloud, i: u32| {
+        let p = cloud.positions().as_slice().unwrap();
+        let i = i as usize * 3;
+        Vector3::new(p[i], p[i + 1], p[i + 2]).cast::<f64>()
     };
-    let (from, to): (Vec<_>, Vec<_>) = pairs
+    let (p, q): (Vec<_>, Vec<_>) = c.iter().map(|&[i, j]| (point(s, i), point(t, j))).unzip();
+    let w = f64::from(u32::try_from(c.len()).unwrap());
+    let (mp, mq) = (
+        p.iter().sum::<Vector3<f64>>() / w,
+        q.iter().sum::<Vector3<f64>>() / w,
+    );
+    let h: Matrix3<f64> = p
         .iter()
-        .map(|&[i, j]| (point(source, i), point(target, j)))
-        .unzip();
-    let count = f64::from(u32::try_from(pairs.len()).unwrap());
-    let mean_from = from.iter().sum::<Vector3<f64>>() / count;
-    let mean_to = to.iter().sum::<Vector3<f64>>() / count;
-    let cross: Matrix3<f64> = from
-        .iter()
-        .zip(&to)
-        .map(|(a, b)| (b - mean_to) * (a - mean_from).transpose())
+        .zip(&q)
+        .map(|(p, q)| (q - mq) * (p - mp).transpose())
         .sum();
-    let svd = cross.svd(true, true);
+    let svd = h.svd(true, true);
     let (u, v_t) = (svd.u.unwrap(), svd.v_t.unwrap());
     let mut flip = Matrix3::identity();
     if (u * v_t).determinant() < 0.0 {
         let k = svd.singular_values.imin();
         flip[(k, k)] = -1.0;
     }
-    let rotation = UnitQuaternion::from_matrix(&(u * flip * v_t));
-    Isometry3::from_parts(Translation3::from(mean_to - rotation * mean_from), rotation)
+    let r = UnitQuaternion::from_matrix(&(u * flip * v_t));
+    Isometry3::from_parts(Translation3::from(mq - r * mp), r)
 }
 
 #[test]
 fn ransac_refits_the_winner_on_all_its_inliers() {
     for (inliers, seed) in [(200, 2), (40, 3)] {
-        let (source, target, corr) = problem(400, 400, inliers, seed);
-        let result = ransac(&source, &target, &corr, &ransac_settings()).unwrap();
-        assert_eq!(result.inliers, first(inliers));
-        let expected = kabsch(&source, &target, &corr[..inliers]);
-        let delta = expected.inverse() * result.pose;
+        let (s, t, c) = problem(400, 400, inliers, seed);
+        let r = ransac(&s, &t, &c, &ransac_settings()).unwrap();
+        assert_eq!(r.inliers, first(inliers));
+        let expected = kabsch(&s, &t, &c[..inliers]);
+        let d = expected.inverse() * r.pose;
         assert!(
-            delta.rotation.angle() < 1e-9 && delta.translation.vector.norm() < 1e-9,
-            "{inliers}: {delta:?}"
+            d.rotation.angle() < 1e-9 && d.translation.vector.norm() < 1e-9,
+            "{inliers}: {d:?}"
         );
     }
 }
