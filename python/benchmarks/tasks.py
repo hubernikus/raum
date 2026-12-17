@@ -5,6 +5,7 @@ own types during setup, so only the operation itself is timed.
 """
 
 import functools
+import random
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,15 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmarks.data import Data, voxel_centroids, voxel_means
-from benchmarks.harness import Solve, Timed, Unavailable, need, registration, task
+from benchmarks.data import (
+    Data,
+    inlier_f1,
+    primitive_errors,
+    primitive_scene,
+    voxel_centroids,
+    voxel_means,
+)
+from benchmarks.harness import Solve, Task, Timed, Unavailable, need, registration, task
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
@@ -1233,3 +1241,93 @@ def _supervoxel_raum(d: Data, _threads: int) -> Timed:
     cloud = raum.PointCloud(d.points)
     seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
     return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
+
+
+# Primitive fitting. Every library gets the same synthetic primitive with ground truth (the
+# dataset only sets the number of points, see data.primitive_scene), the same inlier distance
+# and at most SAC_ITERATIONS hypotheses; normals for raum are estimated in setup.
+SAC_DISTANCE_M = 0.01
+SAC_ITERATIONS = 1000
+
+
+def sac_task(kind: str) -> Task:
+    """Register fitting the primitive `kind`; each library returns (params, inliers)."""
+
+    def scene(d: Data) -> Any:  # noqa: ANN401 -- data.Scene
+        return _scene(kind, len(d.points))
+
+    def metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- (params, inliers)
+        params, inliers = result
+        s = scene(d)
+        return primitive_errors(s, params) | {"f1": inlier_f1(s, inliers)}
+
+    t = task(f"sac_{kind}", metrics=metrics)
+
+    @t.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        cloud = raum.PointCloud(scene(d).points)
+        if kind not in {"plane", "sphere"}:
+            cloud.estimate_normals(knn=KNN_FEATURES)
+        return Timed(
+            lambda: raum.segment.fit_primitive(
+                cloud, kind, SAC_DISTANCE_M, max_iterations=SAC_ITERATIONS
+            )
+        )
+
+    return t
+
+
+@functools.cache
+def _scene(kind: str, n: int) -> Any:  # noqa: ANN401 -- data.Scene
+    return primitive_scene(kind, n)
+
+
+def pyransac3d_params(kind: str, result: Any) -> NDArray[np.float64]:  # noqa: ANN401 -- untyped
+    """Convert a pyransac3d result to raum.segment's parameter layout."""
+    if kind == "plane":
+        eq = np.asarray(result[0], dtype=np.float64)
+        return eq / np.linalg.norm(eq[:3])
+    if kind == "sphere":
+        return np.append(np.asarray(result[0], dtype=np.float64), result[1])
+    return np.concatenate([result[0], result[1], [result[2]]]).astype(np.float64)
+
+
+sac_plane, sac_sphere, sac_cylinder = (sac_task(k) for k in ("plane", "sphere", "cylinder"))
+sac_task("cone")
+sac_task("torus")
+
+
+@sac_plane.impl("open3d")
+def _sac_plane_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    o3d.utility.random.seed(0)
+    cloud = o3d_cloud(_scene("plane", len(d.points)).points)
+
+    def run() -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+        model, inliers = cloud.segment_plane(SAC_DISTANCE_M, 3, SAC_ITERATIONS)
+        return np.asarray(model), np.asarray(inliers)
+
+    return Timed(run)
+
+
+def _pyransac3d(t: Task, kind: str, shape: str) -> None:
+    """Register pyransac3d's `shape` (pure Python and numpy, one thread) on `kind`."""
+
+    @t.impl("pyransac3d")
+    def _(d: Data, _threads: int) -> Timed:
+        pyrsc = need("pyransac3d")
+        # pyransac3d samples with the random module.
+        random.seed(0)
+        pts = _scene(kind, len(d.points)).points.astype(np.float64)
+
+        def run() -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+            result = getattr(pyrsc, shape)().fit(pts, SAC_DISTANCE_M, SAC_ITERATIONS)
+            return pyransac3d_params(kind, result), np.asarray(result[-1])
+
+        return Timed(run)
+
+
+_pyransac3d(sac_plane, "plane", "Plane")
+_pyransac3d(sac_sphere, "sphere", "Sphere")
+_pyransac3d(sac_cylinder, "cylinder", "Cylinder")

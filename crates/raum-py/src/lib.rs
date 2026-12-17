@@ -10,6 +10,7 @@ mod features;
 mod octree;
 mod region;
 mod registration;
+mod sac;
 mod supervoxel;
 
 use std::path::PathBuf;
@@ -739,6 +740,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cluster::register(m)?;
     features::register(m)?;
     region::register(m)?;
+    sac::register(m)?;
     supervoxel::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)

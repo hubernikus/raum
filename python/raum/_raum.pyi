@@ -389,6 +389,32 @@ def region_growing(
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
 
+# RANSAC primitive fitting, exposed as raum.segment; float64 parameters, int64 inlier indices.
+type _Primitive = Literal["plane", "sphere", "cylinder", "cone", "torus"]
+
+def fit_primitive(
+    cloud: PointCloud,
+    primitive: _Primitive,
+    distance_threshold: float,
+    *,
+    max_iterations: int = 1000,
+    probability: float = 0.99999999,
+    seed: int = 0,
+    max_normal_angle_deg: float | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...
+def extract_primitives(
+    cloud: PointCloud,
+    primitives: Sequence[_Primitive],
+    distance_threshold: float,
+    *,
+    min_inliers: int,
+    max_models: int | None = None,
+    max_iterations: int = 1000,
+    probability: float = 0.99999999,
+    seed: int = 0,
+    max_normal_angle_deg: float | None = None,
+) -> list[tuple[_Primitive, NDArray[np.float64], NDArray[np.int64]]]: ...
+
 # Supervoxels, exposed as raum.segment.
 class SupervoxelGraph:
     def __len__(self) -> int: ...
