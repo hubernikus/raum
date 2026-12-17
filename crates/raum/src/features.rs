@@ -195,7 +195,7 @@ fn covariance_attribute(
 
 /// The normal and curvature of a point from the eigendecomposition of its neighbourhood
 /// covariance (`None` when invalid).
-fn normal(eig: Option<&SymmetricEigen<f64, U3>>) -> ([f32; 3], f32) {
+pub(crate) fn normal(eig: Option<&SymmetricEigen<f64, U3>>) -> ([f32; 3], f32) {
     let Some(eig) = eig else {
         return ([0.0; 3], f32::NAN);
     };
@@ -380,15 +380,23 @@ fn per_point<T: Default + Send>(
 /// The covariance of the points `nb` around their mean in f64, `None` for fewer than 3
 /// points or no spread.
 fn covariance(points: &[[f32; 3]], nb: &[Neighbor]) -> Option<Matrix3<f64>> {
-    if nb.len() < 3 {
+    covariance_of(points, nb.iter().map(|n| n.index as usize))
+}
+
+/// The covariance of the points `idx` (repeats count repeatedly) around their mean in f64,
+/// `None` for fewer than 3 points or no spread.
+pub(crate) fn covariance_of(
+    points: &[[f32; 3]],
+    idx: impl ExactSizeIterator<Item = usize> + Clone,
+) -> Option<Matrix3<f64>> {
+    if idx.len() < 3 {
         return None;
     }
-    let p = |n: &Neighbor| Vector3::from(points[n.index as usize]).cast::<f64>();
-    // Neighbour indices are u32, so their count is exact in f64.
-    let n = f64::from(u32::try_from(nb.len()).ok()?);
-    let mean = nb.iter().map(p).sum::<Vector3<f64>>() / n;
-    let cov = nb
-        .iter()
+    let p = |i: usize| Vector3::from(points[i]).cast::<f64>();
+    // Counts are below u32::MAX here, so they are exact in f64.
+    let n = f64::from(u32::try_from(idx.len()).ok()?);
+    let mean = idx.clone().map(p).sum::<Vector3<f64>>() / n;
+    let cov = idx
         .map(|i| {
             let d = p(i) - mean;
             d * d.transpose()
