@@ -245,30 +245,107 @@ fn settings(
     })
 }
 
+/// A target cloud with the search structure of each of its clouds (k-d tree, color gradients
+/// or voxel map) built once, for registering many sources to it with `icp` or `icp_batch`, as
+/// `small_gicp`'s prebuilt `KdTree` and `GaussianVoxelMap`. Copies `target`. Settings that
+/// need the same structure share it: one serves `point_to_point`, `point_to_plane`, `gicp`
+/// and `symmetric`; `colored` needs the same `max_correspondence_distance`, `vgicp` and
+/// `normal_distributions` the same method, `voxel_size` and `voxel_neighbors`; `icp` raises
+/// `ValueError` for others. Builds without the GIL.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct IcpTarget(registration::IcpTarget);
+
+#[pymethods]
+impl IcpTarget {
+    #[new]
+    #[pyo3(signature = (
+        target, *, method = "point_to_point", max_correspondence_distance = Num(1.0),
+        voxel_size = Num(1.0), voxel_neighbors = Num(1)
+    ))]
+    fn new(
+        py: Python<'_>,
+        target: &PointCloud,
+        method: &str,
+        max_correspondence_distance: Num<f64>,
+        voxel_size: Num<f64>,
+        voxel_neighbors: Num<i64>,
+    ) -> PyResult<Self> {
+        let s = settings(
+            method,
+            max_correspondence_distance,
+            Num(0),
+            "gauss_newton",
+            None,
+            Num(1.0),
+            Num(0.0),
+            Num(0.0),
+            Num(0.0),
+            Num(0.0),
+            voxel_size,
+            voxel_neighbors,
+            Num(0.968),
+            Num(0.0),
+        )?;
+        let target = &target.0;
+        py.detach(|| registration::IcpTarget::new(target, &s))
+            .map(Self)
+            .map_err(|e| py_err(&e))
+    }
+}
+
+/// The target argument of `icp` and `icp_batch`.
+#[derive(FromPyObject)]
+enum Target<'py> {
+    #[pyo3(annotation = "PointCloud")]
+    Cloud(PyRef<'py, PointCloud>),
+    #[pyo3(annotation = "IcpTarget")]
+    Prepared(PyRef<'py, IcpTarget>),
+}
+
+impl Target<'_> {
+    fn cloud(&self) -> &raum::PointCloud {
+        match self {
+            Self::Cloud(c) => &c.0,
+            Self::Prepared(t) => t.0.cloud(),
+        }
+    }
+}
+
 fn run(
     py: Python<'_>,
     source: &PointCloud,
-    target: &PointCloud,
+    target: Target<'_>,
     init: &[Transform],
     settings: &Settings,
 ) -> PyResult<Vec<Registration>> {
-    let (source, target) = (&source.0, &target.0);
-    py.detach(|| registration::icp(source, target, init, settings))
-        .map_err(|e| py_err(&e))
+    let source = &source.0;
+    match target {
+        Target::Cloud(t) => {
+            let t = &t.0;
+            py.detach(|| registration::icp(source, t, init, settings))
+        }
+        Target::Prepared(t) => {
+            let t = &t.0;
+            py.detach(|| registration::icp_to(source, t, init, settings))
+        }
+    }
+    .map_err(|e| py_err(&e))
 }
 
-fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
-    if cloud.0.batch_size() != 1 {
+fn single(cloud: &raum::PointCloud, name: &str) -> PyResult<()> {
+    if cloud.batch_size() != 1 {
         return Err(PyValueError::new_err(format!(
             "{name} is a batch of {} clouds; use icp_batch",
-            cloud.0.batch_size()
+            cloud.batch_size()
         )));
     }
     Ok(())
 }
 
 /// Registers `source` to `target`: the result's `transformation` maps the source onto the
-/// target, starting from the `[4, 4]` `init` (identity by default).
+/// target, starting from the `[4, 4]` `init` (identity by default). `target` is a cloud or an
+/// `IcpTarget` prepared from one, which skips rebuilding its search structure.
 ///
 /// `method` is `point_to_point`, `point_to_plane` (needs target normals), `gicp` or `vgicp`
 /// (need covariances of both clouds, e.g. from `preprocess_points` or
@@ -306,7 +383,7 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 fn icp(
     py: Python<'_>,
     source: &PointCloud,
-    target: &PointCloud,
+    target: Target<'_>,
     max_correspondence_distance: Num<f64>,
     method: &str,
     init: Option<&Bound<'_, PyAny>>,
@@ -323,8 +400,8 @@ fn icp(
     lambda_geometric: Num<f64>,
     degeneracy_threshold: Num<f64>,
 ) -> PyResult<RegistrationResult> {
-    single(source, "source")?;
-    single(target, "target")?;
+    single(&source.0, "source")?;
+    single(target.cloud(), "target")?;
     let s = settings(
         method,
         max_correspondence_distance,
@@ -365,7 +442,7 @@ fn icp(
 fn icp_batch(
     py: Python<'_>,
     source: &PointCloud,
-    target: &PointCloud,
+    target: Target<'_>,
     max_correspondence_distance: Num<f64>,
     method: &str,
     init: Option<&Bound<'_, PyAny>>,
@@ -418,8 +495,8 @@ fn evaluate_registration(
     transformation: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(f64, f64)> {
     let max_dist = f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
-    single(source, "source")?;
-    single(target, "target")?;
+    single(&source.0, "source")?;
+    single(&target.0, "target")?;
     let tf = transforms(transformation, false)?;
     let (source, target) = (&source.0, &target.0);
     let e = py
@@ -457,6 +534,7 @@ fn preprocess_points(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RegistrationResult>()?;
+    m.add_class::<IcpTarget>()?;
     m.add_function(wrap_pyfunction!(icp, m)?)?;
     m.add_function(wrap_pyfunction!(icp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_registration, m)?)?;

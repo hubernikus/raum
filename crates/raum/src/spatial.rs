@@ -797,11 +797,14 @@ impl Hasher for VoxelHasher {
 fn voxel_key(p: [f32; 3], voxel_size: f32) -> Option<[i32; 3]> {
     let mut key = [0; 3];
     for d in 0..3 {
-        let v = (f64::from(p[d]) / f64::from(voxel_size)).floor();
-        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v) {
+        let v = f64::from(p[d]) / f64::from(voxel_size);
+        // `floor(v)` within i32, NaN outside.
+        if !(f64::from(i32::MIN)..f64::from(i32::MAX) + 1.0).contains(&v) {
             return None;
         }
-        key[d] = v as i32;
+        // `f64::floor` is a libm call without SSE4.1; truncation then a step down is exact.
+        let t = v as i32;
+        key[d] = if f64::from(t) > v { t - 1 } else { t };
     }
     Some(key)
 }
@@ -971,5 +974,32 @@ mod tests {
         let h = VoxelHash::new(&[[-1.0e9, 0.0, 0.0]], 0.5).unwrap();
         assert_eq!(h.voxel_of([-1.0e9, 0.0, 0.0]), Some([-2_000_000_000, 0, 0]));
         assert!(VoxelHash::new(&[], 1.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn voxel_keys_are_the_floor_within_i32() {
+        let two31 = 2.0_f32.powi(31);
+        let edge = two31 - 128.0; // the largest f32 below 2^31
+        let cases = [
+            (-0.5, 1.0, Some(-1)),
+            (-0.0, 1.0, Some(0)),
+            (-1e-30, 1.0, Some(-1)),
+            (2.5, 0.5, Some(5)),
+            (-2.5, 0.5, Some(-5)),
+            (edge, 1.0, Some(2_147_483_520)),
+            (two31, 1.0, None),
+            (edge, 0.5, None),
+            (-two31, 1.0, Some(i32::MIN)),
+            (-two31 - 256.0, 1.0, None),
+            (f32::NAN, 1.0, None),
+            (f32::NEG_INFINITY, 1.0, None),
+        ];
+        for (v, size, want) in cases {
+            assert_eq!(
+                voxel_key([v, 0.0, 0.0], size).map(|k| k[0]),
+                want,
+                "{v} {size}"
+            );
+        }
     }
 }

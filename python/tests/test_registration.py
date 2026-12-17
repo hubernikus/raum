@@ -4,7 +4,13 @@ import numpy as np
 import pytest
 
 import raum
-from raum.registration import evaluate_registration, icp, icp_batch, preprocess_points
+from raum.registration import (
+    IcpTarget,
+    evaluate_registration,
+    icp,
+    icp_batch,
+    preprocess_points,
+)
 
 ANGLE = np.deg2rad(5.0)
 RMSE_TOL = 1e-4
@@ -170,3 +176,80 @@ def test_preprocess_points() -> None:
     np.testing.assert_array_equal(a.positions, b.positions)
     assert a.normals is not None
     assert a.covariances is not None
+
+
+def test_prepared_target_gives_the_results_of_its_cloud(
+    pair: tuple[raum.PointCloud, raum.PointCloud],
+) -> None:
+    """An IcpTarget gives icp's exact results; one k-d tree serves every point method."""
+    src, tgt = pair
+    tree = IcpTarget(tgt)
+    voxels = IcpTarget(tgt, method="vgicp", voxel_size=0.15, voxel_neighbors=7)
+    ndt = IcpTarget(tgt, method="normal_distributions", voxel_size=0.3, voxel_neighbors=7)
+    cases = [
+        (tree, {"method": "point_to_point"}),
+        (tree, {"method": "point_to_plane"}),
+        (tree, {"method": "gicp", "optimizer": "levenberg_marquardt"}),
+        (tree, {"method": "symmetric"}),
+        (voxels, {"method": "vgicp", "voxel_size": 0.15, "voxel_neighbors": 7}),
+        (ndt, {"method": "normal_distributions", "voxel_size": 0.3, "voxel_neighbors": 7}),
+    ]
+    for prepared, kwargs in cases:
+        want = icp(src, tgt, max_correspondence_distance=0.5, **kwargs)  # ty: ignore[invalid-argument-type]
+        got = icp(src, prepared, max_correspondence_distance=0.5, **kwargs)  # ty: ignore[invalid-argument-type]
+        np.testing.assert_array_equal(got.transformation, want.transformation)
+        assert (got.iterations, got.num_inliers, got.error) == (
+            want.iterations,
+            want.num_inliers,
+            want.error,
+        )
+    # The target is copied: moving the cloud afterwards changes nothing.
+    want = icp(src, tree, max_correspondence_distance=0.5).transformation
+    moved = raum.PointCloud(tgt.positions + 1.0)
+    np.testing.assert_array_equal(
+        icp(src, IcpTarget(tgt), max_correspondence_distance=0.5).transformation, want
+    )
+    assert not np.array_equal(icp(src, moved, max_correspondence_distance=0.5).transformation, want)
+
+
+def test_prepared_target_batches(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None:
+    """icp_batch takes a prepared batch; icp refuses it."""
+    src, tgt = pair
+    srcs = raum.PointCloud.from_clouds([src, src])
+    tgts = raum.PointCloud.from_clouds([tgt, tgt])
+    init = np.stack([np.eye(4), TRUTH])
+    want = icp_batch(srcs, tgts, max_correspondence_distance=0.5, method="gicp", init=init)
+    got = icp_batch(
+        srcs, IcpTarget(tgts), max_correspondence_distance=0.5, method="gicp", init=init
+    )
+    for g, w in zip(got, want, strict=True):
+        np.testing.assert_array_equal(g.transformation, w.transformation)
+    with pytest.raises(ValueError, match="icp_batch"):
+        icp(src, IcpTarget(tgts), max_correspondence_distance=0.5)
+
+
+def test_prepared_target_bad_input_raises(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None:
+    """Mismatched settings and bad arguments raise the binding errors."""
+    src, tgt = pair
+    voxels = IcpTarget(tgt, method="vgicp", voxel_size=0.15)
+    for kwargs in [
+        {"method": "vgicp", "voxel_size": 0.2},
+        {"method": "vgicp", "voxel_size": 0.15, "voxel_neighbors": 7},
+        {"method": "point_to_point"},
+    ]:
+        with pytest.raises(ValueError, match="prepared"):
+            icp(src, voxels, max_correspondence_distance=0.5, **kwargs)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="normals"):
+        IcpTarget(raum.PointCloud(bumpy(100, 1)), method="point_to_plane")
+    with pytest.raises(ValueError, match="unknown method"):
+        IcpTarget(tgt, method="ndt")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="voxel_neighbors"):
+        IcpTarget(tgt, method="vgicp", voxel_neighbors=-1)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="voxel_size overflows float32"):
+        IcpTarget(tgt, method="vgicp", voxel_size=1e39)
+    with pytest.raises(ValueError, match="voxel"):
+        IcpTarget(tgt, method="vgicp", voxel_size=-1.0)
+    with pytest.raises(TypeError, match="bool"):
+        IcpTarget(tgt, voxel_size=True)
+    with pytest.raises(TypeError):
+        icp(src, tgt.positions, max_correspondence_distance=0.5)  # ty: ignore[invalid-argument-type]

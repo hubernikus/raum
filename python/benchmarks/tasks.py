@@ -419,7 +419,7 @@ def colors(d: Data) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
 def raum_solver(method: str, **options: Any) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
     """Make a setup running raum's `method` registration with its default criteria.
 
-    raum takes no prebuilt tree or voxel map, so the timed call builds them, as Open3D's does.
+    The tree or voxel map of the target is built in setup, as small_gicp's.
     """
 
     def setup(d: Data, _threads: int) -> Solve:
@@ -431,11 +431,18 @@ def raum_solver(method: str, **options: Any) -> Any:  # noqa: ANN401 -- returns 
         for c in (src, tgt):
             c.estimate_normals(knn=KNN_FEATURES)
             c.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=GICP_EPSILON)
+        prepared = raum.registration.IcpTarget(
+            tgt,
+            method=method,
+            max_correspondence_distance=corr,
+            voxel_size=corr,
+            voxel_neighbors=options.get("voxel_neighbors", 1),
+        )
 
         def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
             r = raum.registration.icp(
                 src,
-                tgt,
+                prepared,
                 max_correspondence_distance=corr,
                 method=method,
                 init=init,

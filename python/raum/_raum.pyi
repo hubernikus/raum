@@ -124,9 +124,21 @@ type _Method = Literal[
 type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
 type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]
 
+@final
+class IcpTarget:
+    def __init__(
+        self,
+        target: PointCloud,
+        *,
+        method: _Method = "point_to_point",
+        max_correspondence_distance: float = 1.0,
+        voxel_size: float = 1.0,
+        voxel_neighbors: Literal[1, 7, 27] = 1,
+    ) -> None: ...
+
 def icp(
     source: PointCloud,
-    target: PointCloud,
+    target: PointCloud | IcpTarget,
     *,
     max_correspondence_distance: float,
     method: _Method = "point_to_point",
@@ -146,7 +158,7 @@ def icp(
 ) -> RegistrationResult: ...
 def icp_batch(
     source: PointCloud,
-    target: PointCloud,
+    target: PointCloud | IcpTarget,
     *,
     max_correspondence_distance: float,
     method: _Method = "point_to_point",
