@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmarks.data import Data, rotation, voxel_centroids
+from benchmarks.data import Data, rotation, voxel_centroids, voxel_means
 from benchmarks.harness import (
     INIT_ROT_DEG,
     INIT_TRANS,
@@ -20,6 +20,7 @@ from benchmarks.harness import (
     SUCCESS_TRANS,
     Solve,
     Timed,
+    Unavailable,
     need,
     registration,
     task,
@@ -326,6 +327,76 @@ io_tasks("ply")
 io_tasks("pcd")
 
 
+def las_tasks(ext: str) -> None:
+    """Register reading and writing a cloud of positions as `ext` (LAS or LAZ), against laspy.
+
+    Both libraries read the same file, written by raum. Each writes positions only; raum
+    chooses a power-of-two scale per axis, laspy gets 0.1 mm.
+    """
+    read, write = task(f"{ext}_read"), task(f"{ext}_write")
+
+    def source(d: Data) -> Path:
+        raum = raum_module()
+        path = scratch() / f"source.{ext}"
+        raum.io.write(path, raum.PointCloud(d.points))
+        return path
+
+    @read.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        path, raum = source(d), raum_module()
+        return Timed(lambda: raum.io.read(path))
+
+    @read.impl("laspy")
+    def _(d: Data, _threads: int) -> Timed:
+        path, laspy = source(d), need("laspy")
+        return Timed(lambda: laspy.read(path))
+
+    @write.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        cloud, path = raum.PointCloud(d.points), scratch() / f"cloud.{ext}"
+        return Timed(lambda: raum.io.write(path, cloud))
+
+    @write.impl("laspy")
+    def _(d: Data, _threads: int) -> Timed:
+        laspy = need("laspy")
+        header = laspy.LasHeader(point_format=0, version="1.4")
+        header.offsets = np.zeros(3)
+        header.scales = np.full(3, 1e-4)
+        las = laspy.LasData(header)
+        las.xyz = d.points.astype(np.float64)
+        path = scratch() / f"laspy.{ext}"
+        return Timed(lambda: las.write(path))
+
+
+las_tasks("las")
+las_tasks("laz")
+e57_read = task("e57_read")
+
+
+def e57_source(d: Data) -> Path:
+    """Write the positions as one E57 scan with pye57, as raum does not write E57."""
+    path = scratch() / "source.e57"
+    path.unlink(missing_ok=True)
+    e57 = need("pye57").E57(str(path), mode="w")
+    p = d.points.astype(np.float64)
+    e57.write_scan_raw({"cartesianX": p[:, 0], "cartesianY": p[:, 1], "cartesianZ": p[:, 2]})
+    e57.close()
+    return path
+
+
+@e57_read.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    path, raum = e57_source(d), raum_module()
+    return Timed(lambda: raum.io.read(path))
+
+
+@e57_read.impl("pye57")
+def _(d: Data, _threads: int) -> Timed:
+    path, pye57 = e57_source(d), need("pye57")
+    return Timed(lambda: pye57.E57(str(path)).read_scan(0, ignore_missing_fields=True))
+
+
 # Registration. Every library gets the same voxel centroids of the pair (setup) and runs only
 # the alignment from each initial guess (timed); trees, normals and covariances are built in
 # setup, as the feature tasks time them. Convergence criteria are each library's defaults.
@@ -416,7 +487,17 @@ def open3d_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
     return setup
 
 
-def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+def colors(d: Data) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Return the source and target voxel means of the colors, as `downsampled` the points."""
+    if d.colors is None or d.target_colors is None or d.target is None:
+        msg = f"{d.name} has no colors"
+        raise Unavailable(msg)
+    return voxel_means(d.points, d.colors, d.voxel_m), voxel_means(
+        d.target, d.target_colors, d.voxel_m
+    )
+
+
+def raum_solver(method: str, **options: Any) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
     """Make a setup running raum's `method` registration with its default criteria.
 
     raum takes no prebuilt tree or voxel map, so the timed call builds them, as Open3D's does.
@@ -426,6 +507,8 @@ def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
         raum = raum_module()
         source, target, corr = downsampled(d)
         src, tgt = raum.PointCloud(source), raum.PointCloud(target)
+        if method == "colored":
+            src.colors, tgt.colors = colors(d)
         for c in (src, tgt):
             c.estimate_normals(knn=KNN_FEATURES)
             c.estimate_covariances(knn=KNN_FEATURES, plane_epsilon=GICP_EPSILON)
@@ -439,6 +522,7 @@ def raum_solver(method: str) -> Any:  # noqa: ANN401 -- returns a decorated-setu
                 init=init,
                 max_iterations=MAX_ITERATIONS,
                 voxel_size=corr,
+                **options,
             )
             return r.transformation
 
@@ -464,6 +548,58 @@ vgicp.solver("raum")(raum_solver("vgicp"))
 vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
 
 
+def open3d_variant_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decorated-setup factory
+    """Make a setup running Open3D's symmetric, colored ICP or NDT with its defaults.
+
+    Normals of both clouds are built in setup from `KNN_FEATURES` neighbors; NDT gets a voxel
+    side of the correspondence distance, as raum.
+    """
+
+    def setup(d: Data, _threads: int) -> Solve:
+        o3d = need("open3d")
+        reg = o3d.pipelines.registration
+        source, target, corr = downsampled(d)
+        src, tgt = o3d_cloud(source.astype(np.float32)), o3d_cloud(target.astype(np.float32))
+        if kind == "colored":
+            for c, rgb in zip((src, tgt), colors(d), strict=True):
+                c.colors = o3d.utility.Vector3dVector(rgb.astype(np.float64))
+        param = o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES)
+        for c in (src, tgt):
+            c.estimate_normals(param)
+        criteria = reg.ICPConvergenceCriteria(max_iteration=MAX_ITERATIONS)
+        option = reg.NormalDistributionsTransformOption(
+            voxel_size=corr, max_iteration=MAX_ITERATIONS
+        )
+
+        def solve(init: NDArray[np.float64]) -> NDArray[np.float64]:
+            if kind == "symmetric":
+                r = reg.registration_symmetric_icp(src, tgt, corr, init, criteria=criteria)
+            elif kind == "colored":
+                est = reg.TransformationEstimationForColoredICP()
+                r = reg.registration_colored_icp(src, tgt, corr, init, est, criteria)
+            else:
+                r = reg.registration_ndt(src, tgt, option, init)
+            return np.asarray(r.transformation)
+
+        return solve
+
+    return setup
+
+
+# Symmetric, colored ICP and NDT; Open3D is the only reference of each. NDT searches the 7
+# voxels around the point, Open3D's default; raum's NDT gets the Cauchy kernel its docs advise,
+# Open3D's has its Mahalanobis gate built in.
+icp_symmetric = registration("icp_symmetric")
+icp_symmetric.solver("raum")(raum_solver("symmetric"))
+icp_symmetric.solver("open3d")(open3d_variant_solver("symmetric"))
+icp_colored = registration("icp_colored")
+icp_colored.solver("raum")(raum_solver("colored"))
+icp_colored.solver("open3d")(open3d_variant_solver("colored"))
+ndt = registration("ndt")
+ndt.solver("raum")(
+    raum_solver("normal_distributions", voxel_neighbors=7, kernel="cauchy", kernel_scale=2.0)
+)
+ndt.solver("open3d")(open3d_variant_solver("ndt"))
 # FPFH. Every library gets the same voxel centroids and, for FPFH, the same normals (setup);
 # the radii follow KISS-Matcher: normals within 3 voxels, histograms within 5.
 FPFH_MAX_NN = 100
@@ -565,6 +701,91 @@ def _matching_kiss(d: Data, _threads: int) -> Timed:
         ks, kt = (np.asarray(k, np.float32) for k in matcher.get_keypoints_from_faster_pfh())
         corr = np.asarray(matcher.get_initial_correspondences(), np.int64).reshape(-1, 2)
         return ks[corr[:, 0]], kt[corr[:, 1]]
+
+    return Timed(run)
+
+
+# Keypoints and SHOT on voxel centroids. ISS gets explicit radii (6 and 4 voxels, Open3D's
+# factors of the resolution), so both libraries search the same balls.
+ISS_SALIENT_VOXELS = 6.0
+ISS_NON_MAX_VOXELS = 4.0
+HARRIS_RADIUS_VOXELS = 4.0
+HARRIS_THRESHOLD = 1e-4
+SHOT_RADIUS_VOXELS = 10.0
+
+
+def keypoint_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's keypoints
+    """Count the keypoints."""
+    return {"keypoints": float(len(np.asarray(result)))}
+
+
+iss = task("iss_keypoints", metrics=keypoint_metrics)
+
+
+@iss.impl("raum")
+def _iss_raum(d: Data, _threads: int) -> Timed:
+    features = raum_module().features
+    cloud = raum_module().PointCloud(voxel_centroids(d.points, d.voxel_m))
+    radii = {
+        "salient_radius": ISS_SALIENT_VOXELS * d.voxel_m,
+        "non_max_radius": ISS_NON_MAX_VOXELS * d.voxel_m,
+    }
+    return Timed(lambda: features.compute_iss_keypoints(cloud, **radii))
+
+
+@iss.impl("open3d")
+def _iss_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    pc = o3d_cloud(voxel_centroids(d.points, d.voxel_m))
+    salient, non_max = ISS_SALIENT_VOXELS * d.voxel_m, ISS_NON_MAX_VOXELS * d.voxel_m
+    return Timed(
+        lambda: np.asarray(o3d.geometry.keypoint.compute_iss_keypoints(pc, salient, non_max).points)
+    )
+
+
+# PCL's HarrisKeypoint3D has no Python package; raum alone, on normals built in setup.
+harris = task("harris_keypoints", metrics=keypoint_metrics)
+
+
+@harris.impl("raum")
+def _harris_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(voxel_centroids(d.points, d.voxel_m))
+    cloud.estimate_normals(knn=KNN_FEATURES)
+    return Timed(
+        lambda: raum.features.compute_harris_keypoints(
+            cloud, radius=HARRIS_RADIUS_VOXELS * d.voxel_m, threshold=HARRIS_THRESHOLD
+        )
+    )
+
+
+# ISS keypoints and their SHOT signatures on both clouds, then mutual matching. PCL's SHOT has no
+# Python package; raum alone, scored against the ground truth as feature_matching.
+shot_matching = task("shot_matching", pair=True, metrics=matching_metrics)
+
+
+@shot_matching.impl("raum")
+def _shot_matching_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    source, target, voxel, _ = matching_input(d)
+    clouds = [raum.PointCloud(p) for p in (source, target)]
+    for c in clouds:
+        c.estimate_normals(knn=KNN_FEATURES)
+    radii = {
+        "salient_radius": ISS_SALIENT_VOXELS * voxel,
+        "non_max_radius": ISS_NON_MAX_VOXELS * voxel,
+    }
+
+    def describe(c: Any) -> tuple[NDArray[np.int64], NDArray[np.float32]]:  # noqa: ANN401 -- a raum cloud
+        k = raum.features.compute_iss_keypoints(c, **radii)
+        f = raum.features.compute_shot_feature(c, radius=SHOT_RADIUS_VOXELS * voxel, indices=k)
+        valid = np.isfinite(f).all(axis=1)
+        return k[valid], f[valid]
+
+    def run() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        (si, sf), (ti, tf) = (describe(c) for c in clouds)
+        pairs = raum.features.match_features(sf, tf)
+        return source[si[pairs[:, 0]]], target[ti[pairs[:, 1]]]
 
     return Timed(run)
 

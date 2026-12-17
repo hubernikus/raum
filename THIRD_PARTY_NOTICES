@@ -39,7 +39,7 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 Open3D 0.20.0, https://github.com/isl-org/Open3D
 License: MIT
-Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs, crates/raum/src/pipelines.rs
+Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs, crates/raum/src/features/keypoints.rs, crates/raum/src/pipelines.rs
 
 The MIT License (MIT)
 
@@ -96,7 +96,7 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 PCL 1.14.1, https://github.com/PointCloudLibrary/pcl
 License: BSD-3-Clause
-Files: crates/raum/src/segment/region.rs
+Files: crates/raum/src/segment/region.rs, crates/raum/src/features/keypoints.rs, crates/raum/src/features/shot.rs
 
 region_growing.hpp names its author: Sergey Ushakov.
 

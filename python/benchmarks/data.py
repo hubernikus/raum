@@ -32,6 +32,7 @@ class Data:
     A sequence concatenates its scans in `points`, scan `i` at `offsets[i]:offsets[i + 1]` in
     its own frame, and `poses[i]` is the 4x4 ground truth mapping it into the world.
     `voxel_m` is the dataset's downsampling resolution, used by the filter and registration tasks.
+    `colors` and `target_colors` are `[N, 3]` colors in [0, 1] of a colored pair, else None.
     """
 
     name: str
@@ -39,6 +40,8 @@ class Data:
     voxel_m: float
     target: NDArray[np.float32] | None = None
     t_target_source: NDArray[np.float64] | None = None
+    colors: NDArray[np.float32] | None = None
+    target_colors: NDArray[np.float32] | None = None
     offsets: NDArray[np.int64] | None = None
     poses: NDArray[np.float64] | None = None
 
@@ -81,12 +84,28 @@ def transform(t: NDArray[np.float64], points: NDArray[np.float32]) -> NDArray[np
 
 def voxel_centroids(points: NDArray[np.float32], voxel_m: float) -> NDArray[np.float32]:
     """Return the centroid of each occupied voxel, the same input for every library."""
+    return voxel_means(points, points, voxel_m)
+
+
+def voxel_means(
+    points: NDArray[np.float32], values: NDArray[np.float32], voxel_m: float
+) -> NDArray[np.float32]:
+    """Return the mean of the `[N, 3]` `values` of the points in each occupied voxel."""
     _, inverse, counts = np.unique(
         np.floor(points / voxel_m).astype(np.int64), axis=0, return_inverse=True, return_counts=True
     )
     sums = np.zeros((len(counts), 3))
-    np.add.at(sums, inverse.ravel(), points)
+    np.add.at(sums, inverse.ravel(), values)
     return (sums / counts[:, None]).astype(np.float32)
+
+
+def texture(points: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Return smooth colors in [0, 1] painted on the room, a function of the room position."""
+    p = points.astype(np.float64)
+    r = 0.5 + 0.4 * np.sin(1.3 * p[:, 0]) * np.cos(1.1 * p[:, 1])
+    g = 0.5 + 0.4 * np.cos(1.7 * p[:, 2] + 0.5 * p[:, 0])
+    b = 0.5 + 0.4 * np.sin(0.9 * p[:, 1] - 1.2 * p[:, 2])
+    return np.column_stack([r, g, b]).astype(np.float32)
 
 
 def sphere(n: int) -> Data:
@@ -136,14 +155,18 @@ def scan(n: int) -> Data:
 
 
 def scan_pair(n: int) -> Data:
-    """Two independent samplings of the room, overlapping in 4 of its 10 m, moved by 10 degrees."""
+    """Two independent samplings of the room, overlapping in 4 of its 10 m, moved by 10 degrees.
+
+    Both are colored by `texture`, which moves with the room.
+    """
     rng = np.random.default_rng(SEED)
     target, source = room(n, rng), room(n, rng)
     target, source = target[target[:, 0] < 7], source[source[:, 0] > 3]  # noqa: PLR2004 -- the overlap
     t = np.eye(4)
     t[:3, :3] = rotation(np.array([0.2, 0.3, 1.0]), 10.0)
     t[:3, 3] = [0.5, -0.3, 0.1]
-    return Data("scan_pair", transform(np.linalg.inv(t), source), 0.1, target, t)
+    moved = transform(np.linalg.inv(t), source)
+    return Data("scan_pair", moved, 0.1, target, t, texture(source), texture(target))
 
 
 def sequence(
@@ -405,8 +428,8 @@ def load(name: str, n: int) -> Data:
             float(z["voxel_m"]),
             z["target"] if pair else None,
             rigid(z["t_target_source"]) if pair else None,
-            z["offsets"] if scans else None,
-            np.array([rigid(p) for p in z["poses"]]) if scans else None,
+            offsets=z["offsets"] if scans else None,
+            poses=np.array([rigid(p) for p in z["poses"]]) if scans else None,
         )
 
 
