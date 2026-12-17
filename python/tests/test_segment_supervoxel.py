@@ -264,6 +264,7 @@ def test_hand_computed_row() -> None:
 
 def test_supervoxels_recover_the_scene() -> None:
     """Boundaries follow the parts better than the seed grid's cells of the same count do."""
+    pytest.importorskip("scipy.spatial")
     p, _, part = scene(40000, seed=1)
     g = segment.supervoxels(raum.PointCloud(p), 0.03, 0.15)
     assert (g.labels >= 0).all()
@@ -278,6 +279,7 @@ def test_supervoxels_recover_the_scene() -> None:
 
 def test_metrics_on_hand_made_labels() -> None:
     """Undersegmentation error and boundary recall of small hand-checked labelings."""
+    pytest.importorskip("scipy.spatial")
     truth = np.array([0, 0, 0, 1, 1, 1])
     # The middle supervoxel straddles both parts by one point each.
     assert undersegmentation_error(np.array([0, 0, 1, 1, 2, 2]), truth) == pytest.approx(2 / 6)
