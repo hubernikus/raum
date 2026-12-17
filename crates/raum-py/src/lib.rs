@@ -5,6 +5,7 @@
 //! memory; `torch.from_dlpack` shares it. The `array` module explains why.
 
 mod array;
+mod cluster;
 mod features;
 mod mesh;
 mod region;
@@ -725,6 +726,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<KdTree>()?;
     add_filters(m)?;
     registration::register(m)?;
+    cluster::register(m)?;
     features::register(m)?;
     region::register(m)?;
     mesh::register(m)?;

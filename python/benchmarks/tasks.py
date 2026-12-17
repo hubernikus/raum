@@ -1131,6 +1131,182 @@ def _(d: Data, _threads: int) -> Timed:
     return Timed(run, reset)
 
 
+# Clustering, on datasets with ground-truth labels. Every library gets the same points and
+# parameters; the metrics compare the labels with the ground truth and with scikit-learn's.
+DBSCAN_EPS_M = 0.3
+DBSCAN_MIN_SAMPLES = 10
+HDBSCAN_MIN_CLUSTER_SIZE = 20
+KMEANS_CLUSTERS = 8
+OPTICS_MIN_SAMPLES = 10
+MEAN_SHIFT_BANDWIDTH_M = 0.8
+MIXTURE_COMPONENTS = 8
+# The second result of tasks that return (labels, value).
+CLUSTER_VALUE = {"kmeans": "inertia", "gaussian_mixture": "log_likelihood"}
+
+
+def sklearn_labels(name: str, d: Data) -> NDArray[np.int64]:
+    """Return scikit-learn's labels of the clustering task `name` on `d` (random seeds: 0)."""
+    cl = need("sklearn.cluster")
+    x = d.points.astype(np.float64)
+    if name == "dbscan":
+        return cl.DBSCAN(eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES).fit(x).labels_
+    if name == "hdbscan":
+        return cl.HDBSCAN(min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE).fit(x).labels_
+    if name == "optics":
+        return cl.OPTICS(min_samples=OPTICS_MIN_SAMPLES).fit(x).labels_
+    if name == "mean_shift":
+        return cl.MeanShift(bandwidth=MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True).fit(x).labels_
+    if name == "gaussian_mixture":
+        mixture = need("sklearn.mixture").GaussianMixture(MIXTURE_COMPONENTS, random_state=0)
+        return mixture.fit_predict(x)
+    return cl.KMeans(KMEANS_CLUSTERS, random_state=0).fit(x).labels_
+
+
+def cluster_metrics(name: str) -> Any:  # noqa: ANN401 -- returns a Metrics function
+    """Make the metrics of task `name`: ARI to the truth and to sklearn, clusters, noise."""
+
+    def metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- labels or (labels, value)
+        ari = need("sklearn.metrics").adjusted_rand_score
+        out: dict[str, float] = {}
+        if name in CLUSTER_VALUE:
+            result, out[CLUSTER_VALUE[name]] = result[0], float(result[1])
+        labels = np.asarray(result)
+        assert d.labels is not None  # noqa: S101 -- labeled tasks run on labeled data only
+        out["ari_truth"] = float(ari(d.labels, labels))
+        out["ari_sklearn"] = float(ari(sklearn_labels(name, d), labels))
+        out["clusters"] = float(len(set(labels.tolist()) - {-1}))
+        out["noise"] = float(np.mean(labels == -1))
+        return out
+
+    return metrics
+
+
+dbscan = task("dbscan", metrics=cluster_metrics("dbscan"), labeled=True)
+
+
+@dbscan.impl("raum")
+def _dbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.dbscan(d.points, DBSCAN_EPS_M, DBSCAN_MIN_SAMPLES))
+
+
+@dbscan.impl("sklearn")
+def _dbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").DBSCAN(
+        eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+hdbscan = task("hdbscan", metrics=cluster_metrics("hdbscan"), labeled=True)
+
+
+@hdbscan.impl("raum")
+def _hdbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.hdbscan(d.points, HDBSCAN_MIN_CLUSTER_SIZE))
+
+
+@hdbscan.impl("sklearn")
+def _hdbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").HDBSCAN(
+        min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+kmeans = task("kmeans", metrics=cluster_metrics("kmeans"), labeled=True)
+
+
+@kmeans.impl("raum")
+def _kmeans_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        r = cluster.kmeans(d.points, KMEANS_CLUSTERS, seed=0)
+        return r.labels, float(r.inertia[0])
+
+    return Timed(run)
+
+
+@kmeans.impl("sklearn")
+def _kmeans_sklearn(d: Data, _threads: int) -> Timed:
+    model = need("sklearn.cluster").KMeans(KMEANS_CLUSTERS, random_state=0)
+    x = d.points.astype(np.float64)
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        model.fit(x)
+        return model.labels_, float(model.inertia_)
+
+    return Timed(run)
+
+
+optics = task("optics", metrics=cluster_metrics("optics"), labeled=True)
+
+
+@optics.impl("raum")
+def _optics_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.optics(d.points, OPTICS_MIN_SAMPLES).labels)
+
+
+@optics.impl("sklearn")
+def _optics_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").OPTICS(min_samples=OPTICS_MIN_SAMPLES, n_jobs=threads)
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+mean_shift = task("mean_shift", metrics=cluster_metrics("mean_shift"), labeled=True)
+
+
+@mean_shift.impl("raum")
+def _mean_shift_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(
+        lambda: cluster.mean_shift(d.points, MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True).labels
+    )
+
+
+@mean_shift.impl("sklearn")
+def _mean_shift_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").MeanShift(
+        bandwidth=MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+gaussian_mixture = task(
+    "gaussian_mixture", metrics=cluster_metrics("gaussian_mixture"), labeled=True
+)
+
+
+@gaussian_mixture.impl("raum")
+def _gaussian_mixture_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        r = cluster.gaussian_mixture(d.points, MIXTURE_COMPONENTS, seed=0)
+        return r.labels, float(r.lower_bound[0])
+
+    return Timed(run)
+
+
+@gaussian_mixture.impl("sklearn")
+def _gaussian_mixture_sklearn(d: Data, _threads: int) -> Timed:
+    model = need("sklearn.mixture").GaussianMixture(MIXTURE_COMPONENTS, random_state=0)
+    x = d.points.astype(np.float64)
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        labels = model.fit_predict(x)
+        return labels, float(model.lower_bound_)
+
+    return Timed(run)
+
+
 # Supervoxels. PCL's SupervoxelClustering has no Python binding, so raum's runs alone; on the
 # room, its boundaries are scored against the faces.
 SUPERVOXEL_SEEDS_PER_VOXEL = 5
