@@ -991,8 +991,11 @@ def normals_error(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- 
     ref = np.zeros((len(p), 3))
     for k in range(3):
         np.add.at(ref, tris[:, k], cross)
-    ref /= np.linalg.norm(ref, axis=1, keepdims=True)
-    got = np.asarray(result.vertex_normals, np.float64)
+    # Vertices in no triangle of nonzero area have no normal to compare.
+    norm = np.linalg.norm(ref, axis=1, keepdims=True)
+    used = norm[:, 0] > 0
+    ref = ref[used] / norm[used]
+    got = np.asarray(result.vertex_normals, np.float64)[used]
     # Through atan2, as arccos of a dot product near 1 loses half the digits.
     sin = np.linalg.norm(np.cross(got, ref), axis=1)
     angle = np.arctan2(sin, np.sum(got * ref, axis=1))

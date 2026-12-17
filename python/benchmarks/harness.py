@@ -79,7 +79,7 @@ class Task:
 TASKS: dict[str, Task] = {}
 
 
-def task(
+def task(  # noqa: PLR0913 -- keyword-only flags
     name: str,
     *,
     pair: bool = False,
