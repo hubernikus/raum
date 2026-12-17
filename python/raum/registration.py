@@ -1,4 +1,4 @@
-"""Local registration: point-to-point, point-to-plane, GICP and VGICP ICP, as small_gicp."""
+"""Local registration: point-to-point, point-to-plane, GICP, VGICP, symmetric, colored ICP, NDT."""
 
 from raum._raum import (
     RegistrationResult,
