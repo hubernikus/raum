@@ -30,13 +30,13 @@
 //! - [`Method::Symmetric`]: Rusinkiewicz 2019's symmetric objective, `m = (n · d)²` with the
 //!   sum of the target normal and the rotated source normal (their difference when opposed,
 //!   unnormalized), as `Open3D`'s `TransformationEstimationSymmetric`. The rotation of each
-//!   linearisation acts about the midpoint of each pair (the paper's half rotation of both
+//!   linearization acts about the midpoint of each pair (the paper's half rotation of both
 //!   sides), so steps vanish at `Open3D`'s optimum; the steps themselves are this loop's.
 //! - [`Method::Colored`]: Park et al. 2017, as `Open3D`'s `registration_colored_icp`: two
 //!   residuals per correspondence, `sqrt(λ) n · d` and `sqrt(1 - λ)` times the intensity
 //!   difference to the target's linear intensity model in its tangent plane. Intensity is the
 //!   mean of the color channels; each target point's intensity gradient is fitted to its at
-//!   most 30 neighbours within twice the correspondence distance. The kernel weighs each
+//!   most 30 neighbors within twice the correspondence distance. The kernel weighs each
 //!   residual on its own, as `Open3D`.
 //! - [`Method::Ndt`]: Magnusson 2009's point-to-distribution distance, `Ω = Σ⁻¹` with the
 //!   sample covariance `Σ` of the target points in a voxel of at least 6 points, its
@@ -160,7 +160,7 @@ pub enum Method {
     /// Normal distributions transform: point-to-distribution against the Gaussians of the
     /// target points in each voxel; needs no attributes.
     Ndt {
-        /// The voxel side in metres.
+        /// The voxel side in meters.
         voxel_size: f32,
         /// The voxels searched for the best Gaussian.
         neighbors: VoxelNeighbors,
@@ -839,7 +839,7 @@ struct Problem<'a> {
     settings: &'a Settings,
     /// The source centroid, the centre of the rotation steps.
     origin: Vector3<f64>,
-    /// The RMS distance of the source points to `origin` in metres (1 when unused or zero),
+    /// The RMS distance of the source points to `origin` in meters (1 when unused or zero),
     /// which turns rotations into motions for the degeneracy test.
     radius: f64,
 }

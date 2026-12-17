@@ -277,7 +277,7 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 /// target normals and colors of both clouds; the geometric term weighs `lambda_geometric`, the
 /// photometric one the rest) or `normal_distributions` (NDT, the normal distributions
 /// transform against the Gaussians of the target points per voxel); `vgicp` and
-/// `normal_distributions` search the voxel map of side `voxel_size` metres in the 1, 7 or 27
+/// `normal_distributions` search the voxel map of side `voxel_size` meters in the 1, 7 or 27
 /// `voxel_neighbors`. Correspondences lie within
 /// `max_correspondence_distance` metres, inclusive. `optimizer` is `gauss_newton`,
 /// `levenberg_marquardt` (`small_gicp`'s default) or `closed_form` (point-to-point only, as

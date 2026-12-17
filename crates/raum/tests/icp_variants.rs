@@ -108,7 +108,7 @@ fn run(source: &PointCloud, target: &PointCloud, s: &Settings) -> Registration {
         .remove(0)
 }
 
-/// Rotation error in degrees and translation error in metres.
+/// Rotation error in degrees and translation error in meters.
 fn errors(r: &Registration, expected: &Isometry3<f64>) -> (f64, f64) {
     let d = expected.inverse() * r.pose;
     (

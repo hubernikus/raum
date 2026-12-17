@@ -63,7 +63,7 @@ def pair() -> tuple[raum.PointCloud, raum.PointCloud]:
 
 
 def errors(t: np.ndarray, want: np.ndarray) -> tuple[float, float]:
-    """Return the rotation (degrees) and translation (metres) between two 4x4 transforms."""
+    """Return the rotation (degrees) and translation (meters) between two 4x4 transforms."""
     cos = (np.trace(t[:3, :3].T @ want[:3, :3]) - 1) / 2
     return float(np.degrees(np.arccos(np.clip(cos, -1, 1)))), float(
         np.linalg.norm(t[:3, 3] - want[:3, 3])

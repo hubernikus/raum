@@ -20,7 +20,7 @@ pub(super) fn intensity(c: &[f32; 3]) -> f64 {
 }
 
 /// The intensity gradient of each point in its tangent plane: the least-squares fit of the
-/// intensity differences to its at most 30 nearest neighbors within `radius` metres, with the
+/// intensity differences to its at most 30 nearest neighbors within `radius` meters, with the
 /// orthogonality to the normal as one more equation of weight `neighbors - 1`. Zero for points
 /// with fewer than 4 neighbors (themselves included) or a singular fit.
 pub(super) fn gradients(
