@@ -82,26 +82,50 @@ fn hdbscan<'py>(
     labels_out(points.py(), &labels)
 }
 
-type KMeansOut<'py> = (
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-);
+/// The result of `kmeans`; per-cloud values are in batch order.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct KMeansResult(cluster::KMeans);
 
-/// k-means by Lloyd's algorithm, as scikit-learn's `KMeans(n_clusters, n_init=1)`. Returns
-/// int32 labels `[N]`, float32 centers `[B * n_clusters, 3]`, float64 inertia `[B]` and int64
-/// iteration counts `[B]`, one per cloud of a batch.
+#[pymethods]
+impl KMeansResult {
+    /// The int32 `[N]` index of each point's center within its cloud, -1 for non-finite points.
+    #[getter]
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        labels_out(py, &self.0.labels)
+    }
+
+    /// The float32 `[B * n_clusters, 3]` centers in meters, `n_clusters` rows per cloud.
+    #[getter]
+    fn centers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let c = &self.0.centers;
+        copy_out(py, c.as_flattened(), &[c.len(), 3])
+    }
+
+    /// The float64 `[B]` sum of squared distances to the centers per cloud, in square meters.
+    #[getter]
+    fn inertia<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        copy_out(py, &self.0.inertia, &[self.0.inertia.len()])
+    }
+
+    /// The int64 `[B]` number of Lloyd iterations per cloud.
+    #[getter]
+    fn iterations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        i64_out(py, &self.0.iterations)
+    }
+}
+
+/// k-means by Lloyd's algorithm, as scikit-learn's `KMeans(n_clusters, n_init=1)`.
 #[pyfunction]
 #[pyo3(signature = (points, n_clusters, *, init = None, seed = None, max_iter = None, tol = None))]
-fn kmeans<'py>(
-    points: &Bound<'py, PyAny>,
+fn kmeans(
+    points: &Bound<'_, PyAny>,
     n_clusters: &Bound<'_, PyAny>,
     init: Option<&Bound<'_, PyAny>>,
     seed: Option<&Bound<'_, PyAny>>,
     max_iter: Option<&Bound<'_, PyAny>>,
     tol: Option<&Bound<'_, PyAny>>,
-) -> PyResult<KMeansOut<'py>> {
+) -> PyResult<KMeansResult> {
     let k = count(n_clusters, "n_clusters")?;
     let max_iter = max_iter.map_or(Ok(300), |m| count(m, "max_iter"))?;
     let tol = tol.map_or(Ok(1e-4), |t| scalar::<f64>(t, "tol"))?;
@@ -115,14 +139,7 @@ fn kmeans<'py>(
         }
         (None, s) => KMeansInit::PlusPlus { seed: seed_of(s)? },
     };
-    let r = with_points(points, |c| cluster::kmeans(c, k, &init, max_iter, tol))?;
-    let py = points.py();
-    Ok((
-        labels_out(py, &r.labels)?,
-        copy_out(py, r.centers.as_flattened(), &[r.centers.len(), 3])?,
-        copy_out(py, &r.inertia, &[r.inertia.len()])?,
-        i64_out(py, &r.iterations)?,
-    ))
+    with_points(points, |c| cluster::kmeans(c, k, &init, max_iter, tol)).map(KMeansResult)
 }
 
 fn seed_of(seed: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
@@ -140,9 +157,34 @@ fn i64_out<'py>(py: Python<'py>, values: &[usize]) -> PyResult<Bound<'py, PyAny>
     copy_out(py, &v, &[v.len()])
 }
 
-/// OPTICS, as scikit-learn's `OPTICS` with the same arguments. Returns int32 labels `[N]`
-/// (-1 for noise, numbered per cloud of a batch), the int64 visiting order `[N]` (per cloud,
-/// its point indices) and float64 reachability distances `[N]`.
+/// The result of `optics`.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct OpticsResult(cluster::Optics);
+
+#[pymethods]
+impl OpticsResult {
+    /// The int32 `[N]` cluster labels, -1 for noise, numbered per cloud of a batch.
+    #[getter]
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        labels_out(py, &self.0.labels)
+    }
+
+    /// The int64 `[N]` visiting order, scikit-learn's `ordering_`: per cloud, its point
+    /// indices into the input, non-finite points last.
+    #[getter]
+    fn ordering<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        i64_out(py, &self.0.ordering)
+    }
+
+    /// The float64 `[N]` reachability distances in meters, scikit-learn's `reachability_`.
+    #[getter]
+    fn reachability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        copy_out(py, &self.0.reachability, &[self.0.reachability.len()])
+    }
+}
+
+/// OPTICS, as scikit-learn's `OPTICS` with the same arguments.
 #[pyfunction]
 #[pyo3(signature = (
     points, min_samples = None, *, max_eps = None, cluster_method = "xi", eps = None, xi = None,
@@ -152,8 +194,8 @@ fn i64_out<'py>(py: Python<'py>, values: &[usize]) -> PyResult<Bound<'py, PyAny>
     clippy::too_many_arguments,
     reason = "scikit-learn's keyword arguments"
 )]
-fn optics<'py>(
-    points: &Bound<'py, PyAny>,
+fn optics(
+    points: &Bound<'_, PyAny>,
     min_samples: Option<&Bound<'_, PyAny>>,
     max_eps: Option<&Bound<'_, PyAny>>,
     cluster_method: &str,
@@ -161,7 +203,7 @@ fn optics<'py>(
     xi: Option<&Bound<'_, PyAny>>,
     min_cluster_size: Option<&Bound<'_, PyAny>>,
     predecessor_correction: bool,
-) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+) -> PyResult<OpticsResult> {
     let max_eps = max_eps.map_or(Ok(f32::INFINITY), |e| scalar::<f32>(e, "max_eps"))?;
     let extraction = match cluster_method {
         "xi" => Extraction::Xi {
@@ -185,32 +227,51 @@ fn optics<'py>(
         max_eps,
         extraction,
     };
-    let r = with_points(points, |c| cluster::optics(c, &settings))?;
-    let py = points.py();
-    Ok((
-        labels_out(py, &r.labels)?,
-        i64_out(py, &r.ordering)?,
-        copy_out(py, &r.reachability, &[r.reachability.len()])?,
-    ))
+    with_points(points, |c| cluster::optics(c, &settings)).map(OpticsResult)
 }
 
-/// Mean shift with a flat kernel of `bandwidth` meters, as scikit-learn's `MeanShift`. Returns
-/// int32 labels `[N]` (-1 for noise, numbered per cloud of a batch), the float32 modes
-/// `[M, 3]` and int64 offsets `[B + 1]`: the modes of cloud `b` are rows
-/// `offsets[b]:offsets[b + 1]`.
+/// The result of `mean_shift`.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct MeanShiftResult(cluster::MeanShift);
+
+#[pymethods]
+impl MeanShiftResult {
+    /// The int32 `[N]` index of each point's mode within its cloud, -1 for noise.
+    #[getter]
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        labels_out(py, &self.0.labels)
+    }
+
+    /// The float32 `[M, 3]` modes in meters, per cloud by decreasing number of points within
+    /// the bandwidth.
+    #[getter]
+    fn centers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let c = &self.0.centers;
+        copy_out(py, c.as_flattened(), &[c.len(), 3])
+    }
+
+    /// The int64 `[B + 1]` offsets: the modes of cloud `b` are rows `offsets[b]:offsets[b + 1]`.
+    #[getter]
+    fn offsets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        i64_out(py, &self.0.offsets)
+    }
+}
+
+/// Mean shift with a flat kernel of `bandwidth` meters, as scikit-learn's `MeanShift`.
 #[pyfunction]
 #[pyo3(signature = (
     points, bandwidth, *, bin_seeding = false, min_bin_freq = None, cluster_all = true,
     max_iter = None
 ))]
-fn mean_shift<'py>(
-    points: &Bound<'py, PyAny>,
+fn mean_shift(
+    points: &Bound<'_, PyAny>,
     bandwidth: &Bound<'_, PyAny>,
     bin_seeding: bool,
     min_bin_freq: Option<&Bound<'_, PyAny>>,
     cluster_all: bool,
     max_iter: Option<&Bound<'_, PyAny>>,
-) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+) -> PyResult<MeanShiftResult> {
     let bandwidth = scalar::<f32>(bandwidth, "bandwidth")?;
     let settings = MeanShiftSettings {
         bin_seeding,
@@ -218,30 +279,61 @@ fn mean_shift<'py>(
         cluster_all,
         max_iterations: max_iter.map_or(Ok(300), |m| count(m, "max_iter"))?,
     };
-    let r = with_points(points, |c| cluster::mean_shift(c, bandwidth, &settings))?;
-    let py = points.py();
-    Ok((
-        labels_out(py, &r.labels)?,
-        copy_out(py, r.centers.as_flattened(), &[r.centers.len(), 3])?,
-        i64_out(py, &r.offsets)?,
-    ))
+    with_points(points, |c| cluster::mean_shift(c, bandwidth, &settings)).map(MeanShiftResult)
 }
 
-type MixtureOut<'py> = (
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-);
+/// The result of `gaussian_mixture`; `n_components` components per cloud, in batch order.
+#[pyclass(module = "raum", frozen)]
+#[derive(Debug)]
+struct GaussianMixtureResult(cluster::GaussianMixture);
+
+#[pymethods]
+impl GaussianMixtureResult {
+    /// The int32 `[N]` most likely component of each point within its cloud, -1 for
+    /// non-finite points.
+    #[getter]
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        labels_out(py, &self.0.labels)
+    }
+
+    /// The float32 `[B * n_components]` component weights.
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        copy_out(py, &self.0.weights, &[self.0.weights.len()])
+    }
+
+    /// The float32 `[B * n_components, 3]` means in meters.
+    #[getter]
+    fn means<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let m = &self.0.means;
+        copy_out(py, m.as_flattened(), &[m.len(), 3])
+    }
+
+    /// The float32 `[B * n_components, 3, 3]` covariances in square meters.
+    #[getter]
+    fn covariances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let c = &self.0.covariances;
+        copy_out(py, c.as_flattened().as_flattened(), &[c.len(), 3, 3])
+    }
+
+    /// The float64 `[B]` mean log-likelihood per cloud at the last iteration, scikit-learn's
+    /// `lower_bound_`.
+    #[getter]
+    fn lower_bound<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        copy_out(py, &self.0.lower_bound, &[self.0.lower_bound.len()])
+    }
+
+    /// The int64 `[B]` number of EM iterations per cloud; below `max_iter` means converged.
+    #[getter]
+    fn iterations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        i64_out(py, &self.0.iterations)
+    }
+}
 
 /// A Gaussian mixture with full covariances, as scikit-learn's
 /// `GaussianMixture(n_components)`. Initial `weights`, `means` and `covariances` go together
 /// (scikit-learn takes their inverses as `precisions_init`); otherwise k-means with `seed`
-/// starts. Returns int32 labels `[N]`, float32 weights `[B * k]`, means `[B * k, 3]` and
-/// covariances `[B * k, 3, 3]`, float64 mean log-likelihoods `[B]` and int64 iteration counts
-/// `[B]`, one per cloud of a batch.
+/// starts.
 #[pyfunction]
 #[pyo3(signature = (
     points, n_components, *, weights = None, means = None, covariances = None, seed = None,
@@ -251,8 +343,8 @@ type MixtureOut<'py> = (
     clippy::too_many_arguments,
     reason = "scikit-learn's keyword arguments"
 )]
-fn gaussian_mixture<'py>(
-    points: &Bound<'py, PyAny>,
+fn gaussian_mixture(
+    points: &Bound<'_, PyAny>,
     n_components: &Bound<'_, PyAny>,
     weights: Option<&Bound<'_, PyAny>>,
     means: Option<&Bound<'_, PyAny>>,
@@ -261,7 +353,7 @@ fn gaussian_mixture<'py>(
     max_iter: Option<&Bound<'_, PyAny>>,
     tol: Option<&Bound<'_, PyAny>>,
     reg_covar: Option<&Bound<'_, PyAny>>,
-) -> PyResult<MixtureOut<'py>> {
+) -> PyResult<GaussianMixtureResult> {
     let k = count(n_components, "n_components")?;
     let max_iter = max_iter.map_or(Ok(100), |m| count(m, "max_iter"))?;
     let tol = tol.map_or(Ok(1e-3), |t| scalar::<f64>(t, "tol"))?;
@@ -289,22 +381,17 @@ fn gaussian_mixture<'py>(
             ));
         }
     };
-    let r = with_points(points, |c| {
+    with_points(points, |c| {
         cluster::gaussian_mixture(c, k, &init, max_iter, tol, reg_covar)
-    })?;
-    let py = points.py();
-    let n = r.weights.len();
-    Ok((
-        labels_out(py, &r.labels)?,
-        copy_out(py, &r.weights, &[n])?,
-        copy_out(py, r.means.as_flattened(), &[n, 3])?,
-        copy_out(py, r.covariances.as_flattened().as_flattened(), &[n, 3, 3])?,
-        copy_out(py, &r.lower_bound, &[r.lower_bound.len()])?,
-        i64_out(py, &r.iterations)?,
-    ))
+    })
+    .map(GaussianMixtureResult)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<KMeansResult>()?;
+    m.add_class::<OpticsResult>()?;
+    m.add_class::<MeanShiftResult>()?;
+    m.add_class::<GaussianMixtureResult>()?;
     m.add_function(wrap_pyfunction!(dbscan, m)?)?;
     m.add_function(wrap_pyfunction!(hdbscan, m)?)?;
     m.add_function(wrap_pyfunction!(kmeans, m)?)?;

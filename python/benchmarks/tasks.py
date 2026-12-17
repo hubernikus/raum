@@ -989,8 +989,8 @@ def _kmeans_raum(d: Data, _threads: int) -> Timed:
     cluster = raum_module().cluster
 
     def run() -> tuple[NDArray[np.int32], float]:
-        labels, _, inertia, _ = cluster.kmeans(d.points, KMEANS_CLUSTERS, seed=0)
-        return labels, float(inertia[0])
+        r = cluster.kmeans(d.points, KMEANS_CLUSTERS, seed=0)
+        return r.labels, float(r.inertia[0])
 
     return Timed(run)
 
@@ -1013,7 +1013,7 @@ optics = task("optics", metrics=cluster_metrics("optics"), labeled=True)
 @optics.impl("raum")
 def _optics_raum(d: Data, _threads: int) -> Timed:
     cluster = raum_module().cluster
-    return Timed(lambda: cluster.optics(d.points, OPTICS_MIN_SAMPLES)[0])
+    return Timed(lambda: cluster.optics(d.points, OPTICS_MIN_SAMPLES).labels)
 
 
 @optics.impl("sklearn")
@@ -1029,7 +1029,9 @@ mean_shift = task("mean_shift", metrics=cluster_metrics("mean_shift"), labeled=T
 @mean_shift.impl("raum")
 def _mean_shift_raum(d: Data, _threads: int) -> Timed:
     cluster = raum_module().cluster
-    return Timed(lambda: cluster.mean_shift(d.points, MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True)[0])
+    return Timed(
+        lambda: cluster.mean_shift(d.points, MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True).labels
+    )
 
 
 @mean_shift.impl("sklearn")
@@ -1052,7 +1054,7 @@ def _gaussian_mixture_raum(d: Data, _threads: int) -> Timed:
 
     def run() -> tuple[NDArray[np.int32], float]:
         r = cluster.gaussian_mixture(d.points, MIXTURE_COMPONENTS, seed=0)
-        return r[0], float(r[4][0])
+        return r.labels, float(r.lower_bound[0])
 
     return Timed(run)
 

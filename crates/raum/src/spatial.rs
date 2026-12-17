@@ -499,7 +499,7 @@ impl KdTree {
                 }
                 let range = n.a as usize..n.b as usize;
                 let [xs, ys, zs] = self.xyz.each_ref().map(|v| &v[range.clone()]);
-                // All distances first, in a loop without branches that the compiler vectorises.
+                // All distances first, in a loop without branches that the compiler vectorizes.
                 let mut d2s = [0.0; LEAF_SIZE];
                 for (((d2, &x), &y), &z) in d2s.iter_mut().zip(xs).zip(ys).zip(zs) {
                     *d2 = dist2(&[x, y, z], q);

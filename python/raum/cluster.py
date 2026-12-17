@@ -7,6 +7,28 @@ Each cloud of a batch is clustered on its own; labels are int32, numbered from 0
 Results do not depend on the number of threads.
 """
 
-from raum._raum import dbscan, gaussian_mixture, hdbscan, kmeans, mean_shift, optics
+from raum._raum import (
+    GaussianMixtureResult,
+    KMeansResult,
+    MeanShiftResult,
+    OpticsResult,
+    dbscan,
+    gaussian_mixture,
+    hdbscan,
+    kmeans,
+    mean_shift,
+    optics,
+)
 
-__all__ = ["dbscan", "gaussian_mixture", "hdbscan", "kmeans", "mean_shift", "optics"]
+__all__ = [
+    "GaussianMixtureResult",
+    "KMeansResult",
+    "MeanShiftResult",
+    "OpticsResult",
+    "dbscan",
+    "gaussian_mixture",
+    "hdbscan",
+    "kmeans",
+    "mean_shift",
+    "optics",
+]

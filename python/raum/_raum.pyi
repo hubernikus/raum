@@ -202,6 +202,46 @@ def crop_oriented_box(
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
 
 # Clustering, exposed as raum.cluster; labels are int32, -1 for noise, numbered per cloud.
+class KMeansResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def centers(self) -> NDArray[np.float32]: ...
+    @property
+    def inertia(self) -> NDArray[np.float64]: ...
+    @property
+    def iterations(self) -> NDArray[np.int64]: ...
+
+class OpticsResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def ordering(self) -> NDArray[np.int64]: ...
+    @property
+    def reachability(self) -> NDArray[np.float64]: ...
+
+class MeanShiftResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def centers(self) -> NDArray[np.float32]: ...
+    @property
+    def offsets(self) -> NDArray[np.int64]: ...
+
+class GaussianMixtureResult:
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def weights(self) -> NDArray[np.float32]: ...
+    @property
+    def means(self) -> NDArray[np.float32]: ...
+    @property
+    def covariances(self) -> NDArray[np.float32]: ...
+    @property
+    def lower_bound(self) -> NDArray[np.float64]: ...
+    @property
+    def iterations(self) -> NDArray[np.int64]: ...
+
 def dbscan(points: PointCloud | _Array, eps: float, min_samples: int = 5) -> NDArray[np.int32]: ...
 def hdbscan(
     points: PointCloud | _Array,
@@ -220,7 +260,7 @@ def kmeans(
     seed: int | None = None,
     max_iter: int = 300,
     tol: float = 1e-4,
-) -> tuple[NDArray[np.int32], NDArray[np.float32], NDArray[np.float64], NDArray[np.int64]]: ...
+) -> KMeansResult: ...
 def optics(
     points: PointCloud | _Array,
     min_samples: int = 5,
@@ -231,7 +271,7 @@ def optics(
     xi: float = 0.05,
     min_cluster_size: int | None = None,
     predecessor_correction: bool = True,
-) -> tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.float64]]: ...
+) -> OpticsResult: ...
 def mean_shift(
     points: PointCloud | _Array,
     bandwidth: float,
@@ -240,7 +280,7 @@ def mean_shift(
     min_bin_freq: int = 1,
     cluster_all: bool = True,
     max_iter: int = 300,
-) -> tuple[NDArray[np.int32], NDArray[np.float32], NDArray[np.int64]]: ...
+) -> MeanShiftResult: ...
 def gaussian_mixture(
     points: PointCloud | _Array,
     n_components: int,
@@ -252,14 +292,7 @@ def gaussian_mixture(
     max_iter: int = 100,
     tol: float = 1e-3,
     reg_covar: float = 1e-6,
-) -> tuple[
-    NDArray[np.int32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float64],
-    NDArray[np.int64],
-]: ...
+) -> GaussianMixtureResult: ...
 
 # FPFH, exposed as raum.features.
 def compute_fpfh_feature(
