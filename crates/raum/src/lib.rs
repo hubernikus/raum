@@ -6,6 +6,7 @@ pub mod features;
 pub mod filter;
 pub mod io;
 pub mod registration;
+pub mod segment;
 pub mod spatial;
 
 pub use crate::core::{
