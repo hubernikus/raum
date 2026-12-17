@@ -36,6 +36,7 @@ bench = [
     "laspy==2.7.0",
     "lazrs==0.9.0",
     "pye57==0.4.19; platform_machine == 'x86_64'",
+    "pyransac3d==0.7.0",
 ]
 
 [tool.maturin]
