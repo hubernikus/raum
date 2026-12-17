@@ -173,7 +173,11 @@ def test_matches_the_pcl_transcription(method: Projection, order: int) -> None:
 
 @pytest.mark.parametrize("order", [1, 2])
 def test_sample_local_plane_matches_the_pcl_transcription(order: int) -> None:
-    """The grid samples of every point, in PCL's order, within float32 rounding of PCL's."""
+    """The grid samples of every point within float32 rounding of PCL's.
+
+    The sign of the plane normal is up to the eigensolver, and flipping it mirrors the grid
+    along the v axis, so each point's samples are matched as a set.
+    """
     pts = noisy_sphere(300, 0.01)
     out, idx = flt.moving_least_squares(
         raum.PointCloud(pts),
@@ -184,10 +188,18 @@ def test_sample_local_plane_matches_the_pcl_transcription(order: int) -> None:
         upsampling_step=0.01,
     )
     ref_p, ref_n = pcl_mls(pts, 0.4, order, "simple", (0.03, 0.01))
-    np.testing.assert_array_equal(np.bincount(idx, minlength=300), len(ref_p) // 300)
-    np.testing.assert_allclose(out.positions, ref_p, atol=2e-6)
+    per_point = len(ref_p) // 300
+    np.testing.assert_array_equal(np.bincount(idx, minlength=300), per_point)
     assert out.normals is not None
-    np.testing.assert_allclose(np.abs(np.sum(out.normals * ref_n, axis=1)), 1.0, atol=1e-6)
+    for i in range(300):
+        block = slice(i * per_point, (i + 1) * per_point)
+        p, q = out.positions[block].astype(np.float64), ref_p[block]
+        dist = np.linalg.norm(p[:, None] - q[None], axis=2)
+        match = dist.argmin(axis=1)
+        np.testing.assert_array_equal(np.sort(match), np.arange(per_point))
+        np.testing.assert_allclose(dist.min(axis=1), 0.0, atol=2e-6)
+        dots = np.abs(np.sum(out.normals[block] * ref_n[block][match], axis=1))
+        np.testing.assert_allclose(dots, 1.0, atol=1e-6)
 
 
 def test_smoothing_a_noisy_sphere() -> None:
