@@ -117,7 +117,7 @@ fn signature(
         if !valid_normal(&normal) {
             continue;
         }
-        let distance = f64::from(n.dist2.sqrt());
+        let distance = f64::from(n.dist2).sqrt();
         if distance.abs() < 1e-15 {
             continue;
         }
@@ -253,7 +253,7 @@ fn local_frame(
             continue;
         }
         let v = point(points, n.index) - center;
-        let w = radius - f64::from(n.dist2.sqrt());
+        let w = radius - f64::from(n.dist2).sqrt();
         cov += w * v * v.transpose();
         sum += w;
         offsets.push(v);

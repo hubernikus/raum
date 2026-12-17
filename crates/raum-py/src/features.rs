@@ -89,8 +89,8 @@ fn compute_faster_pfh_feature<'py>(
 }
 
 /// The int64 `[K, 2]` correspondences `(source, target)` between `[N, D]` and `[M, D]`
-/// features (FPFH, `D = 33`, or SHOT, `D = 352`), ordered by source: each source feature's nearest target feature in Euclidean
-/// distance, ties to the lowest index.
+/// features (FPFH, `D = 33`, or SHOT, `D = 352`), ordered by source: each source feature's
+/// nearest target feature in Euclidean distance, ties to the lowest index.
 ///
 /// With `mutual`, a pair is kept only when the source feature is also the nearest of the target
 /// feature among the sources. With `max_ratio`, Lowe's ratio test keeps a pair only when the
