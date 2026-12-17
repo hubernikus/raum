@@ -26,6 +26,15 @@ pub const NUMBER_OF_RETURNS: &str = "number_of_returns";
 pub const GPS_TIME_S: &str = "gps_time_s";
 /// Nanoseconds of the GPS time within its second, i32 in `[0, 1e9)`; see [`crate::io`].
 pub const GPS_TIME_NS: &str = "gps_time_ns";
+/// Whole seconds of the adjusted standard GPS time (standard GPS time minus 1e9 s), i32.
+///
+/// A file whose global encoding marks its GPS times as adjusted standard time (bit 0) reads
+/// them into this pair instead of [`GPS_TIME_S`] and [`GPS_TIME_NS`], which hold GPS week
+/// time (seconds of the GPS week); writing a cloud with this pair sets the bit again.
+pub const ADJUSTED_GPS_TIME_S: &str = "adjusted_gps_time_s";
+/// Nanoseconds of the adjusted standard GPS time within its second; see
+/// [`ADJUSTED_GPS_TIME_S`].
+pub const ADJUSTED_GPS_TIME_NS: &str = "adjusted_gps_time_ns";
 
 /// Points are read and written in chunks of about this many bytes, so that memory grows with
 /// the data actually there, not with the point count a header claims; a buffer this size
@@ -92,6 +101,8 @@ struct Header {
     offset: [f64; 3],
     /// Start and count of the extended VLRs.
     evlrs: (u64, u32),
+    /// GPS times are adjusted standard time, not week time (global encoding bit 0).
+    adjusted: bool,
     laz: Option<LazVlr>,
 }
 
@@ -171,6 +182,7 @@ impl Header {
             scale,
             offset,
             evlrs,
+            adjusted: u16_at(6) & 1 != 0,
             laz,
         })
     }
@@ -402,8 +414,9 @@ pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> R
         pc.set_attribute(PointCloud::COLORS, colors)?;
     }
     if h.layout.gps.is_some() {
-        pc.set_attribute(GPS_TIME_S, ints(cols.seconds)?)?;
-        pc.set_attribute(GPS_TIME_NS, ints(cols.nanos)?)?;
+        let (s, ns) = gps_names(h.adjusted);
+        pc.set_attribute(s, ints(cols.seconds)?)?;
+        pc.set_attribute(ns, ints(cols.nanos)?)?;
     }
     Ok(pc)
 }
@@ -465,15 +478,7 @@ pub fn write<W: Write + Seek + Send + Sync + 'static>(
         None
     };
     let vlr_len = laz.as_ref().map(|(_, data)| data.len());
-    w.write_all(&header(
-        format,
-        vlr_len,
-        scale,
-        origin,
-        n,
-        extent,
-        fields.ret.as_deref(),
-    )?)?;
+    w.write_all(&header(format, vlr_len, scale, origin, n, extent, &fields)?)?;
     let chunk_bytes = if compress {
         LAZ_CHUNK_BYTES
     } else {
@@ -515,8 +520,8 @@ pub fn write<W: Write + Seek + Send + Sync + 'static>(
     Ok(w)
 }
 
-/// The LAS 1.4 header (R15, table 3) of `n` points within `[lo, hi]` with one VLR of `vlr_len` bytes if
-/// given, the `LASzip` VLR of a compressed file.
+/// The LAS 1.4 header (R15, table 3) of `n` points within `[lo, hi]` with `fields`, and
+/// one VLR of `vlr_len` bytes if given, the `LASzip` VLR of a compressed file.
 fn header(
     format: u8,
     vlr_len: Option<usize>,
@@ -524,15 +529,17 @@ fn header(
     origin: [f64; 3],
     n: usize,
     [lo, hi]: [[f32; 3]; 2],
-    ret: Option<&[u8]>,
+    fields: &Fields<'_>,
 ) -> Result<[u8; HEADER_LEN as usize]> {
     let mut h = [0; HEADER_LEN as usize];
     let mut put = |at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
     let extended = format >= 6;
     let record_len = Layout::of(format).map_or(0, |l| l.len);
     put(0, b"LASF");
-    // Global encoding: the WKT bit, which R15 requires for point formats 6 to 10.
-    put(6, &(u16::from(extended) << 4).to_le_bytes());
+    // Global encoding: bit 0 for adjusted standard GPS time, and the WKT bit (4), which R15
+    // requires for point formats 6 to 10.
+    let encoding = u16::from(fields.adjusted) | u16::from(extended) << 4;
+    put(6, &encoding.to_le_bytes());
     put(24, &[1, 4]);
     put(26, b"OTHER");
     put(58, b"raum");
@@ -554,7 +561,7 @@ fn header(
         &u16::try_from(record_len).unwrap_or_default().to_le_bytes(),
     );
     let mut by_return = [0_u64; 15];
-    for &r in ret.unwrap_or_default() {
+    for &r in fields.ret.as_deref().unwrap_or_default() {
         if let Some(c) = by_return.get_mut(usize::from(r).wrapping_sub(1)) {
             *c += 1;
         }
@@ -618,7 +625,18 @@ struct Fields<'a> {
     ret: Option<Vec<u8>>,
     nret: Option<Vec<u8>>,
     gps: Option<(&'a [i32], &'a [i32])>,
+    /// The GPS times are adjusted standard time ([`ADJUSTED_GPS_TIME_S`]).
+    adjusted: bool,
     colors: Option<&'a [f32]>,
+}
+
+/// The attribute names of the seconds and nanoseconds of a GPS time.
+fn gps_names(adjusted: bool) -> (&'static str, &'static str) {
+    if adjusted {
+        (ADJUSTED_GPS_TIME_S, ADJUSTED_GPS_TIME_NS)
+    } else {
+        (GPS_TIME_S, GPS_TIME_NS)
+    }
 }
 
 impl<'a> Fields<'a> {
@@ -639,6 +657,8 @@ impl<'a> Fields<'a> {
                     NUMBER_OF_RETURNS,
                     GPS_TIME_S,
                     GPS_TIME_NS,
+                    ADJUSTED_GPS_TIME_S,
+                    ADJUSTED_GPS_TIME_NS,
                     PointCloud::COLORS,
                 ]
                 .contains(name)
@@ -650,24 +670,15 @@ impl<'a> Fields<'a> {
             )));
         }
         let integers = |name, max| integers(cloud, name, max);
-        let gps = match (cloud.attribute(GPS_TIME_S), cloud.attribute(GPS_TIME_NS)) {
-            (None, None) => None,
-            (Some(Attribute::I32(s)), Some(Attribute::I32(ns)))
-                if s.shape().len() == 1 && ns.shape().len() == 1 =>
-            {
-                let ns = ns.as_slice()?;
-                if ns.iter().any(|v| !(0..NS_PER_S).contains(v)) {
-                    return Err(Error::Value(format!(
-                        "{GPS_TIME_NS} must be in [0, {NS_PER_S})"
-                    )));
-                }
-                Some((s.as_slice()?, ns))
-            }
-            _ => {
+        let (gps, adjusted) = match (gps(cloud, false)?, gps(cloud, true)?) {
+            (Some(_), Some(_)) => {
                 return Err(Error::Value(format!(
-                    "a GPS time needs both {GPS_TIME_S} and {GPS_TIME_NS} as i32 [N]"
+                    "a LAS file holds GPS week time ({GPS_TIME_S}) or adjusted standard GPS \
+                     time ({ADJUSTED_GPS_TIME_S}), not both"
                 )));
             }
+            (week, None) => (week, false),
+            (None, adjusted) => (adjusted, true),
         };
         let colors = match cloud.attribute(PointCloud::COLORS) {
             Some(Attribute::F32(c)) => Some(c.as_slice()?),
@@ -679,6 +690,7 @@ impl<'a> Fields<'a> {
             ret: narrow(integers(RETURN_NUMBER, 15)?),
             nret: narrow(integers(NUMBER_OF_RETURNS, 15)?),
             gps,
+            adjusted,
             colors,
         })
     }
@@ -734,6 +746,29 @@ impl<'a> Fields<'a> {
             }
         }
         out.extend_from_slice(&rec[..len]);
+    }
+}
+
+/// The seconds and nanoseconds of the week or, if `adjusted`, the adjusted standard GPS time
+/// of `cloud`, checked.
+fn gps(cloud: &PointCloud, adjusted: bool) -> Result<Option<(&[i32], &[i32])>> {
+    let (s_name, ns_name) = gps_names(adjusted);
+    match (cloud.attribute(s_name), cloud.attribute(ns_name)) {
+        (None, None) => Ok(None),
+        (Some(Attribute::I32(s)), Some(Attribute::I32(ns)))
+            if s.shape().len() == 1 && ns.shape().len() == 1 =>
+        {
+            let ns = ns.as_slice()?;
+            if ns.iter().any(|v| !(0..NS_PER_S).contains(v)) {
+                return Err(Error::Value(format!(
+                    "{ns_name} must be in [0, {NS_PER_S})"
+                )));
+            }
+            Ok(Some((s.as_slice()?, ns)))
+        }
+        _ => Err(Error::Value(format!(
+            "a GPS time needs both {s_name} and {ns_name} as i32 [N]"
+        ))),
     }
 }
 
@@ -1407,5 +1442,44 @@ mod tests {
         assert_eq!(u16::from_le_bytes(le(&point_wise, 375 + 54)), 2);
         point_wise[375 + 54..375 + 56].copy_from_slice(&1_u16.to_le_bytes());
         assert_same(&read_bytes(&point_wise).unwrap(), &pc);
+    }
+
+    #[test]
+    fn gps_time_type_survives_round_trips() {
+        let pc = sample(30);
+        let mut adjusted = without(&pc, &[GPS_TIME_S, GPS_TIME_NS]);
+        for (week, adj) in [
+            (GPS_TIME_S, ADJUSTED_GPS_TIME_S),
+            (GPS_TIME_NS, ADJUSTED_GPS_TIME_NS),
+        ] {
+            adjusted
+                .set_attribute(adj, pc.attribute(week).unwrap().clone())
+                .unwrap();
+        }
+        let mut extended = adjusted.clone();
+        extended
+            .set_attribute(CLASSIFICATION, ints(vec![200; 30]))
+            .unwrap();
+        for compress in [false, true] {
+            for (cloud, encoding) in [(&pc, 0), (&adjusted, 1), (&extended, 1 | 16)] {
+                let b = bytes_of(cloud, compress);
+                assert_eq!(u16::from_le_bytes(le(&b, 6)), encoding);
+                assert_same(&read_bytes(&b).unwrap(), cloud);
+            }
+        }
+        // The bit alone decides the names a file reads into.
+        let mut b = bytes_of(&pc, false);
+        b[6] |= 1;
+        assert_same(&read_bytes(&b).unwrap(), &adjusted);
+        let mut both = pc.clone();
+        both.set_attribute(ADJUSTED_GPS_TIME_S, ints(vec![0; 30]))
+            .unwrap();
+        both.set_attribute(ADJUSTED_GPS_TIME_NS, ints(vec![0; 30]))
+            .unwrap();
+        let r = write(Cursor::new(Vec::new()), &both, [0.0; 3], false);
+        assert!(matches!(r, Err(Error::Value(m)) if m.contains("not both")));
+        let half = without(&adjusted, &[ADJUSTED_GPS_TIME_NS]);
+        let r = write(Cursor::new(Vec::new()), &half, [0.0; 3], false);
+        assert!(matches!(r, Err(Error::Value(m)) if m.contains(ADJUSTED_GPS_TIME_NS)));
     }
 }

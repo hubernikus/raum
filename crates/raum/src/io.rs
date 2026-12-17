@@ -38,7 +38,8 @@
 //! | [`PointCloud::COLORS`] | `Red Green Blue` / 65535; written rounded to 16 bits | `colorRed/Green/Blue` scaled by the color limits to [0, 1]; NaN where invalid |
 //! | `intensity` | `Intensity`, i32 | `intensity` as stored, f32; NaN where invalid |
 //! | `classification`, `return_number`, `number_of_returns` | the fields of those names, i32 | – |
-//! | `gps_time_s`, `gps_time_ns` | `GPS Time` as whole seconds and nanoseconds, i32 each | – |
+//! | `gps_time_s`, `gps_time_ns` | `GPS Time` as whole seconds and nanoseconds, i32 each, for GPS week time | – |
+//! | `adjusted_gps_time_s`, `adjusted_gps_time_ns` | the same for adjusted standard GPS time (global encoding bit 0) | – |
 //! | `row`, `column` | – | `rowIndex`, `columnIndex`, i32 |
 //!
 //! Positions, normals and float attributes are stored as f32, so f64 values of PLY and PCD

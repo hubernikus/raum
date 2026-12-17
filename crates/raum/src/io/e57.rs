@@ -24,7 +24,9 @@ pub const COLUMN: &str = "column";
 /// # Errors
 /// [`Error::Value`] when `origin` is not finite or a coordinate moves by more than 0.1 mm when
 /// rounded to f32 (pass an origin near the data), or a row or column does not fit i32;
-/// [`Error::Format`] when the file is malformed or uses a feature the reader does not support.
+/// [`Error::Format`] when the file is malformed, a scan pose quaternion has a norm more than
+/// 1e-3 from 1 (others are normalized), or the file uses a feature the reader does not
+/// support.
 pub fn read<R: Read + Seek>(r: R, origin: [f64; 3]) -> Result<PointCloud> {
     check_finite_origin(origin)?;
     let mut reader = E57Reader::new(r).map_err(|e| e57_error(&e))?;
@@ -38,7 +40,11 @@ pub fn read<R: Read + Seek>(r: R, origin: [f64; 3]) -> Result<PointCloud> {
         i32::try_from(v).map_err(|_| Error::Value(format!("row or column {v} does not fit i32")))
     };
     for scan in &scans {
-        let mut points = reader.pointcloud_simple(scan).map_err(|e| e57_error(&e))?;
+        let mut scan = scan.clone();
+        if let Some(t) = &mut scan.transform {
+            t.rotation = unit(&t.rotation)?;
+        }
+        let mut points = reader.pointcloud_simple(&scan).map_err(|e| e57_error(&e))?;
         points.intensity_to_color(false);
         points.normalize_intensity(false);
         for p in points {
@@ -77,6 +83,26 @@ pub fn read<R: Read + Seek>(r: R, origin: [f64; 3]) -> Result<PointCloud> {
         pc.set_attribute(COLUMN, Buffer::new(columns, vec![n]).map(Attribute::I32)?)?;
     }
     Ok(pc)
+}
+
+/// How far from 1 the norm of a pose quaternion may be. Rounded or single-precision writers
+/// stay below 1e-6; a larger error means the file does not hold a rotation.
+const MAX_QUATERNION_NORM_ERROR: f64 = 1e-3;
+
+/// `q` normalized, so that the pose is a rotation even when the file rounded its quaternion.
+fn unit(q: &::e57::Quaternion) -> Result<::e57::Quaternion> {
+    let norm = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+    if norm.is_nan() || (norm - 1.0).abs() > MAX_QUATERNION_NORM_ERROR {
+        return Err(format_error(format!(
+            "E57: a scan pose quaternion has the norm {norm}, not 1"
+        )));
+    }
+    Ok(::e57::Quaternion {
+        w: q.w / norm,
+        x: q.x / norm,
+        y: q.y / norm,
+        z: q.z / norm,
+    })
 }
 
 fn e57_error(e: &::e57::Error) -> Error {
@@ -280,5 +306,36 @@ mod tests {
             assert!(matches!(r, Err(Error::Format(_))), "{len}");
         }
         crate::io::tests::fuzz(&valid, |b| read_bytes(b, [0.0; 3]));
+    }
+
+    #[test]
+    fn pose_quaternions_are_normalized_or_rejected() {
+        let turn = |scale: f64| {
+            let mut p = pose(90.0, [1.0, 2.0, 3.0]);
+            for c in [&mut p.rotation.w, &mut p.rotation.z] {
+                *c *= scale;
+            }
+            two_scans(Some(p), [0.0; 3])
+        };
+        let unit = read_bytes(&turn(1.0), [0.0; 3]).unwrap();
+        // (1.5, -2, 0.25) turned by 90 degrees about z and moved by (1, 2, 3).
+        let first = &unit.positions().as_slice().unwrap()[..3];
+        for (a, b) in first.iter().zip([3.0, 3.5, 3.25]) {
+            assert!((a - b).abs() < 1e-6, "{a} {b}");
+        }
+        for scale in [1.0 + 9e-4, 1.0 - 9e-4] {
+            let back = read_bytes(&turn(scale), [0.0; 3]).unwrap();
+            let got = back.positions().as_slice().unwrap();
+            for (a, b) in got.iter().zip(unit.positions().as_slice().unwrap()) {
+                assert!((a - b).abs() < 1e-6, "{scale}: {a} {b}");
+            }
+        }
+        for scale in [1.0 + 1.1e-3, 0.5, 0.0, f64::NAN] {
+            let r = read_bytes(&turn(scale), [0.0; 3]);
+            assert!(
+                matches!(&r, Err(Error::Format(m)) if m.contains("quaternion")),
+                "{scale}"
+            );
+        }
     }
 }

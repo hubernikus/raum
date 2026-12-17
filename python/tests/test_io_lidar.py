@@ -240,3 +240,32 @@ def test_reads_every_laspy_format(
         np.testing.assert_array_equal(got["colors"], rgb.astype(np.float32))
     else:
         assert "colors" not in got
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_gps_time_type_matches_laspy(tmp_path: Path, name: str) -> None:
+    """Adjusted standard GPS time reads into its own attributes, and laspy sees the type."""
+    laspy = pytest.importorskip("laspy")
+    header = laspy.LasHeader(point_format=1, version="1.4")
+    header.global_encoding.gps_time_type = laspy.header.GpsTimeType.STANDARD
+    las = laspy.LasData(header)
+    las.x = np.arange(4.0)
+    las.gps_time = np.array([-1.5, 0.0, 3.25e8 + 0.5, 4.5e8])
+    path = tmp_path / f"laspy_{name}"
+    las.write(str(path))
+    back = raum.io.read(path)
+    assert "gps_time_s" not in back.attributes
+    got = back.attributes
+    seconds = got["adjusted_gps_time_s"] + got["adjusted_gps_time_ns"] * 1e-9
+    np.testing.assert_array_equal(seconds, las.gps_time)
+
+    ours = tmp_path / name
+    raum.io.write(ours, back)
+    theirs = laspy.read(ours)
+    assert theirs.header.global_encoding.gps_time_type == laspy.header.GpsTimeType.STANDARD
+    np.testing.assert_array_equal(np.asarray(theirs.gps_time), las.gps_time)
+    week = sample(4)
+    raum.io.write(ours, week)
+    assert (
+        laspy.read(ours).header.global_encoding.gps_time_type == laspy.header.GpsTimeType.WEEK_TIME
+    )
