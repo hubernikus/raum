@@ -205,7 +205,7 @@ def test_reads_every_laspy_format(
     header = laspy.LasHeader(point_format=point_format, version=version)
     header.offsets = np.array(ORIGIN)
     header.scales = np.array([0.01, 0.001, 0.0005])
-    header.add_extra_dim(laspy.ExtraBytesParams(name="extra", type=np.uint32))
+    header.add_extra_dim(laspy.ExtraBytesParams(name="extra", type="u4"))
     las = laspy.LasData(header)
     rng = np.random.default_rng(point_format)
     n = 300
