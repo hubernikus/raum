@@ -1,14 +1,16 @@
-//! Times normal and covariance estimation: `cargo bench -p raum --bench features`.
+//! Times normal and covariance estimation and FPFH: `cargo bench -p raum --bench features`.
 //!
 //! 1M random points in the unit cube projected onto the unit sphere, at 1 thread and all
-//! threads; each timing includes the kd-tree build and is the best of three runs.
+//! threads; each timing includes the kd-tree build and is the best of three runs. FPFH runs on
+//! their 1 cm voxel centroids with KISS-Matcher's radii (3 and 5 voxels).
 #![expect(clippy::print_stdout, reason = "a benchmark reports its timings")]
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use raum::PointCloud;
-use raum::features::{Search, estimate_covariances, estimate_normals};
+use raum::features::{FasterPfh, Search, estimate_covariances, estimate_normals, faster_pfh, fpfh};
+use raum::filter::voxel_downsample;
 
 fn sphere_points(n: usize, mut state: u64) -> Vec<f32> {
     let mut unit = move || {
@@ -69,5 +71,25 @@ fn main() {
                  covariances {covs:8.1} ms   search only {search_only:8.1} ms"
             );
         }
+        let voxel = 0.01;
+        let mut centroids = voxel_downsample(&cloud, voxel)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .0;
+        estimate_normals(&mut centroids, Search::Knn(20)).unwrap_or_else(|e| unreachable!("{e}"));
+        let params = FasterPfh {
+            normal_radius: 3.0 * voxel,
+            fpfh_radius: 5.0 * voxel,
+            max_linearity: 1.0,
+        };
+        let search = Search::Hybrid {
+            radius: 5.0 * voxel,
+            k: 100,
+        };
+        let faster = pool.install(|| time(|| faster_pfh(&centroids, params)));
+        let open3d = pool.install(|| time(|| fpfh(&centroids, search)));
+        println!(
+            "{} centroids {threads:>2} threads   faster_pfh {faster:8.1} ms   fpfh {open3d:8.1} ms",
+            centroids.len()
+        );
     }
 }
