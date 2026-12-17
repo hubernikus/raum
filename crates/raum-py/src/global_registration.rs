@@ -167,6 +167,7 @@ fn seed(Num(v): Num<i64>) -> PyResult<u64> {
 /// checkers; off when `None`), and otherwise counts the source points with a target point
 /// within `max_correspondence_distance` metres, inclusive. The best count, then the lowest
 /// RMSE, wins; `confidence` caps the iterations as in `Open3D`, `max_iterations` bounds them.
+/// Unlike `Open3D`, the winner is refitted on all its inlier correspondences.
 /// Samples come from `seed`; the result is the same for every thread count. Nearly collinear
 /// samples and correspondences with non-finite points are skipped. Runs without the GIL.
 #[pyfunction]

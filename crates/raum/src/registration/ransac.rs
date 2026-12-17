@@ -144,8 +144,9 @@ impl Scored {
 /// source points whose nearest target point lies within `max_correspondence_distance`. The
 /// hypothesis with the most such points, then the lowest RMSE, wins, as in `Open3D`. After an
 /// improvement with `w` the share of inlier correspondences, the iterations are capped at
-/// `log(1 - confidence) / log(1 - w^n)`. There is no refinement afterwards; run [`super::icp`]
-/// from the result for that.
+/// `log(1 - confidence) / log(1 - w^n)`. The winner is refitted once on all its inlier
+/// correspondences, which `Open3D` does not do; [`super::icp`] from the result refines it
+/// further on the whole clouds.
 ///
 /// Unlike `Open3D`, a sample never repeats a correspondence, samples whose source or target
 /// points are nearly collinear are skipped (their rotation about the line is undetermined),
@@ -228,7 +229,19 @@ pub fn ransac(
             }
         }
     }
-    if let Some(b) = best {
+    if let Some(mut b) = best {
+        // The minimal sample fits its own noise; refitting on all inlier correspondences
+        // averages it out (Fischler and Bolles 1981). Open3D returns the sample's fit.
+        let pairs: Vec<_> = inliers(src, tgt, correspondences, &b.pose, max2)
+            .iter()
+            .map(|&k| correspondences[k as usize])
+            .collect();
+        if let Some(refit) = fit(src, tgt, &pairs)
+            .map(|pose| score(src, &tree, &pose, max2))
+            .filter(|r| r.inliers > 0)
+        {
+            b = refit;
+        }
         out.pose = b.pose;
         out.transform = b.pose.cast();
         out.valid = true;

@@ -2,7 +2,7 @@
 //! and too small sets, invalid input, and the same result at every thread count.
 #![cfg(test)]
 
-use raum::nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
+use raum::nalgebra::{Isometry3, Matrix3, Point3, Translation3, UnitQuaternion, Vector3};
 use raum::registration::{Pruning, Ransac, RansacSettings, Robust, RobustSettings, ransac, robust};
 use raum::{Error, PointCloud};
 
@@ -141,6 +141,50 @@ fn ransac_recovers_the_pose_up_to_90_percent_outliers() {
         assert!(
             r.validations <= r.iterations && r.iterations < 100_000,
             "{r:?}"
+        );
+    }
+}
+
+/// The least-squares rigid transform of the correspondences `c` (Kabsch), in f64.
+fn kabsch(s: &PointCloud, t: &PointCloud, c: &[[u32; 2]]) -> Isometry3<f64> {
+    let point = |cloud: &PointCloud, i: u32| {
+        let p = cloud.positions().as_slice().unwrap();
+        let i = i as usize * 3;
+        Vector3::new(p[i], p[i + 1], p[i + 2]).cast::<f64>()
+    };
+    let (p, q): (Vec<_>, Vec<_>) = c.iter().map(|&[i, j]| (point(s, i), point(t, j))).unzip();
+    let w = f64::from(u32::try_from(c.len()).unwrap());
+    let (mp, mq) = (
+        p.iter().sum::<Vector3<f64>>() / w,
+        q.iter().sum::<Vector3<f64>>() / w,
+    );
+    let h: Matrix3<f64> = p
+        .iter()
+        .zip(&q)
+        .map(|(p, q)| (q - mq) * (p - mp).transpose())
+        .sum();
+    let svd = h.svd(true, true);
+    let (u, v_t) = (svd.u.unwrap(), svd.v_t.unwrap());
+    let mut flip = Matrix3::identity();
+    if (u * v_t).determinant() < 0.0 {
+        let k = svd.singular_values.imin();
+        flip[(k, k)] = -1.0;
+    }
+    let r = UnitQuaternion::from_matrix(&(u * flip * v_t));
+    Isometry3::from_parts(Translation3::from(mq - r * mp), r)
+}
+
+#[test]
+fn ransac_refits_the_winner_on_all_its_inliers() {
+    for (inliers, seed) in [(200, 2), (40, 3)] {
+        let (s, t, c) = problem(400, 400, inliers, seed);
+        let r = ransac(&s, &t, &c, &ransac_settings()).unwrap();
+        assert_eq!(r.inliers, first(inliers));
+        let expected = kabsch(&s, &t, &c[..inliers]);
+        let d = expected.inverse() * r.pose;
+        assert!(
+            d.rotation.angle() < 1e-9 && d.translation.vector.norm() < 1e-9,
+            "{inliers}: {d:?}"
         );
     }
 }
