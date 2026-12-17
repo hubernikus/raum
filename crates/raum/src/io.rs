@@ -17,9 +17,9 @@
 //!   and points with NaN coordinates are kept, so indices still map to pixels.
 //!   `VIEWPOINT` is ignored; padding fields named `_` are skipped.
 //!   Writing produces binary or ascii with `HEIGHT 1`.
-//! - LAS 1.0 to 1.4 and LAZ, through the `las` and `laz` crates, every point format.
+//! - LAS 1.0 to 1.4 with point formats 0 to 10, and LAZ through the `laz` crate.
 //!   Writing produces LAS 1.4 with point format 0 to 3, or 6 and 7 when needed; see
-//!   [`las::write`]. Waveforms, extra bytes and fields not listed below are not read.
+//!   [`las::write`]. Waveforms, extra bytes and fields not listed below are skipped.
 //! - E57, through the `e57` crate: every scan becomes one cloud of a batch with its pose
 //!   applied; see [`e57::read`]. Images and fields not listed below are not read.
 //!

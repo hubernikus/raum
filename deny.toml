@@ -23,8 +23,7 @@ unused-allowed-license = "allow"
 # Transitive duplicates (two syn majors) are not worth a failing or noisy lint.
 multiple-versions = "allow"
 deny = [
-    # chrono (through las) reaches cc only via iana-time-zone-haiku, a Haiku-only dependency.
-    { crate = "cc", reason = "no C/C++ in the build", wrappers = ["iana-time-zone-haiku"] },
+    { crate = "cc", reason = "no C/C++ in the build" },
     { crate = "cmake", reason = "no C/C++ in the build" },
     { crate = "cxx", reason = "no C/C++ in the build" },
     { crate = "cxx-build", reason = "no C/C++ in the build" },

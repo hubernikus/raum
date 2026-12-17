@@ -182,3 +182,61 @@ def test_pye57_parity(tmp_path: Path) -> None:
         [np.stack([s["colorRed"], s["colorGreen"], s["colorBlue"]], 1) for s in expect]
     )
     np.testing.assert_allclose(pc.attributes["colors"], rgb / 255, atol=1e-6, rtol=0)
+
+
+FIRST_EXTENDED_FORMAT = 6
+LASPY_FORMATS = [
+    (version, point_format, ext)
+    for version, formats in [("1.1", 2), ("1.2", 4), ("1.3", 6), ("1.4", 11)]
+    for point_format in range(formats)
+    for ext in ["las", "laz"]
+]
+
+
+@pytest.mark.parametrize(("version", "point_format", "ext"), LASPY_FORMATS)
+def test_reads_every_laspy_format(
+    tmp_path: Path, version: str, point_format: int, ext: str
+) -> None:
+    """Check that raum reads exactly what laspy writes, in every version and point format.
+
+    Every file carries an extra-bytes dimension, which raum skips by the record length.
+    """
+    laspy = pytest.importorskip("laspy")
+    header = laspy.LasHeader(point_format=point_format, version=version)
+    header.offsets = np.array(ORIGIN)
+    header.scales = np.array([0.01, 0.001, 0.0005])
+    header.add_extra_dim(laspy.ExtraBytesParams(name="extra", type=np.uint32))
+    las = laspy.LasData(header)
+    rng = np.random.default_rng(point_format)
+    n = 300
+    las.X, las.Y, las.Z = rng.integers(-(2**20), 2**20, (3, n))
+    las.intensity = rng.integers(0, 65536, n)
+    extended = point_format >= FIRST_EXTENDED_FORMAT
+    las.classification = rng.integers(0, 256 if extended else 32, n)
+    las.return_number = rng.integers(0, 16 if extended else 8, n)
+    las.number_of_returns = rng.integers(0, 16 if extended else 8, n)
+    las.extra = rng.integers(0, 2**32, n, dtype=np.uint32)
+    names = set(las.point_format.dimension_names)
+    if "gps_time" in names:
+        las.gps_time = 4e8 + rng.random(n) * 1e3
+    if "red" in names:
+        las.red, las.green, las.blue = rng.integers(0, 65536, (3, n))
+    path = tmp_path / f"laspy.{ext}"
+    las.write(str(path))
+
+    back = raum.io.read(path, origin=ORIGIN)
+    expect = np.stack([las.x, las.y, las.z], axis=1) - np.array(ORIGIN)
+    np.testing.assert_array_equal(back.positions, expect.astype(np.float32))
+    got = back.attributes
+    for field in ["intensity", "classification", "return_number", "number_of_returns"]:
+        np.testing.assert_array_equal(got[field], np.asarray(las[field]), err_msg=field)
+    if "gps_time" in names:
+        seconds = got["gps_time_s"] + got["gps_time_ns"] * 1e-9
+        np.testing.assert_array_equal(seconds, np.asarray(las.gps_time))
+    else:
+        assert "gps_time_s" not in got
+    if "red" in names:
+        rgb = np.stack([las.red, las.green, las.blue], axis=1) / 65535
+        np.testing.assert_array_equal(got["colors"], rgb.astype(np.float32))
+    else:
+        assert "colors" not in got
