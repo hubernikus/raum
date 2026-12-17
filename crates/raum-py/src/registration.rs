@@ -124,13 +124,17 @@ impl RegistrationResult {
     }
 }
 
-/// The transforms of `init`: identity when `None`, else a `[4, 4]` matrix, or `[B, 4, 4]` when
-/// `batched`.
-fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Transform>> {
-    let Some(init) = init else {
+/// The transforms of the argument `name`: identity when `None`, else a `[4, 4]` matrix, or
+/// `[B, 4, 4]` when `batched`.
+pub(crate) fn transforms(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    batched: bool,
+) -> PyResult<Vec<Transform>> {
+    let Some(obj) = obj else {
         return Ok(vec![Transform::identity()]);
     };
-    let (data, shape) = array::copy::<f64>(&array::cast::<f64>(&array::ndarray(init)?, "init")?)?;
+    let (data, shape) = array::copy::<f64>(&array::cast::<f64>(&array::ndarray(obj)?, name)?)?;
     let ok = match shape[..] {
         [4, 4] => true,
         [_, 4, 4] => batched,
@@ -143,7 +147,7 @@ fn transforms(init: Option<&Bound<'_, PyAny>>, batched: bool) -> PyResult<Vec<Tr
             "(4, 4)"
         };
         return Err(PyValueError::new_err(format!(
-            "expected init of shape {want}, got {shape:?}"
+            "expected {name} of shape {want}, got {shape:?}"
         )));
     }
     data.as_chunks::<16>()
@@ -341,7 +345,7 @@ fn icp(
         lambda_geometric,
         degeneracy_threshold,
     )?;
-    let init = transforms(init, false)?;
+    let init = transforms(init, "init", false)?;
     let mut out = run(py, source, target, &init, &s)?;
     Ok(RegistrationResult(out.remove(0)))
 }
@@ -398,7 +402,7 @@ fn icp_batch(
         lambda_geometric,
         degeneracy_threshold,
     )?;
-    let init = transforms(init, true)?;
+    let init = transforms(init, "init", true)?;
     Ok(run(py, source, target, &init, &s)?
         .into_iter()
         .map(RegistrationResult)
@@ -420,7 +424,7 @@ fn evaluate_registration(
     let max_dist = f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
     single(source, "source")?;
     single(target, "target")?;
-    let tf = transforms(transformation, false)?;
+    let tf = transforms(transformation, "transformation", false)?;
     let (source, target) = (&source.0, &target.0);
     let e = py
         .detach(|| registration::evaluate(source, target, &tf, max_dist))

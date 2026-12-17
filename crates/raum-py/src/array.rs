@@ -33,6 +33,11 @@ impl Dtype for f64 {
     const TYPESTR: &'static str = "f8";
 }
 
+impl Dtype for u8 {
+    const NAME: &'static str = "uint8";
+    const TYPESTR: &'static str = "u1";
+}
+
 impl Dtype for i32 {
     const NAME: &'static str = "int32";
     const TYPESTR: &'static str = "i4";
@@ -206,10 +211,15 @@ pub(crate) fn copy_out<'py, T: Dtype>(
     data: &[T],
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
+    // pyo3 buffers reject 0-d arrays, so a scalar goes through a [1] array.
+    let flat: &[usize] = if shape.is_empty() { &[1] } else { shape };
     let arr = py
         .import("numpy")?
-        .call_method1("empty", (PyTuple::new(py, shape)?, T::NAME))?;
+        .call_method1("empty", (PyTuple::new(py, flat)?, T::NAME))?;
     PyBuffer::<T>::get(&arr)?.copy_from_slice(py, data)?;
+    if shape.is_empty() {
+        return arr.call_method1("reshape", (PyTuple::empty(py),));
+    }
     Ok(arr)
 }
 

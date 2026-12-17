@@ -1,18 +1,22 @@
-//! Collision shapes: primitives and convex polytopes with their mass properties, ported from
-//! rucoal, a Rust port of coal.
+//! Collision shapes, their mass properties, and distance and collision queries between two
+//! posed shapes, ported from rucoal, a Rust port of coal.
 //!
-//! Shapes store f32 like the rest of raum; every computation widens them to f64 and runs
-//! rucoal's f64 kernel, then rounds the result to f32 once. Lengths are in meters, mass
-//! properties assume unit density. Distance and collision queries follow in later releases.
+//! Shapes and poses store f32 like the rest of raum; every computation widens them to f64 and
+//! runs rucoal's f64 kernel (GJK and EPA for the queries), then rounds the result to f32 once.
+//! Lengths are in meters, mass properties assume unit density.
 
 mod kernel;
 
 use std::sync::Arc;
 
 use nalgebra::{Matrix3, Vector3};
+use rayon::prelude::*;
 
-use crate::core::{Error, Result};
-use kernel::math::{Triangle, Vec3s};
+use crate::core::{Error, Result, Transform};
+use kernel::collision_data::{CollisionRequest, DistanceRequest};
+use kernel::math::{Transform3s, Triangle, Vec3s};
+use kernel::narrowphase::gjk_solver::GjkSolver;
+use kernel::narrowphase::support_functions::ShapeRef;
 use kernel::shape::{self as k, MassProperties};
 
 /// A collision shape in its own frame.
@@ -211,21 +215,40 @@ impl Shape {
         Ok(Self::Halfspace { normal, offset })
     }
 
-    /// Runs `f` on the f64 kernel shape.
-    fn mass<T>(&self, f: impl FnOnce(&dyn MassProperties) -> T) -> T {
+    /// Runs `f` on the f64 kernel shape, as mass properties and, for bounded shapes, as the
+    /// convex shape GJK works on.
+    fn kernel<T>(&self, f: impl FnOnce(&dyn MassProperties, Option<ShapeRef<'_>>) -> T) -> T {
+        macro_rules! bounded {
+            ($shape:expr) => {{
+                let s = $shape;
+                f(&s, Some((&s).into()))
+            }};
+        }
         let w = f64::from;
         match self {
-            Self::Sphere { radius } => f(&k::Sphere::new(w(*radius))),
-            Self::Box { size } => f(&k::Box::new(w(size.x), w(size.y), w(size.z))),
-            Self::Ellipsoid { radii } => f(&k::Ellipsoid::new(w(radii.x), w(radii.y), w(radii.z))),
-            Self::Capsule { radius, length } => f(&k::Capsule::new(w(*radius), w(*length))),
-            Self::Cone { radius, length } => f(&k::Cone::new(w(*radius), w(*length))),
-            Self::Cylinder { radius, length } => f(&k::Cylinder::new(w(*radius), w(*length))),
-            Self::Triangle { .. } => f(&k::TriangleP),
-            Self::Plane { .. } => f(&k::Plane),
-            Self::Halfspace { .. } => f(&k::Halfspace),
-            Self::Convex(c) => f(&c.0),
+            Self::Sphere { radius } => bounded!(k::Sphere::new(w(*radius))),
+            Self::Box { size } => bounded!(k::Box::new(w(size.x), w(size.y), w(size.z))),
+            Self::Ellipsoid { radii } => {
+                bounded!(k::Ellipsoid::new(w(radii.x), w(radii.y), w(radii.z)))
+            }
+            Self::Capsule { radius, length } => bounded!(k::Capsule::new(w(*radius), w(*length))),
+            Self::Cone { radius, length } => bounded!(k::Cone::new(w(*radius), w(*length))),
+            Self::Cylinder { radius, length } => {
+                bounded!(k::Cylinder::new(w(*radius), w(*length)))
+            }
+            Self::Triangle { vertices } => {
+                let [v0, v1, v2] = vertices.map(|v| widen(&v));
+                bounded!(k::TriangleP::new(v0, v1, v2))
+            }
+            Self::Plane { .. } => f(&k::Plane, None),
+            Self::Halfspace { .. } => f(&k::Halfspace, None),
+            Self::Convex(c) => f(&c.0, Some(ShapeRef::Convex(&c.0.base))),
         }
+    }
+
+    /// Runs `f` on the f64 kernel shape.
+    fn mass<T>(&self, f: impl FnOnce(&dyn MassProperties) -> T) -> T {
+        self.kernel(|m, _| f(m))
     }
 
     /// The volume in cubic meters: 0 for triangles, planes, half-spaces and hulls built
@@ -340,6 +363,147 @@ impl From<Convex> for Shape {
     }
 }
 
+/// The distance between two posed shapes, in the world frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Distance {
+    /// The signed distance in meters: negative when the shapes overlap, then minus the
+    /// penetration depth.
+    pub distance: f32,
+    /// The nearest points on the first and the second shape; when the shapes overlap, the
+    /// points of deepest penetration.
+    pub points: [Vector3<f32>; 2],
+    /// The unit normal pointing from the first to the second shape.
+    pub normal: Vector3<f32>,
+}
+
+/// The number of pose pairs: `poses_a[i]` pairs with `poses_b[i]`, and a single pose pairs
+/// with every pose on the other side.
+fn pairs(n_a: usize, n_b: usize) -> Result<usize> {
+    match (n_a, n_b) {
+        (1, n) | (n, 1) => Ok(n),
+        (a, b) if a == b => Ok(a),
+        (a, b) => Err(Error::Shape(format!(
+            "{a} and {b} poses do not pair up; pass as many of each, or one on either side"
+        ))),
+    }
+}
+
+/// Runs `query` on every pose pair of the kernel forms of `a` and `b` in parallel, with one
+/// solver per worker.
+fn pose_pairs<T: Send>(
+    a: &Shape,
+    poses_a: &[Transform],
+    b: &Shape,
+    poses_b: &[Transform],
+    solver: impl Fn() -> GjkSolver + Sync,
+    query: impl Fn(&mut GjkSolver, ShapeRef<'_>, &Transform3s, ShapeRef<'_>, &Transform3s) -> Result<T>
+    + Sync,
+) -> Result<Vec<T>> {
+    let n = pairs(poses_a.len(), poses_b.len())?;
+    let pose = |poses: &[Transform], i: usize| {
+        Transform3s::from_pose(&poses[if poses.len() == 1 { 0 } else { i }])
+    };
+    a.kernel(|_, ka| {
+        b.kernel(|_, kb| {
+            let (Some(ka), Some(kb)) = (ka, kb) else {
+                return Err(Error::Value(
+                    "distance and collision queries take bounded shapes; planes and half-spaces \
+                     are not supported yet"
+                        .into(),
+                ));
+            };
+            (0..n)
+                .into_par_iter()
+                .map_init(&solver, |s, i| {
+                    query(s, ka, &pose(poses_a, i), kb, &pose(poses_b, i))
+                })
+                .collect()
+        })
+    })
+}
+
+/// The signed distance between shape `a` at each of `poses_a` and shape `b` at each of
+/// `poses_b`, with the nearest points and the normal, as coal's `distance` with a default
+/// `DistanceRequest`: GJK, then EPA for the penetration depth of overlapping shapes, precise
+/// to 1e-6 m. Poses pair up as in [`collide`].
+///
+/// Where EPA cannot run, as for two spheres with the same center or capsules whose segments
+/// overlap, the distance is -inf and the points and normal are NaN, as with coal's GJK solver;
+/// coal answers those pairs in closed form, which raum does not port yet.
+///
+/// # Errors
+/// [`Error::Shape`] if the pose counts do not pair up, [`Error::Value`] for a plane or
+/// half-space.
+pub fn distance(
+    a: &Shape,
+    poses_a: &[Transform],
+    b: &Shape,
+    poses_b: &[Transform],
+) -> Result<Vec<Distance>> {
+    let request = DistanceRequest::default();
+    pose_pairs(
+        a,
+        poses_a,
+        b,
+        poses_b,
+        || GjkSolver::from_distance_request(&request),
+        |solver, ka, tfa, kb, tfb| {
+            let d = solver.shape_distance(ka, tfa, kb, tfb, request.enable_signed_distance)?;
+            Ok(Distance {
+                distance: narrow(d.distance),
+                points: [to_f32(&d.p1), to_f32(&d.p2)],
+                normal: to_f32(&d.normal),
+            })
+        },
+    )
+}
+
+/// Whether shape `a` at each of `poses_a` collides with shape `b` at each of `poses_b`, as
+/// coal's `collide` with `security_margin` and `distance_upper_bound` set to
+/// `security_margin`: the shapes collide when their distance is at most `security_margin`
+/// meters (negative to require that much penetration). GJK stops as soon as it separates the
+/// shapes by more than the margin and EPA runs only for a negative margin, so this is faster
+/// than [`distance`].
+///
+/// `poses_a[i]` pairs with `poses_b[i]`; a single pose on either side pairs with every pose on
+/// the other.
+///
+/// # Errors
+/// [`Error::Shape`] if the pose counts do not pair up, [`Error::Value`] for a non-finite
+/// `security_margin`, a plane or a half-space.
+pub fn collide(
+    a: &Shape,
+    poses_a: &[Transform],
+    b: &Shape,
+    poses_b: &[Transform],
+    security_margin: f32,
+) -> Result<Vec<bool>> {
+    if !security_margin.is_finite() {
+        return Err(Error::Value(format!(
+            "the security margin must be finite, got {security_margin}"
+        )));
+    }
+    let request = CollisionRequest {
+        security_margin: f64::from(security_margin),
+        distance_upper_bound: f64::from(security_margin),
+        ..CollisionRequest::default()
+    };
+    // As coal's shape-shape collision without contacts: EPA runs only to check a negative
+    // margin against the penetration depth.
+    let penetration = request.security_margin < 0.0;
+    pose_pairs(
+        a,
+        poses_a,
+        b,
+        poses_b,
+        || GjkSolver::from_collision_request(&request),
+        |solver, ka, tfa, kb, tfb| {
+            let d = solver.shape_distance(ka, tfa, kb, tfb, penetration)?;
+            Ok(d.distance - request.security_margin <= request.query.collision_distance_threshold)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use nalgebra::Vector3;
@@ -419,5 +583,99 @@ mod tests {
         assert!(Convex::hull(&[Vector3::zeros(); 5], true).is_err());
         assert!(Convex::hull(&[Vector3::new(f32::NAN, 0.0, 0.0); 5], true).is_err());
         assert!(Convex::from_triangles(&cube, &[[0, 1, 9]]).is_err());
+    }
+
+    fn at(x: f32) -> Transform {
+        Transform::translation(x, 0.0, 0.0)
+    }
+
+    #[test]
+    fn sphere_distance_is_exact() {
+        let s = Shape::sphere(0.5).unwrap();
+        let d = distance(&s, &[at(0.0)], &s, &[at(3.0)]).unwrap();
+        assert_eq!(
+            d,
+            [Distance {
+                distance: 2.0,
+                points: [Vector3::new(0.5, 0.0, 0.0), Vector3::new(2.5, 0.0, 0.0)],
+                normal: Vector3::x(),
+            }]
+        );
+    }
+
+    #[test]
+    fn coincident_sphere_centers_leave_epa_without_an_answer() {
+        let s = Shape::sphere(0.5).unwrap();
+        let d = distance(&s, &[at(1.0)], &s, &[at(1.0)]).unwrap()[0];
+        assert_eq!(d.distance, f32::NEG_INFINITY);
+        assert!(
+            d.points
+                .iter()
+                .chain([&d.normal])
+                .all(|v| v.iter().all(|x| x.is_nan()))
+        );
+        assert_eq!(
+            collide(&s, &[at(1.0)], &s, &[at(1.0)], 0.0).unwrap(),
+            [true]
+        );
+    }
+
+    #[test]
+    fn triangle_distance() {
+        let t = Shape::triangle([Vector3::zeros(), Vector3::x(), Vector3::y()]).unwrap();
+        let s = Shape::sphere(0.5).unwrap();
+        let above = Transform::translation(0.25, 0.25, 1.0);
+        for (d, sign) in [
+            distance(&t, &[Transform::identity()], &s, &[above]).unwrap()[0],
+            distance(&s, &[above], &t, &[Transform::identity()]).unwrap()[0],
+        ]
+        .into_iter()
+        .zip([1.0_f32, -1.0])
+        {
+            assert!((d.distance - 0.5).abs() <= 1e-6, "{d:?}");
+            assert!((d.normal - sign * Vector3::z()).amax() <= 1e-6, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn box_penetration_and_pose_pairs() {
+        let b = Shape::cuboid(Vector3::repeat(1.0)).unwrap();
+        let d = distance(&b, &[at(0.0)], &b, &[at(0.75), at(2.0), at(-3.0)]).unwrap();
+        let got: Vec<f32> = d.iter().map(|d| d.distance).collect();
+        for (g, want) in got.iter().zip([-0.25, 1.0, 2.0]) {
+            assert!((g - want).abs() <= 1e-6, "{got:?}");
+        }
+        assert!((d[0].normal - Vector3::x()).amax() <= 1e-6);
+        assert!((d[2].normal + Vector3::x()).amax() <= 1e-6);
+        let swapped = distance(&b, &[at(0.75), at(2.0), at(-3.0)], &b, &[at(0.0)]).unwrap();
+        assert!((swapped[1].distance - 1.0).abs() <= 1e-6);
+        assert!(matches!(
+            distance(&b, &[at(0.0); 2], &b, &[at(1.0); 3]),
+            Err(Error::Shape(_))
+        ));
+        assert_eq!(distance(&b, &[], &b, &[at(1.0)]).unwrap(), []);
+        let plane = Shape::plane(Vector3::z(), 0.0).unwrap();
+        assert!(matches!(
+            distance(&b, &[at(0.0)], &plane, &[at(0.0)]),
+            Err(Error::Value(_))
+        ));
+    }
+
+    #[test]
+    fn collide_honors_the_security_margin() {
+        let b = Shape::cuboid(Vector3::repeat(1.0)).unwrap();
+        let gap = [at(0.0)];
+        let poses = [at(1.125), at(0.75)];
+        assert_eq!(collide(&b, &gap, &b, &poses, 0.0).unwrap(), [false, true]);
+        assert_eq!(collide(&b, &gap, &b, &poses, 0.25).unwrap(), [true, true]);
+        assert_eq!(
+            collide(&b, &gap, &b, &poses, -0.125).unwrap(),
+            [false, true]
+        );
+        assert_eq!(
+            collide(&b, &gap, &b, &poses, -0.375).unwrap(),
+            [false, false]
+        );
+        assert!(collide(&b, &gap, &b, &poses, f32::NAN).is_err());
     }
 }

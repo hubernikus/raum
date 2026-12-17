@@ -8,6 +8,36 @@
 use std::f64::consts::PI;
 
 use super::math::{Matrix3s, Vec3s};
+use crate::core::Error;
+
+/// Data every shape has: the radius of a sphere swept around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShapeBase {
+    swept_sphere_radius: f64,
+}
+
+impl ShapeBase {
+    /// Radius of the sphere swept around the shape, in meters.
+    pub(crate) const fn swept_sphere_radius(self) -> f64 {
+        self.swept_sphere_radius
+    }
+
+    /// Sets the swept-sphere radius.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if `radius` is negative.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "raum's public shapes have no swept sphere yet")
+    )]
+    pub(crate) fn set_swept_sphere_radius(&mut self, radius: f64) -> Result<(), Error> {
+        if radius < 0.0 {
+            return Err(Error::Value("Swept-sphere radius must be positive.".into()));
+        }
+        self.swept_sphere_radius = radius;
+        Ok(())
+    }
+}
 
 /// Volume, center of mass and inertia for unit density.
 ///
@@ -48,14 +78,36 @@ pub(crate) trait MassProperties {
     }
 }
 
-/// Triangle; it has no volume, so the mass properties need none of its data, and its vertices
-/// join with the narrowphase.
+/// Triangle given by its vertices.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct TriangleP;
+pub(crate) struct TriangleP {
+    /// Shape data.
+    pub(crate) base: ShapeBase,
+    /// First vertex.
+    pub(crate) a: Vec3s,
+    /// Second vertex.
+    pub(crate) b: Vec3s,
+    /// Third vertex.
+    pub(crate) c: Vec3s,
+}
+
+impl TriangleP {
+    /// Triangle with vertices `a`, `b`, `c`.
+    pub(crate) fn new(a: Vec3s, b: Vec3s, c: Vec3s) -> Self {
+        Self {
+            base: ShapeBase::default(),
+            a,
+            b,
+            c,
+        }
+    }
+}
 
 /// Box centered at the origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Box {
+    /// Shape data.
+    pub(crate) base: ShapeBase,
     /// Half side lengths in meters.
     pub(crate) half_side: Vec3s,
 }
@@ -64,6 +116,7 @@ impl Box {
     /// Box with side lengths `x`, `y`, `z`.
     pub(crate) fn new(x: f64, y: f64, z: f64) -> Self {
         Self {
+            base: ShapeBase::default(),
             half_side: Vec3s::new(x / 2.0, y / 2.0, z / 2.0),
         }
     }
@@ -72,20 +125,27 @@ impl Box {
 /// Sphere centered at the origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Sphere {
+    /// Shape data.
+    pub(crate) base: ShapeBase,
     /// Radius in meters.
     pub(crate) radius: f64,
 }
 
 impl Sphere {
     /// Sphere of radius `radius`.
-    pub(crate) const fn new(radius: f64) -> Self {
-        Self { radius }
+    pub(crate) fn new(radius: f64) -> Self {
+        Self {
+            base: ShapeBase::default(),
+            radius,
+        }
     }
 }
 
 /// Axis-aligned ellipsoid centered at the origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Ellipsoid {
+    /// Shape data.
+    pub(crate) base: ShapeBase,
     /// Radii along x, y, z in meters.
     pub(crate) radii: Vec3s,
 }
@@ -94,6 +154,7 @@ impl Ellipsoid {
     /// Ellipsoid with radii `rx`, `ry`, `rz`.
     pub(crate) fn new(rx: f64, ry: f64, rz: f64) -> Self {
         Self {
+            base: ShapeBase::default(),
             radii: Vec3s::new(rx, ry, rz),
         }
     }
@@ -106,6 +167,8 @@ macro_rules! round_shape {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, Default, PartialEq)]
         pub(crate) struct $name {
+            /// Shape data.
+            pub(crate) base: ShapeBase,
             /// Radius in meters.
             pub(crate) radius: f64,
             /// Half length in meters.
@@ -114,8 +177,8 @@ macro_rules! round_shape {
 
         impl $name {
             /// Shape of `radius` and length `lz`.
-            pub(crate) const fn new(radius: f64, lz: f64) -> Self {
-                Self { radius, half_length: lz / 2.0 }
+            pub(crate) fn new(radius: f64, lz: f64) -> Self {
+                Self { base: ShapeBase::default(), radius, half_length: lz / 2.0 }
             }
         }
     )*};
@@ -247,6 +310,7 @@ mod tests {
         assert_eq!(
             Cylinder::new(0.4, 1.0),
             Cylinder {
+                base: ShapeBase::default(),
                 radius: 0.4,
                 half_length: 0.5
             }
