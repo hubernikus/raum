@@ -301,6 +301,31 @@ impl KdTree {
         Ok(res)
     }
 
+    /// `f` of the index and the neighbors of the points `queries` of `cloud`, the cloud the tree
+    /// was [built from](KdTree::from_cloud), within their batch segments, in parallel; the
+    /// results are in the order of `queries`, whose indices must be in bounds.
+    pub(crate) fn map_at<T: Send>(
+        &self,
+        cloud: &PointCloud,
+        queries: &[u32],
+        k: usize,
+        r2: f32,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
+        let offsets = cloud.offsets();
+        Ok(queries
+            .par_iter()
+            .with_min_len(CHUNK)
+            .map_init(Vec::new, |out, &i| {
+                let i = i as usize;
+                let seg = offsets.partition_point(|&o| o <= i) - 1;
+                self.search(&self.roots[seg..=seg], points[i], k, r2, out);
+                f(i, out)
+            })
+            .collect())
+    }
+
     /// Writes the neighbors of `q` in the subtrees `roots` to `out`, ordered.
     fn search(&self, roots: &[u32], q: [f32; 3], k: usize, r2: f32, out: &mut Vec<Neighbor>) {
         out.clear();
