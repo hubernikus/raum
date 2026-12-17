@@ -15,7 +15,7 @@ pub const ROW: &str = "row";
 pub const COLUMN: &str = "column";
 
 /// Reads every scan of an E57 file as one cloud of a batch, in file order, with its pose
-/// applied; positions are the coordinates minus `origin`, in metres.
+/// applied; positions are the coordinates minus `origin`, in meters.
 ///
 /// Spherical coordinates are converted to Cartesian ones; points with neither, or only a
 /// direction, are left out, and [`ROW`] and [`COLUMN`] keep the grid position of the others.

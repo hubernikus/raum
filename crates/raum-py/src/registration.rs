@@ -17,7 +17,7 @@ struct RegistrationResult(Registration);
 /// A number argument under the rules of [`array::scalar`], as every binding takes numbers: a
 /// bool raises `TypeError`, which pyo3 prefixes with the argument name.
 #[derive(Debug, Clone, Copy)]
-struct Num<T>(T);
+pub(crate) struct Num<T>(pub(crate) T);
 
 impl<'py, T: array::Dtype> FromPyObject<'_, 'py> for Num<T> {
     type Error = PyErr;
@@ -106,6 +106,13 @@ impl RegistrationResult {
         array::copy_out(py, self.0.translation_eigenvalues.as_slice(), &[3])
     }
 
+    /// The number of degenerate directions at the final transform under
+    /// `degeneracy_threshold`; 0 when that is 0.
+    #[getter]
+    fn degenerate_directions(&self) -> usize {
+        self.0.degenerate_directions
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "RegistrationResult(converged={}, iterations={}, fitness={}, inlier_rmse={})",
@@ -163,6 +170,8 @@ fn settings(
     Num(relative_rmse): Num<f64>,
     voxel_size: Num<f64>,
     Num(voxel_neighbors): Num<i64>,
+    Num(lambda_geometric): Num<f64>,
+    Num(degeneracy_threshold): Num<f64>,
 ) -> PyResult<Settings> {
     let max_correspondence_distance =
         f32_arg(max_correspondence_distance, "max_correspondence_distance")?;
@@ -186,9 +195,16 @@ fn settings(
             voxel_size,
             neighbors,
         },
+        "symmetric" => Method::Symmetric,
+        "colored" => Method::Colored { lambda_geometric },
+        "normal_distributions" => Method::Ndt {
+            voxel_size,
+            neighbors,
+        },
         m => {
             return Err(PyValueError::new_err(format!(
-                "unknown method {m:?}; use point_to_point, point_to_plane, gicp or vgicp"
+                "unknown method {m:?}; use point_to_point, point_to_plane, gicp, vgicp, \
+                 symmetric, colored or normal_distributions"
             )));
         }
     };
@@ -225,6 +241,7 @@ fn settings(
         translation_eps: translation_epsilon,
         relative_fitness,
         relative_rmse,
+        degeneracy_threshold,
     })
 }
 
@@ -255,8 +272,13 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 ///
 /// `method` is `point_to_point`, `point_to_plane` (needs target normals), `gicp` or `vgicp`
 /// (need covariances of both clouds, e.g. from `preprocess_points` or
-/// `estimate_covariances(knn=..., plane_epsilon=1e-3)`); `vgicp` searches the voxel map of
-/// side `voxel_size` metres in the 1, 7 or 27 `voxel_neighbors`. Correspondences lie within
+/// `estimate_covariances(knn=..., plane_epsilon=1e-3)`), `symmetric` (Rusinkiewicz's symmetric
+/// ICP, needs normals of both clouds), `colored` (Park et al.'s colored ICP as `Open3D`, needs
+/// target normals and colors of both clouds; the geometric term weighs `lambda_geometric`, the
+/// photometric one the rest) or `normal_distributions` (NDT, the normal distributions
+/// transform against the Gaussians of the target points per voxel); `vgicp` and
+/// `normal_distributions` search the voxel map of side `voxel_size` meters in the 1, 7 or 27
+/// `voxel_neighbors`. Correspondences lie within
 /// `max_correspondence_distance` metres, inclusive. `optimizer` is `gauss_newton`,
 /// `levenberg_marquardt` (`small_gicp`'s default) or `closed_form` (point-to-point only, as
 /// `Open3D`). `kernel` is `huber`, `cauchy`, `geman_mcclure`, `tukey` or `welsch` with scale
@@ -264,14 +286,18 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 /// `max_iterations` steps, when a step rotates by at most `rotation_epsilon` radians and
 /// translates by at most `translation_epsilon` metres (`small_gicp`), or when fitness and
 /// RMSE change by less than `relative_fitness` and `relative_rmse` (`Open3D`); 0 in either
-/// threshold of a criterion turns that criterion off. Runs without the GIL.
+/// threshold of a criterion turns that criterion off. With `degeneracy_threshold` in (0, 1),
+/// directions of the information matrix (rotations scaled to point motions) whose eigenvalue is
+/// at most that fraction of the largest are degenerate: steps do not move along them and the
+/// result's `degenerate_directions` counts them. Runs without the GIL.
 #[pyfunction]
 #[pyo3(signature = (
     source, target, *, max_correspondence_distance, method = "point_to_point", init = None,
     max_iterations = Num(30), optimizer = "gauss_newton", kernel = None,
     kernel_scale = Num(1.0), rotation_epsilon = Num(0.1_f64.to_radians()),
     translation_epsilon = Num(1e-3), relative_fitness = Num(1e-6), relative_rmse = Num(1e-6),
-    voxel_size = Num(1.0), voxel_neighbors = Num(1)
+    voxel_size = Num(1.0), voxel_neighbors = Num(1), lambda_geometric = Num(0.968),
+    degeneracy_threshold = Num(0.0)
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -294,6 +320,8 @@ fn icp(
     relative_rmse: Num<f64>,
     voxel_size: Num<f64>,
     voxel_neighbors: Num<i64>,
+    lambda_geometric: Num<f64>,
+    degeneracy_threshold: Num<f64>,
 ) -> PyResult<RegistrationResult> {
     single(source, "source")?;
     single(target, "target")?;
@@ -310,6 +338,8 @@ fn icp(
         relative_rmse,
         voxel_size,
         voxel_neighbors,
+        lambda_geometric,
+        degeneracy_threshold,
     )?;
     let init = transforms(init, false)?;
     let mut out = run(py, source, target, &init, &s)?;
@@ -325,7 +355,8 @@ fn icp(
     max_iterations = Num(30), optimizer = "gauss_newton", kernel = None,
     kernel_scale = Num(1.0), rotation_epsilon = Num(0.1_f64.to_radians()),
     translation_epsilon = Num(1e-3), relative_fitness = Num(1e-6), relative_rmse = Num(1e-6),
-    voxel_size = Num(1.0), voxel_neighbors = Num(1)
+    voxel_size = Num(1.0), voxel_neighbors = Num(1), lambda_geometric = Num(0.968),
+    degeneracy_threshold = Num(0.0)
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -348,6 +379,8 @@ fn icp_batch(
     relative_rmse: Num<f64>,
     voxel_size: Num<f64>,
     voxel_neighbors: Num<i64>,
+    lambda_geometric: Num<f64>,
+    degeneracy_threshold: Num<f64>,
 ) -> PyResult<Vec<RegistrationResult>> {
     let s = settings(
         method,
@@ -362,6 +395,8 @@ fn icp_batch(
         relative_rmse,
         voxel_size,
         voxel_neighbors,
+        lambda_geometric,
+        degeneracy_threshold,
     )?;
     let init = transforms(init, true)?;
     Ok(run(py, source, target, &init, &s)?

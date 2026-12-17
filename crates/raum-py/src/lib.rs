@@ -5,6 +5,8 @@
 //! memory; `torch.from_dlpack` shares it. The `array` module explains why.
 
 mod array;
+mod features;
+mod region;
 mod registration;
 
 use std::path::PathBuf;
@@ -405,7 +407,7 @@ impl PointCloud {
     }
 }
 
-/// The optional `[3]` origin argument in metres, kept in f64.
+/// The optional `[3]` origin argument in meters, kept in f64.
 fn origin(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[f64; 3]>> {
     obj.map(|o| {
         let v = array::read::<f64>(o, "origin", &[Some(3)])?;
@@ -721,6 +723,8 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<KdTree>()?;
     add_filters(m)?;
     registration::register(m)?;
+    features::register(m)?;
+    region::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)
 }
