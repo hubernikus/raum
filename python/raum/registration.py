@@ -1,6 +1,6 @@
 """Registration.
 
-Local: point-to-point, point-to-plane, GICP and VGICP ICP, as small_gicp.
+Local: point-to-point, point-to-plane, GICP, VGICP, symmetric, colored ICP, NDT.
 Global, from given correspondences: `ransac` as Open3D's
 `registration_ransac_based_on_correspondence`, and `robust` as KISS-Matcher's `prune_and_solve`.
 """
