@@ -16,7 +16,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::math::{Matrix3s, Triangle, Vec3s};
-use super::shape::MassProperties;
+use super::narrowphase::support_functions::{ShapeSupportData, SupportOptions, get_convex_support};
+use super::shape::{MassProperties, ShapeBase};
 use crate::core::Error;
 
 /// An invalid argument, with coal's message.
@@ -58,16 +59,16 @@ impl Polygon for Vec<usize> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Neighbors {
     /// Start of each vertex's neighbors in `indices`, plus the total count at the end.
-    offsets: Vec<u32>,
+    pub(crate) offsets: Vec<u32>,
     /// Neighbor vertex indices of all vertices.
-    indices: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
 }
 
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "the support function of the next step walks the neighbors"
+        reason = "used by the carried-over rucoal tests; no public query needs it yet"
     )
 )]
 impl Neighbors {
@@ -85,9 +86,21 @@ impl std::ops::Index<usize> for Neighbors {
     }
 }
 
+/// Support points along fixed directions with their vertex indices, which warm start the
+/// support search of large convexes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SupportWarmStartPolytope {
+    /// Support points.
+    pub(crate) points: Vec<Vec3s>,
+    /// Vertex index of each support point.
+    pub(crate) indices: Vec<i32>,
+}
+
 /// Convex polytope given by its vertices.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ConvexBase {
+    /// Shape data.
+    pub(crate) base: ShapeBase,
     /// Vertices, shared between clones.
     pub(crate) points: Option<Arc<Vec<Vec3s>>>,
     /// Number of vertices.
@@ -102,6 +115,9 @@ pub(crate) struct ConvexBase {
     pub(crate) neighbors: Option<Arc<Neighbors>>,
     /// Center of the vertices.
     pub(crate) center: Vec3s,
+    /// Support warm starts; empty below [`ConvexBase::NUM_VERTICES_LARGE_CONVEX_THRESHOLD`]
+    /// vertices.
+    pub(crate) support_warm_starts: SupportWarmStartPolytope,
 }
 
 /// Convex polytope with explicit triangle faces.
@@ -126,6 +142,11 @@ fn points_of(convex: &ConvexBase) -> &[Vec3s] {
 }
 
 impl ConvexBase {
+    /// Number of vertices above which the support search climbs the vertex neighbors.
+    pub(crate) const NUM_VERTICES_LARGE_CONVEX_THRESHOLD: usize = 32;
+    /// Number of support warm starts.
+    pub(crate) const NUM_SUPPORT_WARM_STARTS: usize = 14;
+
     /// Sets the vertices, clears the face planes and recomputes the center.
     fn initialize(&mut self, points: Arc<Vec<Vec3s>>) -> Result<(), Error> {
         self.num_points = count(points.len())?;
@@ -193,7 +214,44 @@ impl ConvexBase {
         }
         convex.base.set_planes(&hull.planes)?;
         convex.base.neighbors = Some(Arc::new(neighbors));
+        convex.base.build_support_warm_start();
         Ok(convex)
+    }
+
+    /// Fills the support warm starts: the supports along the 6 axis directions and the
+    /// 8 diagonals. Only convexes with at least 32 vertices get them.
+    ///
+    /// Each search may warm start from the entries found before it, so ties on flat
+    /// faces resolve to the same vertex indices as a hill climb over the finished table.
+    pub(crate) fn build_support_warm_start(&mut self) {
+        if points_of(self).len() < Self::NUM_VERTICES_LARGE_CONVEX_THRESHOLD {
+            return;
+        }
+        let mut dirs = [Vec3s::zeros(); Self::NUM_SUPPORT_WARM_STARTS];
+        for i in 0..3 {
+            dirs[2 * i][i] = 1.0;
+            dirs[2 * i + 1][i] = -1.0;
+        }
+        let diagonals = [
+            Vec3s::new(1.0, 1.0, 1.0),
+            Vec3s::new(-1.0, 1.0, 1.0),
+            Vec3s::new(-1.0, -1.0, 1.0),
+            Vec3s::new(1.0, -1.0, 1.0),
+        ];
+        for (k, ei) in diagonals.iter().enumerate() {
+            dirs[6 + 2 * k] = *ei;
+            dirs[7 + 2 * k] = -ei;
+        }
+        let mut data = ShapeSupportData::default();
+        let mut hint = 0;
+        self.support_warm_starts.points.clear();
+        self.support_warm_starts.indices.clear();
+        for d in &dirs {
+            let s =
+                get_convex_support(self, d, &mut hint, &mut data, SupportOptions::NoSweptSphere);
+            self.support_warm_starts.points.push(s);
+            self.support_warm_starts.indices.push(hint);
+        }
     }
 
     /// Stores face planes `n . x + offset = 0` with outward unit normals `n`.
@@ -279,6 +337,7 @@ impl Convex {
         convex.num_polygons = count(polygons.len())?;
         convex.polygons = Some(polygons);
         convex.base.neighbors = Some(Arc::new(neighbors));
+        convex.base.build_support_warm_start();
         Ok(convex)
     }
 

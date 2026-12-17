@@ -1,10 +1,11 @@
 //! Python bindings of `raum::collision`, re-exported by `raum.collision`.
 
 use pyo3::prelude::*;
+use raum::Transform;
 use raum::collision::{self, Convex};
 use raum::nalgebra::{Matrix3, Vector3};
 
-use crate::registration::Num;
+use crate::registration::{Num, transforms};
 use crate::{array, py_err};
 
 /// The `[3]` float32 vector argument `name`.
@@ -211,6 +212,82 @@ impl Shape {
     }
 }
 
+/// The `[4, 4]` or `[N, 4, 4]` poses argument `name`, and whether it has the batch axis.
+fn poses(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<(Vec<Transform>, bool)> {
+    let batched = array::ndarray(obj)?.getattr("ndim")?.extract::<usize>()? == 3;
+    Ok((transforms(Some(obj), name, true)?, batched))
+}
+
+/// The poses of both shapes and the leading output axes: `[N]` if either has a batch axis.
+fn pose_pairs(
+    pose_a: &Bound<'_, PyAny>,
+    pose_b: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<Transform>, Vec<Transform>, bool)> {
+    let (a, batched_a) = poses(pose_a, "pose_a")?;
+    let (b, batched_b) = poses(pose_b, "pose_b")?;
+    Ok((a, b, batched_a || batched_b))
+}
+
+/// `(distance, points, normal)` between `shape_a` at `pose_a` and `shape_b` at `pose_b`, as
+/// coal's `distance`: the signed distance in meters (negative when the shapes overlap, then
+/// minus the penetration depth), the `[2, 3]` nearest points on `shape_a` and `shape_b`, and
+/// the `[3]` unit normal from `shape_a` to `shape_b`, all float32 in the world frame and
+/// precise to 1e-6 m. The poses are `[4, 4]` or `[N, 4, 4]` rigid transforms; `N` poses pair
+/// with `N` poses or with one, and the results then gain a leading `N` axis. Planes and
+/// half-spaces raise `ValueError`. Runs in parallel without the GIL.
+#[pyfunction]
+fn distance<'py>(
+    py: Python<'py>,
+    shape_a: &Shape,
+    pose_a: &Bound<'py, PyAny>,
+    shape_b: &Shape,
+    pose_b: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (a, b, batched) = pose_pairs(pose_a, pose_b)?;
+    let d = py
+        .detach(|| collision::distance(&shape_a.0, &a, &shape_b.0, &b))
+        .map_err(|e| py_err(&e))?;
+    let n: &[usize] = if batched { &[d.len()] } else { &[] };
+    let values: Vec<f32> = d.iter().map(|d| d.distance).collect();
+    let points: Vec<f32> = d
+        .iter()
+        .flat_map(|d| d.points.iter().flat_map(|p| p.iter().copied()))
+        .collect();
+    let normals: Vec<f32> = d.iter().flat_map(|d| d.normal.iter().copied()).collect();
+    Ok((
+        array::copy_out(py, &values, n)?,
+        array::copy_out(py, &points, &[n, &[2, 3]].concat())?,
+        array::copy_out(py, &normals, &[n, &[3]].concat())?,
+    ))
+}
+
+/// Whether `shape_a` at `pose_a` collides with `shape_b` at `pose_b`, as coal's `collide`: the
+/// shapes collide when their distance is at most `security_margin` meters (negative to
+/// require that much penetration). Poses pair as in `distance`; the result is a bool array of
+/// shape `[]` or `[N]`. Planes and half-spaces raise `ValueError`. Runs in parallel without
+/// the GIL.
+#[pyfunction]
+#[pyo3(signature = (shape_a, pose_a, shape_b, pose_b, *, security_margin = Num(0.0)))]
+fn collide<'py>(
+    py: Python<'py>,
+    shape_a: &Shape,
+    pose_a: &Bound<'py, PyAny>,
+    shape_b: &Shape,
+    pose_b: &Bound<'py, PyAny>,
+    security_margin: Num<f32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (a, b, batched) = pose_pairs(pose_a, pose_b)?;
+    let hits = py
+        .detach(|| collision::collide(&shape_a.0, &a, &shape_b.0, &b, security_margin.0))
+        .map_err(|e| py_err(&e))?;
+    let n: &[usize] = if batched { &[hits.len()] } else { &[] };
+    // pyo3 buffers have no bool element; numpy bools are bytes holding 0 or 1.
+    let bytes: Vec<u8> = hits.into_iter().map(u8::from).collect();
+    array::copy_out(py, &bytes, n)?.call_method1("view", ("bool",))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Shape>()
+    m.add_class::<Shape>()?;
+    m.add_function(wrap_pyfunction!(distance, m)?)?;
+    m.add_function(wrap_pyfunction!(collide, m)?)
 }

@@ -1166,3 +1166,108 @@ def _hull_coal(d: Data, _threads: int) -> Timed:
 def _hull_scipy(d: Data, _threads: int) -> Timed:
     spatial = need("scipy.spatial")
     return Timed(lambda: spatial.ConvexHull(d.points.astype(np.float64)))
+
+
+# Collision queries: the convex hull of the cloud, centered, against a capsule of a fifth of the
+# diagonal at POSE_PAIRS random poses within half the diagonal, about half of them colliding.
+POSE_PAIRS = 10_000
+
+
+def collision_scene(d: Data) -> tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32]]:
+    """Return the hull vertices and triangles, and the `[POSE_PAIRS, 4, 4]` capsule poses."""
+    shape = raum_module().collision.Shape
+    points = d.points - (d.points.max(0) + d.points.min(0)) / 2
+    hull = shape.convex_hull(points, keep_triangles=True)
+    rotation = need("scipy.spatial.transform").Rotation
+    rng = np.random.default_rng(0)
+    poses = np.tile(np.eye(4), (POSE_PAIRS, 1, 1))
+    poses[:, :3, :3] = rotation.random(POSE_PAIRS, random_state=rng).as_matrix()
+    poses[:, :3, 3] = rng.uniform(-0.5, 0.5, size=(POSE_PAIRS, 3)) * d.diagonal_m
+    return hull.vertices, hull.triangles, poses.astype(np.float32)
+
+
+def capsule_size(d: Data) -> tuple[float, float]:
+    """Return the capsule radius and length: a tenth and a fifth of the diagonal."""
+    return d.diagonal_m / 10, d.diagonal_m / 5
+
+
+def raum_scene(d: Data) -> tuple[Any, Any, NDArray[np.float32]]:
+    """Return raum's hull and capsule shapes and the capsule poses."""
+    shape = raum_module().collision.Shape
+    vertices, triangles, poses = collision_scene(d)
+    return shape.convex(vertices, triangles), shape.capsule(*capsule_size(d)), poses
+
+
+def coal_scene(d: Data) -> tuple[Any, Any, list[Any]]:
+    """Return coal's hull and capsule, from the same vertices and triangles, and the poses."""
+    coal = need("coal")
+    vertices, triangles, poses = collision_scene(d)
+    points, tris = coal.StdVec_Vec3s(), coal.StdVec_Triangle()
+    for p in vertices.astype(np.float64):
+        points.append(p)
+    for t in triangles:
+        tris.append(coal.Triangle(*map(int, t)))
+    tfs = [
+        coal.Transform3s(m[:3, :3].astype(np.float64), m[:3, 3].astype(np.float64)) for m in poses
+    ]
+    return coal.Convex(points, tris), coal.Capsule(*capsule_size(d)), tfs
+
+
+def distance_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's
+    """Report the mean signed distance and the overlapping fraction."""
+    d = np.asarray(result[0] if isinstance(result, tuple) else result, dtype=np.float64)
+    return {"mean_distance_m": float(d.mean()), "overlapping": float(np.mean(d < 0))}
+
+
+collision_distance = task("collision_distance", metrics=distance_metrics)
+
+
+@collision_distance.impl("raum")
+def _distance_raum(d: Data, _threads: int) -> Timed:
+    collision = raum_module().collision
+    hull, capsule, poses = raum_scene(d)
+    return Timed(lambda: collision.distance(hull, np.eye(4), capsule, poses))
+
+
+@collision_distance.impl("coal")
+def _distance_coal(d: Data, _threads: int) -> Timed:
+    coal = need("coal")
+    hull, capsule, tfs = coal_scene(d)
+    identity, request = coal.Transform3s(), coal.DistanceRequest()
+
+    def run() -> list[float]:
+        return [
+            coal.distance(hull, identity, capsule, tf, request, coal.DistanceResult()) for tf in tfs
+        ]
+
+    return Timed(run)
+
+
+def collide_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's
+    """Report the colliding fraction."""
+    return {"colliding": float(np.mean(np.asarray(result, dtype=bool)))}
+
+
+collision_collide = task("collision_collide", metrics=collide_metrics)
+
+
+@collision_collide.impl("raum")
+def _collide_raum(d: Data, _threads: int) -> Timed:
+    collision = raum_module().collision
+    hull, capsule, poses = raum_scene(d)
+    return Timed(lambda: collision.collide(hull, np.eye(4), capsule, poses))
+
+
+@collision_collide.impl("coal")
+def _collide_coal(d: Data, _threads: int) -> Timed:
+    coal = need("coal")
+    hull, capsule, tfs = coal_scene(d)
+    identity, request = coal.Transform3s(), coal.CollisionRequest()
+    request.distance_upper_bound = 0.0
+
+    def run() -> list[bool]:
+        return [
+            coal.collide(hull, identity, capsule, tf, request, coal.CollisionResult()) for tf in tfs
+        ]
+
+    return Timed(run)

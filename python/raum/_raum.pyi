@@ -419,3 +419,15 @@ class Shape:
     def vertices(self) -> NDArray[np.float32] | None: ...
     @property
     def triangles(self) -> NDArray[np.int64] | None: ...
+
+def distance(
+    shape_a: Shape, pose_a: _Array, shape_b: Shape, pose_b: _Array
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]: ...
+def collide(
+    shape_a: Shape,
+    pose_a: _Array,
+    shape_b: Shape,
+    pose_b: _Array,
+    *,
+    security_margin: float = 0.0,
+) -> NDArray[np.bool_]: ...

@@ -1,13 +1,14 @@
-// Derived from rucoal 0.1.2 (BSD-3-Clause), https://github.com/hubernikus/rucoal crates/rucoal/src/math/{data_types,transform}.rs,
+// Derived from rucoal 0.1.2 (BSD-3-Clause), https://github.com/hubernikus/rucoal crates/rucoal/src/math/{data_types,tools,transform}.rs,
 // a port of coal 3.0.3 (BSD-3-Clause), https://github.com/coal-library/coal include/coal/{data_types,math/transform}.h.
 // Copyright (c) 2026, the rucoal authors.
 // Copyright (c) 2008-2014, Willow Garage, Inc.; 2014-2016, Open Source Robotics Foundation; 2014-2023, CNRS; 2016-2020, Toyota Research Institute; 2018-2025, INRIA.
 
-//! f64 vectors, mesh index triples and the rigid transform of the collision kernel.
+//! f64 vectors, mesh index triples, GJK options and the rigid transform of the collision
+//! kernel.
 
 use std::ops::{Index, Mul};
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix3, Vector2, Vector3};
 
 use crate::core::Transform;
 
@@ -15,13 +16,23 @@ use crate::core::Transform;
 pub(crate) type Vec3s = Vector3<f64>;
 /// 3x3 matrix.
 pub(crate) type Matrix3s = Matrix3<f64>;
+/// Support function warm-start indices of both shapes.
+pub(crate) type SupportFuncGuess = Vector2<i32>;
+
+/// Eigen's `NumTraits<double>::dummy_precision()`, the default fuzzy tolerance.
+pub(crate) const DUMMY_PRECISION: f64 = 1e-12;
+
+/// Scalar triple product `x . (y x z)`.
+pub(crate) fn triple(x: &Vec3s, y: &Vec3s, z: &Vec3s) -> f64 {
+    x.dot(&y.cross(z))
+}
 
 /// `m * v` rounded as coal's fixed-size product: rows 0 and 1 add their terms in order, row 2
 /// adds its last two terms first.
 ///
 /// This holds for a stored `m`. A transposed factor, as in `m.transpose() * v`, adds every row
 /// in order, as plain `*` does, so it must not go through this function.
-fn mat3_mul_vec(m: &Matrix3s, v: &Vec3s) -> Vec3s {
+pub(crate) fn mat3_mul_vec(m: &Matrix3s, v: &Vec3s) -> Vec3s {
     let term = |i: usize, k: usize| m[(i, k)] * v[k];
     Vec3s::new(
         term(0, 0) + term(0, 1) + term(0, 2),
@@ -31,19 +42,94 @@ fn mat3_mul_vec(m: &Matrix3s, v: &Vec3s) -> Vec3s {
 }
 
 /// `a * b` rounded as [`mat3_mul_vec`], column by column.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the narrowphase of the next step poses shapes with it"
-    )
-)]
-fn mat3_mul(a: &Matrix3s, b: &Matrix3s) -> Matrix3s {
+pub(crate) fn mat3_mul(a: &Matrix3s, b: &Matrix3s) -> Matrix3s {
     let mut out = Matrix3s::zeros();
     for j in 0..3 {
         out.set_column(j, &mat3_mul_vec(a, &b.column(j).into_owned()));
     }
     out
+}
+
+/// Initial guess of GJK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(clippy::enum_variant_names, reason = "coal's names")]
+pub(crate) enum GjkInitialGuess {
+    /// Start from the fixed direction (1, 0, 0).
+    #[default]
+    DefaultGuess,
+    /// Start from the guess cached in the request.
+    CachedGuess,
+    /// Start from the bounding volumes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    BoundingVolumeGuess,
+}
+
+/// GJK variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GjkVariant {
+    /// Plain GJK.
+    #[default]
+    DefaultGJK,
+    /// Polyak acceleration.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    PolyakAcceleration,
+    /// Nesterov acceleration.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    NesterovAcceleration,
+}
+
+/// GJK convergence criterion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GjkConvergenceCriterion {
+    /// Van den Bergen's criterion.
+    #[default]
+    Default,
+    /// Duality gap.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    DualityGap,
+    /// Hybrid of both.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    Hybrid,
+}
+
+/// Whether the GJK convergence criterion is relative or absolute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GjkConvergenceCriterionType {
+    /// Relative to the current distance.
+    #[default]
+    Relative,
+    /// Absolute.
+    Absolute,
 }
 
 /// Vertex indices of a mesh triangle.
@@ -73,26 +159,39 @@ impl Index<usize> for Triangle {
 
 /// Rigid transform `x -> R x + T`, kept as a rotation matrix so that products round as coal's.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the narrowphase of the next step poses shapes with it"
-    )
-)]
 pub(crate) struct Transform3s {
     r: Matrix3s,
     t: Vec3s,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the narrowphase of the next step poses shapes with it"
-    )
-)]
 impl Transform3s {
+    /// Identity transform.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    pub(crate) fn identity() -> Self {
+        Self {
+            r: Matrix3s::identity(),
+            t: Vec3s::zeros(),
+        }
+    }
+
+    /// Pure translation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    pub(crate) fn from_translation(t: Vec3s) -> Self {
+        Self::new(Matrix3s::identity(), t)
+    }
+
     /// Transform from rotation matrix `r` and translation `t`.
     pub(crate) const fn new(r: Matrix3s, t: Vec3s) -> Self {
         Self { r, t }
@@ -118,17 +217,47 @@ impl Transform3s {
         &self.r
     }
 
+    /// True if within `prec` of the identity, with Eigen's fuzzy comparisons;
+    /// pass [`DUMMY_PRECISION`] for the default tolerance.
+    pub(crate) fn is_identity(&self, prec: f64) -> bool {
+        let rotation_is_identity = (0..3).all(|j| {
+            (0..3).all(|i| {
+                let x = self.r[(i, j)];
+                if i == j {
+                    (x - 1.0).abs() <= x.abs().min(1.0) * prec
+                } else {
+                    x.abs() <= prec
+                }
+            })
+        });
+        rotation_is_identity && self.t.iter().all(|x| x.abs() <= prec)
+    }
+
     /// Applies the transform to point `v`.
     pub(crate) fn transform(&self, v: &Vec3s) -> Vec3s {
         mat3_mul_vec(&self.r, v) + self.t
     }
 
     /// Applies the inverse transform to point `v`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
     pub(crate) fn inverse_transform(&self, v: &Vec3s) -> Vec3s {
         self.r.transpose() * (v - self.t)
     }
 
     /// Inverse transform.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
     pub(crate) fn inverse(&self) -> Self {
         let rt = self.r.transpose();
         Self::new(rt, -(rt * self.t))
