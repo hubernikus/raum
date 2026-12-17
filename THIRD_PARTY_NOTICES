@@ -96,9 +96,11 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 PCL 1.14.1, https://github.com/PointCloudLibrary/pcl
 License: BSD-3-Clause
-Files: crates/raum/src/segment/region.rs
+Files: crates/raum/src/segment/region.rs, crates/raum/src/filter/mls.rs
 
 region_growing.hpp names its author: Sergey Ushakov.
+mls.h names its authors: Zoltan Csaba Marton, Radu B. Rusu, Alexandru E. Ichim, Suat Gedikli,
+Robert Huitl; mls.hpp and mls.h carry Copyright (c) 2009-2011, Willow Garage, Inc.
 
 Software License Agreement (BSD License)
 

@@ -379,12 +379,15 @@ fn per_point<T: Default + Send>(
     f: impl Fn(Option<Matrix3<f64>>) -> T + Sync,
 ) -> Result<Vec<T>> {
     let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
-    search.map(cloud, |_, nb| f(covariance(points, nb)))
+    search.map(cloud, |_, nb| f(covariance(points, nb).map(|(_, cov)| cov)))
 }
 
-/// The covariance of the points `nb` around their mean in f64, `None` for fewer than 3
-/// points or no spread.
-fn covariance(points: &[[f32; 3]], nb: &[Neighbor]) -> Option<Matrix3<f64>> {
+/// The mean and covariance of the points `nb` in f64, `None` for fewer than 3 points or no
+/// spread.
+pub(crate) fn covariance(
+    points: &[[f32; 3]],
+    nb: &[Neighbor],
+) -> Option<(Vector3<f64>, Matrix3<f64>)> {
     if nb.len() < 3 {
         return None;
     }
@@ -400,7 +403,7 @@ fn covariance(points: &[[f32; 3]], nb: &[Neighbor]) -> Option<Matrix3<f64>> {
         })
         .sum::<Matrix3<f64>>()
         / n;
-    (cov.trace() > 0.0).then_some(cov)
+    (cov.trace() > 0.0).then_some((mean, cov))
 }
 
 fn flip_towards(n: &mut [f32; 3], reference: &Vector3<f32>) {

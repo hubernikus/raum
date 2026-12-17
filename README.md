@@ -13,7 +13,7 @@ These modules exist; everything else is planned.
 - `io`: PLY, PCD, LAS and LAZ reading and writing; E57 reading.
 - `spatial`: kd-tree search.
 - `features`: normals, curvature, covariances, normal orientation.
-- `filter`: voxel downsampling, outlier removal, cropping.
+- `filter`: voxel downsampling, outlier removal, cropping, moving least squares smoothing and upsampling.
 - `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
 
 ## Python

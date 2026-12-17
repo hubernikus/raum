@@ -268,7 +268,7 @@ fn kiss_normal(
         })
         .filter(|n| n.dist2 < nr2)
         .collect();
-    let eig = SymmetricEigen::new(covariance(points, &near)?);
+    let eig = SymmetricEigen::new(covariance(points, &near)?.1);
     let normal = eig.eigenvectors.column(eig.eigenvalues.imin()).normalize();
     let mut l = eig.eigenvalues.map(|v| v.max(0.0));
     l.as_mut_slice().sort_by(f64::total_cmp);

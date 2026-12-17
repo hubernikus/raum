@@ -808,3 +808,67 @@ def _region_raum(d: Data, _threads: int) -> Timed:
             cloud, angle_deg=REGION_ANGLE_DEG, min_size=REGION_MIN_SIZE
         )
     )
+
+
+# MLS smoothing with PCL's defaults (order 2, simple projection) over twice the radius of 30
+# neighbors, about 120 neighbors per point; Open3D has no MLS, so its row only estimates
+# normals within the same radius, the reference for the normal error.
+MLS_RADIUS_FACTOR = 2.0
+
+
+def surface_errors(
+    points: NDArray[np.float32], normals: NDArray[np.float64], d: Data
+) -> dict[str, float]:
+    """Return the RMS distance to the true surface and the normal error on `sphere` and `plane`."""
+    p = points.astype(np.float64)
+    if d.name == "sphere":
+        dist, truth = np.linalg.norm(p, axis=1) - 1, p / np.linalg.norm(p, axis=1, keepdims=True)
+    elif d.name == "plane":
+        dist, truth = p[:, 2], np.tile([0.0, 0.0, 1.0], (len(p), 1))
+    else:
+        return {}
+    cos = np.clip(np.abs(np.sum(normals * truth, axis=1)), 0, 1)
+    return {
+        "rms_m": float(np.sqrt(np.mean(dist**2))),
+        "normal_deg": float(np.degrees(np.mean(np.arccos(cos)))),
+    }
+
+
+def mls_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's cloud
+    """Return the output size and the surface errors before and after."""
+    if isinstance(result, tuple):  # raum's (cloud, indices)
+        points, normals = result[0].positions, np.asarray(result[0].normals, np.float64)
+    else:
+        points, normals = np.asarray(result.points, np.float32), np.asarray(result.normals)
+    out = {"points": float(len(points))}
+    if d.name in ("sphere", "plane"):
+        out["input_rms_m"] = surface_errors(d.points, np.zeros((len(d.points), 3)), d)["rms_m"]
+        out.update(surface_errors(points, normals, d))
+    return out
+
+
+mls = task("mls", metrics=mls_metrics)
+
+
+@mls.impl("raum")
+def _mls_raum(d: Data, _threads: int) -> Timed:
+    raum, r = raum_module(), radius_m(d) * MLS_RADIUS_FACTOR
+    cloud = raum.PointCloud(d.points)
+    return Timed(lambda: raum.filter.moving_least_squares(cloud, r))
+
+
+@mls.impl("open3d")
+def _mls_o3d(d: Data, _threads: int) -> Timed:
+    o3d, r = need("open3d"), radius_m(d) * MLS_RADIUS_FACTOR
+    cloud = o3d_cloud(d.points)
+    param = o3d.geometry.KDTreeSearchParamRadius(r)
+
+    def reset() -> None:
+        # With normals present, Open3D also orients the new ones towards them.
+        cloud.normals = o3d.utility.Vector3dVector()
+
+    def run() -> Any:  # noqa: ANN401 -- Open3D is untyped
+        cloud.estimate_normals(param)
+        return cloud
+
+    return Timed(run, reset)
