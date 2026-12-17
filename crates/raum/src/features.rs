@@ -71,6 +71,18 @@ impl Search {
         tree.map_own(cloud, k, r2, f)
     }
 
+    /// As [`Search::map`], but the results in the order of the search's kd-tree, with the point
+    /// of each: per-point data kept in this order has the data of neighbors close in memory.
+    pub(crate) fn map_in_order<T: Send>(
+        self,
+        cloud: &PointCloud,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<(Vec<u32>, Vec<T>)> {
+        let tree = KdTree::from_cloud(cloud)?;
+        let (k, r2) = self.bounds(&tree)?;
+        tree.map_own_in_order(cloud, k, r2, f)
+    }
+
     /// The count limit and squared radius of the search in `tree`.
     fn bounds(self, tree: &KdTree) -> Result<(usize, f32)> {
         let nonzero = |k: usize| {

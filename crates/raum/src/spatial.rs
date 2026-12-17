@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
@@ -316,10 +318,34 @@ impl KdTree {
         r2: f32,
         f: impl Fn(usize, &[Neighbor]) -> T + Sync,
     ) -> Result<Vec<T>> {
+        let (order, found) = self.map_own_in_order(cloud, k, r2, f)?;
+        let mut res: Vec<T> = (0..order.len()).map(|_| T::default()).collect();
+        for (&i, t) in order.iter().zip(found) {
+            res[i as usize] = t;
+        }
+        Ok(res)
+    }
+
+    /// As [`KdTree::map_own`], but the results in tree order, the non-finite points last, with
+    /// the point of each: callers that keep per-point data in this order find the data of
+    /// neighbors close together in memory.
+    pub(crate) fn map_own_in_order<T: Send>(
+        &self,
+        cloud: &PointCloud,
+        k: usize,
+        r2: f32,
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<(Vec<u32>, Vec<T>)> {
         let points: &[[f32; 3]] = cloud.positions().as_slice()?.as_chunks().0;
         let offsets = cloud.offsets();
-        let found: Vec<T> = self
-            .indices
+        let mut order = self.indices.clone();
+        // The tree skipped the non-finite points, which find nothing.
+        order.extend(
+            (0..points.len())
+                .filter(|&i| !points[i].iter().all(|v| v.is_finite()))
+                .map(index_u32),
+        );
+        let found = order
             .par_iter()
             .with_min_len(CHUNK)
             .map_init(Vec::new, |out, &i| {
@@ -329,17 +355,7 @@ impl KdTree {
                 f(i, out)
             })
             .collect();
-        let mut res: Vec<T> = (0..points.len()).map(|_| T::default()).collect();
-        for (&i, t) in self.indices.iter().zip(found) {
-            res[i as usize] = t;
-        }
-        // The tree skipped the non-finite points, which find nothing.
-        for (i, p) in points.iter().enumerate() {
-            if !p.iter().all(|v| v.is_finite()) {
-                res[i] = f(i, &[]);
-            }
-        }
-        Ok(res)
+        Ok((order, found))
     }
 
     /// Writes the neighbors of `q` in the subtrees `roots` to `out`, ordered.
@@ -615,7 +631,7 @@ fn build_node(nodes: &mut [Node], id: usize, items: &mut [([f32; 3], u32)], star
 #[derive(Debug, Clone)]
 pub struct VoxelHash {
     voxel_size: f32,
-    ids: HashMap<[i32; 3], usize, BuildHasherDefault<VoxelHasher>>,
+    ids: OnceLock<HashMap<[i32; 3], usize, BuildHasherDefault<VoxelHasher>>>,
     keys: Vec<[i32; 3]>,
     offsets: Vec<usize>,
     indices: Vec<u32>,
@@ -645,49 +661,44 @@ impl VoxelHash {
             .map(|p| voxel_key(*p, voxel_size))
             .collect();
         if let Some(p) = positions
-            .iter()
+            .par_iter()
             .zip(&point_keys)
-            .find(|(p, k)| k.is_none() && p.iter().all(|v| v.is_finite()))
+            .find_first(|(p, k)| k.is_none() && p.iter().all(|v| v.is_finite()))
             .map(|(p, _)| p)
         {
             return Err(Error::Value(format!(
                 "point {p:?} is outside the voxel range at voxel size {voxel_size}"
             )));
         }
-        let mut ids = HashMap::with_hasher(BuildHasherDefault::<VoxelHasher>::default());
-        let mut keys = Vec::new();
-        let point_voxel: Vec<Option<usize>> = point_keys
-            .into_iter()
-            .map(|key| {
-                key.map(|key| {
-                    *ids.entry(key).or_insert_with(|| {
-                        keys.push(key);
-                        keys.len() - 1
-                    })
-                })
-            })
-            .collect();
-        let mut offsets = vec![0; keys.len() + 1];
-        for &id in point_voxel.iter().flatten() {
-            offsets[id + 1] += 1;
-        }
-        for v in 1..offsets.len() {
-            offsets[v] += offsets[v - 1];
-        }
-        let mut fill = offsets.clone();
-        let mut indices = vec![0; offsets[keys.len()]];
-        for (i, v) in point_voxel.iter().enumerate() {
-            if let Some(id) = *v {
-                indices[fill[id]] = index_u32(i);
-                fill[id] += 1;
-            }
-        }
+        let (keys, offsets, indices) = if rayon::current_num_threads() == 1 {
+            let bucket = Bucket::new(
+                point_keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, key)| Some((index_u32(i), (*key)?))),
+            );
+            let keys = bucket.first.iter().map(|f| f.1).collect();
+            (keys, bucket.offsets, bucket.indices)
+        } else {
+            in_buckets(&point_keys, positions.len())
+        };
         Ok(Self {
             voxel_size,
-            ids,
+            ids: OnceLock::new(),
             keys,
             offsets,
             indices,
+        })
+    }
+
+    /// The number of each voxel, built on first use: downsampling only iterates.
+    fn ids(&self) -> &HashMap<[i32; 3], usize, BuildHasherDefault<VoxelHasher>> {
+        self.ids.get_or_init(|| {
+            self.keys
+                .iter()
+                .enumerate()
+                .map(|(id, &k)| (k, id))
+                .collect()
         })
     }
 
@@ -718,7 +729,7 @@ impl VoxelHash {
     /// The indices of the points in `voxel`, empty when it is not occupied.
     #[must_use]
     pub fn points(&self, voxel: [i32; 3]) -> &[u32] {
-        self.ids
+        self.ids()
             .get(&voxel)
             .map_or(&[], |&id| self.voxel_points(id))
     }
@@ -727,7 +738,7 @@ impl VoxelHash {
     /// occupied; lets callers keep per-voxel data in a `Vec`.
     #[must_use]
     pub fn index(&self, voxel: [i32; 3]) -> Option<usize> {
-        self.ids.get(&voxel).copied()
+        self.ids().get(&voxel).copied()
     }
 
     /// The occupied voxels with their points, in order of their first point.
@@ -749,13 +760,143 @@ impl VoxelHash {
                     voxel[1].checked_add(o[1])?,
                     voxel[2].checked_add(o[2])?,
                 ];
-                let &id = self.ids.get(&key)?;
+                let &id = self.ids().get(&key)?;
                 Some((key, self.voxel_points(id)))
             })
     }
 
+    /// The offsets and indices of the points of every voxel, as [`VoxelHash::iter`] lists them.
+    pub(crate) fn groups(&self) -> (&[usize], &[u32]) {
+        (&self.offsets, &self.indices)
+    }
+
     fn voxel_points(&self, id: usize) -> &[u32] {
         &self.indices[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
+/// Points per task when [`VoxelHash::new`] sorts them into buckets.
+const VOXEL_CHUNK: usize = 1 << 14;
+/// The number of voxel buckets [`VoxelHash::new`] groups in parallel.
+const VOXEL_BUCKETS: usize = 256;
+
+/// The bucket of a voxel: a hash independent of [`VoxelHasher`], whose bits the maps use.
+fn bucket(key: [i32; 3]) -> usize {
+    let h = key.iter().fold(0_u64, |h, &k| {
+        (h ^ u64::from(k.cast_unsigned())).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    });
+    usize::from(h.to_be_bytes()[0])
+}
+
+/// The keys, offsets and indices of [`VoxelHash`], in parallel: one hash map per bucket of
+/// voxels, each given its points in index order as a single map would be, then the voxels of
+/// all buckets in order of their first point.
+fn in_buckets(point_keys: &[Option<[i32; 3]>], n: usize) -> VoxelGroups {
+    let parts: Vec<Vec<Vec<_>>> = point_keys
+        .par_chunks(VOXEL_CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            let mut part = vec![Vec::new(); VOXEL_BUCKETS];
+            for (o, key) in chunk.iter().enumerate() {
+                if let Some(key) = *key {
+                    part[bucket(key)].push((index_u32(c * VOXEL_CHUNK + o), key));
+                }
+            }
+            part
+        })
+        .collect();
+    let buckets: Vec<Bucket> = (0..VOXEL_BUCKETS)
+        .into_par_iter()
+        .map(|b| Bucket::new(parts.iter().flat_map(|part| part[b].iter().copied())))
+        .collect();
+    drop(parts);
+    // Mark each first point with its voxel, then read the marks in point order.
+    let voxels: Vec<(usize, usize)> = buckets
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(b, bk)| (0..bk.first.len()).map(move |v| (b, v)))
+        .collect();
+    let mark: Vec<AtomicU32> = (0..n)
+        .into_par_iter()
+        .map(|_| AtomicU32::new(u32::MAX))
+        .collect();
+    voxels.par_iter().enumerate().for_each(|(id, &(b, v))| {
+        mark[buckets[b].first[v].0 as usize].store(index_u32(id), Ordering::Relaxed);
+    });
+    let order: Vec<(usize, usize)> = mark
+        .into_par_iter()
+        .filter_map(|m| {
+            let id = m.into_inner();
+            (id != u32::MAX).then(|| voxels[id as usize])
+        })
+        .collect();
+    let keys: Vec<[i32; 3]> = order
+        .par_iter()
+        .map(|&(b, v)| buckets[b].first[v].1)
+        .collect();
+    let indices: Vec<u32> = order
+        .par_iter()
+        .flat_map_iter(|&(b, v)| buckets[b].points(v).iter().copied())
+        .collect();
+    let sizes: Vec<usize> = order
+        .par_iter()
+        .map(|&(b, v)| buckets[b].points(v).len())
+        .collect();
+    let offsets = std::iter::once(0)
+        .chain(sizes.iter().scan(0, |end, &n| {
+            *end += n;
+            Some(*end)
+        }))
+        .collect();
+    (keys, offsets, indices)
+}
+
+type VoxelGroups = (Vec<[i32; 3]>, Vec<usize>, Vec<u32>);
+
+/// The voxels of one bucket, in order of their first point, and their points.
+struct Bucket {
+    /// The first point and key of each voxel.
+    first: Vec<(u32, [i32; 3])>,
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+}
+
+impl Bucket {
+    /// Groups `points`, given in index order with their voxels.
+    fn new(points: impl Iterator<Item = (u32, [i32; 3])> + Clone) -> Self {
+        let mut ids = HashMap::with_hasher(BuildHasherDefault::<VoxelHasher>::default());
+        let mut first = Vec::new();
+        let voxel: Vec<usize> = points
+            .clone()
+            .map(|(i, key)| {
+                *ids.entry(key).or_insert_with(|| {
+                    first.push((i, key));
+                    first.len() - 1
+                })
+            })
+            .collect();
+        let mut offsets = vec![0; first.len() + 1];
+        for &v in &voxel {
+            offsets[v + 1] += 1;
+        }
+        for v in 1..offsets.len() {
+            offsets[v] += offsets[v - 1];
+        }
+        let mut fill = offsets.clone();
+        let mut indices = vec![0; voxel.len()];
+        for ((i, _), &v) in points.zip(&voxel) {
+            indices[fill[v]] = i;
+            fill[v] += 1;
+        }
+        Self {
+            first,
+            offsets,
+            indices,
+        }
+    }
+
+    fn points(&self, v: usize) -> &[u32] {
+        &self.indices[self.offsets[v]..self.offsets[v + 1]]
     }
 }
 
