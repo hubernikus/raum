@@ -44,6 +44,9 @@ use crate::core::{Attribute, Error, PointCloud, Result};
 /// The number of hypotheses evaluated between two checks of the stopping criterion.
 pub const BATCH: usize = 32;
 
+/// Rounds of refinement and inlier reselection after the best hypothesis.
+const REFINE_ROUNDS: usize = 10;
+
 /// Points per chunk of the deterministic parallel sums.
 const CHUNK: usize = 4096;
 
@@ -667,10 +670,22 @@ fn ransac(c: &Candidates, primitive: Primitive, settings: &Settings, seed: u64) 
     let (count, _, model) = best.filter(|b| b.0 > 0)?;
     let inliers = test.inliers(&model, c);
     debug_assert_eq!(inliers.len(), count);
-    let refined = refine(&model, c, &inliers)
-        .map(|m| (test.inliers(&m, c), m))
-        .filter(|(i, _)| !i.is_empty());
-    let (inliers, model) = refined.unwrap_or((inliers, model));
+    // A hypothesis drawn from noisy samples selects a biased inlier band, so one refinement
+    // stops short of the optimum; alternate refinement and reselection until the set settles.
+    let (mut inliers, mut model) = (inliers, model);
+    for _ in 0..REFINE_ROUNDS {
+        let Some((next, m)) = refine(&model, c, &inliers)
+            .map(|m| (test.inliers(&m, c), m))
+            .filter(|(i, _)| !i.is_empty())
+        else {
+            break;
+        };
+        let settled = next == inliers;
+        (inliers, model) = (next, m);
+        if settled {
+            break;
+        }
+    }
     let sse: f64 = sum_chunks(&inliers, |&i| model.distance(&c.points[i]).powi(2));
     Some(Fit {
         model,
