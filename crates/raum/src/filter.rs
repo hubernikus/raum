@@ -69,11 +69,13 @@ pub fn voxel_downsample(cloud: &PointCloud, voxel_size: f32) -> Result<(PointClo
     };
     let mut offsets = vec![0];
     for w in cloud.offsets().windows(2) {
-        let start = index_u32(w[0]);
-        for (_, idx) in VoxelHash::new(&points[w[0]..w[1]], voxel_size)?.iter() {
-            groups.indices.extend(idx.iter().map(|&i| start + i));
-            groups.offsets.push(groups.indices.len());
-        }
+        let (start, base) = (index_u32(w[0]), groups.indices.len());
+        let hash = VoxelHash::new(&points[w[0]..w[1]], voxel_size)?;
+        let (off, idx) = hash.groups();
+        groups
+            .indices
+            .par_extend(idx.par_iter().map(|&i| start + i));
+        groups.offsets.extend(off[1..].iter().map(|&o| base + o));
         offsets.push(groups.offsets.len() - 1);
     }
 
