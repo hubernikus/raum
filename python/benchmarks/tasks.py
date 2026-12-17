@@ -694,6 +694,91 @@ def _matching_kiss(d: Data, _threads: int) -> Timed:
     return Timed(run)
 
 
+# Keypoints and SHOT on voxel centroids. ISS gets explicit radii (6 and 4 voxels, Open3D's
+# factors of the resolution), so both libraries search the same balls.
+ISS_SALIENT_VOXELS = 6.0
+ISS_NON_MAX_VOXELS = 4.0
+HARRIS_RADIUS_VOXELS = 4.0
+HARRIS_THRESHOLD = 1e-4
+SHOT_RADIUS_VOXELS = 10.0
+
+
+def keypoint_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's keypoints
+    """Count the keypoints."""
+    return {"keypoints": float(len(np.asarray(result)))}
+
+
+iss = task("iss_keypoints", metrics=keypoint_metrics)
+
+
+@iss.impl("raum")
+def _iss_raum(d: Data, _threads: int) -> Timed:
+    features = raum_module().features
+    cloud = raum_module().PointCloud(voxel_centroids(d.points, d.voxel_m))
+    radii = {
+        "salient_radius": ISS_SALIENT_VOXELS * d.voxel_m,
+        "non_max_radius": ISS_NON_MAX_VOXELS * d.voxel_m,
+    }
+    return Timed(lambda: features.compute_iss_keypoints(cloud, **radii))
+
+
+@iss.impl("open3d")
+def _iss_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    pc = o3d_cloud(voxel_centroids(d.points, d.voxel_m))
+    salient, non_max = ISS_SALIENT_VOXELS * d.voxel_m, ISS_NON_MAX_VOXELS * d.voxel_m
+    return Timed(
+        lambda: np.asarray(o3d.geometry.keypoint.compute_iss_keypoints(pc, salient, non_max).points)
+    )
+
+
+# PCL's HarrisKeypoint3D has no Python package; raum alone, on normals built in setup.
+harris = task("harris_keypoints", metrics=keypoint_metrics)
+
+
+@harris.impl("raum")
+def _harris_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(voxel_centroids(d.points, d.voxel_m))
+    cloud.estimate_normals(knn=KNN_FEATURES)
+    return Timed(
+        lambda: raum.features.compute_harris_keypoints(
+            cloud, radius=HARRIS_RADIUS_VOXELS * d.voxel_m, threshold=HARRIS_THRESHOLD
+        )
+    )
+
+
+# ISS keypoints and their SHOT signatures on both clouds, then mutual matching. PCL's SHOT has no
+# Python package; raum alone, scored against the ground truth as feature_matching.
+shot_matching = task("shot_matching", pair=True, metrics=matching_metrics)
+
+
+@shot_matching.impl("raum")
+def _shot_matching_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    source, target, voxel, _ = matching_input(d)
+    clouds = [raum.PointCloud(p) for p in (source, target)]
+    for c in clouds:
+        c.estimate_normals(knn=KNN_FEATURES)
+    radii = {
+        "salient_radius": ISS_SALIENT_VOXELS * voxel,
+        "non_max_radius": ISS_NON_MAX_VOXELS * voxel,
+    }
+
+    def describe(c: Any) -> tuple[NDArray[np.int64], NDArray[np.float32]]:  # noqa: ANN401 -- a raum cloud
+        k = raum.features.compute_iss_keypoints(c, **radii)
+        f = raum.features.compute_shot_feature(c, radius=SHOT_RADIUS_VOXELS * voxel, indices=k)
+        valid = np.isfinite(f).all(axis=1)
+        return k[valid], f[valid]
+
+    def run() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        (si, sf), (ti, tf) = (describe(c) for c in clouds)
+        pairs = raum.features.match_features(sf, tf)
+        return source[si[pairs[:, 0]]], target[ti[pairs[:, 1]]]
+
+    return Timed(run)
+
+
 # Region segmentation. Euclidean clusters are the connected components of the radius graph, so
 # scipy's components are the exact reference and Open3D's and scikit-learn's DBSCAN with one
 # minimum point compute the same; region growing has no Python reference (PCL is C++ only) and
@@ -1044,3 +1129,67 @@ def _(d: Data, _threads: int) -> Timed:
         return mesh[0]
 
     return Timed(run, reset)
+
+
+# Supervoxels. PCL's SupervoxelClustering has no Python binding, so raum's runs alone; on the
+# room, its boundaries are scored against the faces.
+SUPERVOXEL_SEEDS_PER_VOXEL = 5
+
+
+def undersegmentation_error(labels: NDArray[np.integer], truth: NDArray[np.integer]) -> float:
+    """Return Neubert and Protzel's undersegmentation error of `labels` against `truth`.
+
+    The sum over supervoxels S and the parts G they overlap of min(|S & G|, |S - G|), over the
+    number of points; points labeled -1 by either are left out.
+    """
+    keep = (labels >= 0) & (truth >= 0)
+    pairs, inside = np.unique(
+        np.column_stack([labels[keep], truth[keep]]), axis=0, return_counts=True
+    )
+    size = np.bincount(pairs[:, 0], weights=inside)[pairs[:, 0]]
+    return float(np.minimum(inside, size - inside).sum() / max(keep.sum(), 1))
+
+
+def boundary_recall(
+    points: NDArray[np.float32],
+    labels: NDArray[np.integer],
+    truth: NDArray[np.integer],
+    radius: float,
+) -> float:
+    """Return the fraction of the part boundary points that lie on a supervoxel boundary.
+
+    A point is on a boundary of a labeling when a point within `radius` has another label.
+    """
+    pairs = need("scipy.spatial").cKDTree(points).query_pairs(radius, output_type="ndarray")
+
+    def on_boundary(lab: NDArray[np.integer]) -> NDArray[np.bool_]:
+        cut = pairs[lab[pairs[:, 0]] != lab[pairs[:, 1]]]
+        out = np.zeros(len(points), bool)
+        out[cut.ravel()] = True
+        return out
+
+    edge = on_boundary(truth)
+    return float(on_boundary(labels)[edge].mean()) if edge.any() else 1.0
+
+
+def supervoxel_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- raum's graph
+    """Return the number of supervoxels and, on the room, the UE and BR against its faces."""
+    labels = np.asarray(result.labels)
+    out = {"supervoxels": float(len(result)), "unassigned": float(np.mean(labels < 0))}
+    if d.name == "scan":
+        truth = room_faces(d.points)
+        out["ue"] = undersegmentation_error(labels, truth)
+        near = truth >= 0
+        out["br"] = boundary_recall(d.points[near], labels[near], truth[near], d.voxel_m)
+    return out
+
+
+supervoxel = task("supervoxels", metrics=supervoxel_metrics)
+
+
+@supervoxel.impl("raum")
+def _supervoxel_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
+    return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
