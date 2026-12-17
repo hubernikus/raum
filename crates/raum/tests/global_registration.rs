@@ -32,7 +32,7 @@ impl Rng {
     }
 }
 
-/// A global pose: 120 degrees about a skew axis and a metre-scale shift.
+/// A global pose: 120 degrees about a skew axis and a meter-scale shift.
 fn truth() -> Isometry3<f64> {
     Isometry3::from_parts(
         Translation3::new(1.5, -2.0, 0.7),

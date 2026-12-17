@@ -47,7 +47,7 @@ def problem(n: int, inliers: int, seed: int) -> Problem:
 
 
 def errors(t: NDArray[np.float64]) -> tuple[float, float]:
-    """Return the rotation error in degrees and the translation error in metres."""
+    """Return the rotation error in degrees and the translation error in meters."""
     d = TRUTH[:3, :3].T @ t[:3, :3]
     angle = np.arccos(np.clip((np.trace(d) - 1) / 2, -1, 1))
     return float(np.rad2deg(angle)), float(np.linalg.norm(t[:3, 3] - TRUTH[:3, 3]))

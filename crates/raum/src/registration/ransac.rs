@@ -14,7 +14,7 @@ use crate::spatial::{KdTree, Neighbor};
 /// The settings of [`ransac`]; the defaults are `Open3D`'s, without checkers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RansacSettings {
-    /// The largest distance in metres between a transformed source point and its target point
+    /// The largest distance in meters between a transformed source point and its target point
     /// that counts as an inlier, inclusive; may be infinite.
     pub max_correspondence_distance: f32,
     /// The correspondences per hypothesis, at least 3.
@@ -24,7 +24,7 @@ pub struct RansacSettings {
     /// their target points differ by more than this ratio (`0.9` rejects a ratio below 0.9).
     pub edge_length_threshold: Option<f64>,
     /// `Open3D`'s `CorrespondenceCheckerBasedOnDistance`: a sample is rejected before
-    /// validation when one of its correspondences lies more than this many metres apart under
+    /// validation when one of its correspondences lies more than this many meters apart under
     /// the transform of the sample.
     pub distance_threshold: Option<f64>,
     /// The largest number of hypotheses drawn.
@@ -105,7 +105,7 @@ pub struct Ransac {
     /// The share of source points with a target point within `max_correspondence_distance`
     /// under the transform, `Open3D`'s `fitness`, which ranks the hypotheses.
     pub fitness: f64,
-    /// The root mean square distance in metres of those source points to their nearest target
+    /// The root mean square distance in meters of those source points to their nearest target
     /// points, `Open3D`'s `inlier_rmse`, which breaks ties of `fitness`.
     pub inlier_rmse: f64,
     /// The number of hypotheses drawn.

@@ -33,10 +33,10 @@ pub enum Pruning {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RobustSettings {
     /// Two correspondences are consistent when the distance between their source points and
-    /// that between their target points differ by at most this many metres (`KISS-Matcher`'s
+    /// that between their target points differ by at most this many meters (`KISS-Matcher`'s
     /// `robin_noise_bound`, the voxel size by default).
     pub noise_bound: f32,
-    /// The largest residual in metres of an inlier in the solvers (`KISS-Matcher`'s
+    /// The largest residual in meters of an inlier in the solvers (`KISS-Matcher`'s
     /// `solver_noise_bound`, 0.75 voxel sizes by default); the rotation solver, which compares
     /// differences of two points, uses twice this.
     pub solver_noise_bound: f32,
@@ -46,7 +46,7 @@ pub struct RobustSettings {
     pub gnc_factor: f64,
     /// The largest number of GNC iterations.
     pub max_iterations: usize,
-    /// GNC stops when its cost changes by less than this many square metres.
+    /// GNC stops when its cost changes by less than this many square meters.
     pub cost_threshold: f64,
 }
 

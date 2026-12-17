@@ -62,7 +62,7 @@ impl RansacResult {
         self.0.fitness
     }
 
-    /// The root mean square distance in metres of those points, as `Open3D`.
+    /// The root mean square distance in meters of those points, as `Open3D`.
     #[getter]
     fn inlier_rmse(&self) -> f64 {
         self.0.inlier_rmse
@@ -163,9 +163,9 @@ fn seed(Num(v): Num<i64>) -> PyResult<u64> {
 /// Each iteration fits `ransac_n` distinct random correspondences, skips the sample when an
 /// edge between two of its source points and that between their target points differ by a
 /// ratio below `edge_length_threshold` or a correspondence lies farther than
-/// `distance_threshold` metres apart under its transform (`Open3D`'s edge-length and distance
+/// `distance_threshold` meters apart under its transform (`Open3D`'s edge-length and distance
 /// checkers; off when `None`), and otherwise counts the source points with a target point
-/// within `max_correspondence_distance` metres, inclusive. The best count, then the lowest
+/// within `max_correspondence_distance` meters, inclusive. The best count, then the lowest
 /// RMSE, wins; `confidence` caps the iterations as in `Open3D`, `max_iterations` bounds them.
 /// Unlike `Open3D`, the winner is refitted on all its inlier correspondences.
 /// Samples come from `seed`; the result is the same for every thread count. Nearly collinear
@@ -216,11 +216,11 @@ fn ransac_registration(
 /// point indices of which most may be wrong, as `KISS-Matcher`'s `prune_and_solve`.
 ///
 /// Two correspondences are consistent when their source and their target points lie equally
-/// far apart within `noise_bound` metres; `pruning` keeps the `max_core` (default) or
+/// far apart within `noise_bound` meters; `pruning` keeps the `max_core` (default) or
 /// `max_clique` of this graph, or everything (`none`). GNC-TLS then estimates the rotation
 /// and truncated least squares the translation, with inliers within `solver_noise_bound`
-/// metres (default 0.75 `noise_bound`, `KISS-Matcher`'s ratio); `max_iterations`,
-/// `gnc_factor` and `cost_threshold` (square metres) control GNC. Correspondences with
+/// meters (default 0.75 `noise_bound`, `KISS-Matcher`'s ratio); `max_iterations`,
+/// `gnc_factor` and `cost_threshold` (square meters) control GNC. Correspondences with
 /// non-finite points are dropped; the result is the same for every thread count. Runs
 /// without the GIL.
 #[pyfunction]
