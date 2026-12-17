@@ -17,7 +17,7 @@
 use nalgebra::{DMatrix, DVector, Matrix2, SymmetricEigen, Vector2, Vector3};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
-use crate::features::{CURVATURE, Search, covariance};
+use crate::features::{CURVATURE, Search, covariance_of};
 
 /// The highest accepted polynomial order: 45 coefficients, needing at least that many
 /// neighbors per point.
@@ -159,13 +159,16 @@ pub fn moving_least_squares(cloud: &PointCloud, mls: &Mls) -> Result<(PointCloud
     };
     let radius = f64::from(mls.radius);
     let outputs = Search::Radius(mls.radius).map(cloud, |i, nb| {
-        let Some((mean, cov)) = covariance(points, nb) else {
+        let Some(cov) = covariance_of(points, nb.iter().map(|n| n.index as usize)) else {
             return Vec::new();
         };
         let nb: Vec<Vector3<f64>> = nb
             .iter()
             .map(|n| Vector3::from(points[n.index as usize]).cast())
             .collect();
+        // Fewer than u32::MAX points, so the count is exact.
+        #[expect(clippy::cast_precision_loss, reason = "exact below 2^53")]
+        let mean = nb.iter().sum::<Vector3<f64>>() / nb.len() as f64;
         let query = Vector3::from(points[i]).cast();
         let surface = Surface::fit(query, mean, &cov, &nb, radius, mls.order);
         let mut out = surface.outputs(mls, &nb, i);

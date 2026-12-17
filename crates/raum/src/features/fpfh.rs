@@ -268,7 +268,7 @@ fn kiss_normal(
         })
         .filter(|n| n.dist2 < nr2)
         .collect();
-    let eig = SymmetricEigen::new(covariance(points, &near)?.1);
+    let eig = SymmetricEigen::new(covariance(points, &near)?);
     let normal = eig.eigenvectors.column(eig.eigenvalues.imin()).normalize();
     let mut l = eig.eigenvalues.map(|v| v.max(0.0));
     l.as_mut_slice().sort_by(f64::total_cmp);
@@ -540,13 +540,13 @@ fn bin(x: f64) -> usize {
     x.floor().clamp(0.0, 10.0) as usize
 }
 
-fn point(points: &[[f32; 3]], i: u32) -> Vector3<f64> {
+pub(super) fn point(points: &[[f32; 3]], i: u32) -> Vector3<f64> {
     Vector3::from(points[i as usize]).cast::<f64>()
 }
 
 /// `n` as f64; neighbor counts are far below 2^53.
 #[expect(clippy::cast_precision_loss, reason = "counts are far below 2^53")]
-fn count_f64(n: usize) -> f64 {
+pub(super) fn count_f64(n: usize) -> f64 {
     n as f64
 }
 

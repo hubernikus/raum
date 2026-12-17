@@ -39,7 +39,7 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 Open3D 0.20.0, https://github.com/isl-org/Open3D
 License: MIT
-Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs
+Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs, crates/raum/src/features/keypoints.rs
 
 The MIT License (MIT)
 
@@ -96,9 +96,11 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 PCL 1.14.1, https://github.com/PointCloudLibrary/pcl
 License: BSD-3-Clause
-Files: crates/raum/src/segment/region.rs, crates/raum/src/filter/mls.rs
+Files: crates/raum/src/segment/region.rs, crates/raum/src/segment/supervoxel.rs, crates/raum/src/features/keypoints.rs, crates/raum/src/features/shot.rs, crates/raum/src/filter/mls.rs
 
 region_growing.hpp names its author: Sergey Ushakov.
+supervoxel_clustering.hpp names its author: Jeremie Papon.
+octree_pointcloud_adjacency.hpp: Copyright (c) 2012, Jeremie Papon.
 mls.h names its authors: Zoltan Csaba Marton, Radu B. Rusu, Alexandru E. Ichim, Suat Gedikli,
 Robert Huitl; mls.hpp and mls.h carry Copyright (c) 2009-2011, Willow Garage, Inc.
 
