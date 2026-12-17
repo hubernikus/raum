@@ -350,3 +350,46 @@ fn results_do_not_depend_on_thread_count() {
     assert_eq!(run(4), one);
     assert_eq!(run(7), one);
 }
+
+#[test]
+fn rays_from_inside_along_faces_and_cut_by_the_maximum_distance() {
+    let pts: Vec<[f32; 3]> = (0..8_u8)
+        .map(|o| [0, 1, 2].map(|d| f32::from((o >> d) & 1)))
+        .collect();
+    let tree = Octree::new(&pts, 1, 3).unwrap();
+    let hits = |o, d, t| -> Vec<(u32, f32, f32)> {
+        let found = tree.ray(o, d, t).unwrap();
+        found
+            .iter()
+            .map(|h| (h.node, h.t_enter, h.t_exit))
+            .collect()
+    };
+    // From inside octant 0: entered at 0.
+    assert_eq!(
+        hits([0.25; 3], [1.0, 0.0, 0.0], 10.0),
+        [(1, 0.0, 0.25), (2, 0.25, 0.75)]
+    );
+    // Along the face y = 0.5: the closed cells on both sides, ties by node.
+    assert_eq!(
+        hits([-1.0, 0.5, 0.25], [1.0, 0.0, 0.0], 10.0),
+        [(1, 1.0, 1.5), (3, 1.0, 1.5), (2, 1.5, 2.0), (4, 1.5, 2.0)]
+    );
+    // The maximum distance cuts the exit; a ray pointing away finds nothing.
+    assert_eq!(
+        hits([-1.0, 0.25, 0.25], [1.0, 0.0, 0.0], 1.2),
+        [(1, 1.0, 1.2)]
+    );
+    assert_eq!(hits([-1.0, 0.25, 0.25], [-1.0, 0.0, 0.0], 10.0), []);
+}
+
+#[test]
+fn points_on_the_upper_bound_fall_in_the_last_cell_at_full_depth() {
+    let pts = [[0.0; 3], [1.0; 3], [1.0; 3]];
+    let tree = Octree::new(&pts, 1, MAX_OCTREE_DEPTH).unwrap();
+    let last = (1_u32 << MAX_OCTREE_DEPTH) - 1;
+    let leaf = tree.leaves().find(|&l| tree.points(l) == [1, 2]).unwrap();
+    let n = &tree.nodes()[leaf];
+    assert_eq!((n.depth, n.key), (MAX_OCTREE_DEPTH, [last; 3]));
+    let side = 0.5_f32.powi(i32::from(MAX_OCTREE_DEPTH));
+    assert_eq!(tree.cell(leaf), ([1.0 - side; 3], side));
+}
