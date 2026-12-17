@@ -540,6 +540,45 @@ mod tests {
     }
 
     #[test]
+    fn max_clique_matches_brute_force_on_random_graphs() {
+        let mut state = 1_u64;
+        let mut coin = |percent: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % 100 < percent
+        };
+        for trial in 0..200 {
+            let n = 4 + trial % 11;
+            let density = [20, 50, 80][trial % 3];
+            let mut adj = vec![Vec::new(); n];
+            for a in 0..n {
+                for b in a + 1..n {
+                    if coin(density) {
+                        adj[a].push(index_u32(b));
+                        adj[b].push(index_u32(a));
+                    }
+                }
+            }
+            let is_clique = |vs: &[usize]| {
+                vs.iter()
+                    .enumerate()
+                    .all(|(i, &a)| vs[i + 1..].iter().all(|&b| adjacent(&adj, a, b)))
+            };
+            let largest = (0_u32..1 << n)
+                .map(|mask| (0..n).filter(|&v| mask >> v & 1 == 1).collect::<Vec<_>>())
+                .filter(|vs| is_clique(vs))
+                .map(|vs| vs.len())
+                .max()
+                .unwrap_or(0);
+            let found = max_clique(&adj);
+            assert!(is_clique(&found), "trial {trial}: {found:?}");
+            let expected = if largest < 2 { 0 } else { largest };
+            assert_eq!(found.len(), expected, "trial {trial}");
+        }
+    }
+
+    #[test]
     fn no_edges_keep_nothing() {
         let adj = vec![Vec::new(); 5];
         assert_eq!(max_core(&adj), [0_usize; 0]);
