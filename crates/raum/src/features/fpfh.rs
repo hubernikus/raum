@@ -314,8 +314,8 @@ fn weighted<'a>(terms: impl Iterator<Item = (&'a Histogram, f64)>) -> Histogram 
 /// distance of at most 900; `Open3D`'s `correspondences_from_features` keeps the mutual pairs only when
 /// they are enough and otherwise all source-to-target pairs.
 ///
-/// The search is exhaustive, in parallel, and its result does not depend on the number of
-/// threads.
+/// The search is exact (a kd-tree over the features), in parallel, and its result does not
+/// depend on the number of threads.
 ///
 /// # Errors
 /// [`Error::Value`] when a feature is not finite, there are more than `u32::MAX` features or
@@ -345,10 +345,11 @@ pub fn match_features<const D: usize>(
         )));
     }
     let ratio2 = max_ratio.map(|r| f64::from(r) * f64::from(r));
+    let target_tree = FeatureTree::new(target);
     let forward: Vec<Option<u32>> = source
         .par_iter()
         .map(|q| {
-            let (j, best, second) = nearest(q, target)?;
+            let (j, best, second) = target_tree.nearest(q)?;
             let ok = ratio2.is_none_or(|r2| f64::from(best) <= r2 * f64::from(second));
             ok.then_some(j)
         })
@@ -357,9 +358,14 @@ pub fn match_features<const D: usize>(
     let reverse: Vec<u32> = if mutual {
         matched.sort_unstable();
         matched.dedup();
+        let source_tree = FeatureTree::new(source);
         matched
             .par_iter()
-            .map(|&j| nearest(&target[j as usize], source).map_or(u32::MAX, |(i, _, _)| i))
+            .map(|&j| {
+                source_tree
+                    .nearest(&target[j as usize])
+                    .map_or(u32::MAX, |(i, _, _)| i)
+            })
             .collect()
     } else {
         Vec::new()
@@ -375,19 +381,103 @@ pub fn match_features<const D: usize>(
         .collect())
 }
 
-/// The index of the nearest feature of `set` to `q` (ties to the lowest index), its squared
-/// distance and the second smallest squared distance (infinite with one feature).
-fn nearest<const D: usize>(q: &[f32; D], set: &[[f32; D]]) -> Option<(u32, f32, f32)> {
-    let mut best = (u32::MAX, f32::INFINITY, f32::INFINITY);
-    for (j, f) in set.iter().enumerate() {
-        let d = dist2(q, f);
-        if d < best.1 {
-            best = (index_u32(j), d, best.1);
-        } else if d < best.2 {
-            best.2 = d;
+/// Points per leaf of a [`FeatureTree`].
+const FEATURE_LEAF: usize = 16;
+
+/// An exact kd-tree over feature vectors: FPFH signatures have a low intrinsic dimension, so it
+/// prunes most of the set, as `FLANN`'s single kd-tree does in KISS-Matcher and `Open3D`.
+struct FeatureTree<'a, const D: usize> {
+    set: &'a [[f32; D]],
+    order: Vec<u32>,
+    /// `(dim, split, a, b)`: an inner node splits along `dim` at `split` with children `a` (at
+    /// most `split`) and `b` (at least `split`); a leaf (`dim == u32::MAX`) holds
+    /// `order[a..b]`.
+    nodes: Vec<(u32, f32, u32, u32)>,
+}
+
+impl<'a, const D: usize> FeatureTree<'a, D> {
+    fn new(set: &'a [[f32; D]]) -> Self {
+        let mut tree = Self {
+            set,
+            order: (0..set.len()).map(index_u32).collect(),
+            nodes: Vec::new(),
+        };
+        if !set.is_empty() {
+            tree.build(0, set.len());
+        }
+        tree
+    }
+
+    fn build(&mut self, start: usize, end: usize) -> u32 {
+        let id = index_u32(self.nodes.len());
+        if end - start <= FEATURE_LEAF {
+            self.nodes
+                .push((u32::MAX, 0.0, index_u32(start), index_u32(end)));
+            return id;
+        }
+        let set = self.set;
+        let range = &mut self.order[start..end];
+        let spread = |d: usize| {
+            let (lo, hi) = range
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &i| {
+                    let v = set[i as usize][d];
+                    (lo.min(v), hi.max(v))
+                });
+            hi - lo
+        };
+        let dim = (0..D).max_by(|&a, &b| spread(a).total_cmp(&spread(b)).then(b.cmp(&a)));
+        let dim = dim.unwrap_or(0);
+        let mid = range.len() / 2;
+        range.select_nth_unstable_by(mid, |&a, &b| {
+            set[a as usize][dim]
+                .total_cmp(&set[b as usize][dim])
+                .then(a.cmp(&b))
+        });
+        let split = set[range[mid] as usize][dim];
+        self.nodes.push((index_u32(dim), split, 0, 0));
+        let a = self.build(start, start + mid);
+        let b = self.build(start + mid, end);
+        self.nodes[id as usize].2 = a;
+        self.nodes[id as usize].3 = b;
+        id
+    }
+
+    /// The index of the nearest feature to `q` (ties to the lowest index), its squared distance
+    /// and the second smallest squared distance (infinite with one feature); exactly what an
+    /// exhaustive search finds.
+    fn nearest(&self, q: &[f32; D]) -> Option<(u32, f32, f32)> {
+        let mut best = [(f32::INFINITY, u32::MAX); 2];
+        if !self.nodes.is_empty() {
+            self.visit(0, q, &mut best);
+        }
+        (best[0].1 != u32::MAX).then_some((best[0].1, best[0].0, best[1].0))
+    }
+
+    fn visit(&self, node: u32, q: &[f32; D], best: &mut [(f32, u32); 2]) {
+        let (dim, split, a, b) = self.nodes[node as usize];
+        if dim == u32::MAX {
+            for &i in &self.order[a as usize..b as usize] {
+                let c = (dist2(q, &self.set[i as usize]), i);
+                let less =
+                    |x: (f32, u32), y: (f32, u32)| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).is_lt();
+                if less(c, best[0]) {
+                    best[1] = best[0];
+                    best[0] = c;
+                } else if less(c, best[1]) {
+                    best[1] = c;
+                }
+            }
+            return;
+        }
+        let diff = q[dim as usize] - split;
+        let (near, far) = if diff < 0.0 { (a, b) } else { (b, a) };
+        self.visit(near, q, best);
+        // The margin keeps every point whose rounded distance could tie or beat the second best.
+        if diff * diff * (1.0 - 1e-5) <= best[1].0 {
+            self.visit(far, q, best);
         }
     }
-    (best.0 != u32::MAX).then_some(best)
 }
 
 /// The squared distance in eight lanes, so that it vectorizes; the order is fixed, so the
@@ -766,6 +856,36 @@ mod tests {
         let a = one.install(|| match_features(&b, &b[100..], true, Some(0.9)).unwrap());
         let m = many.install(|| match_features(&b, &b[100..], true, Some(0.9)).unwrap());
         assert_eq!(a, m);
+    }
+
+    #[test]
+    fn feature_tree_equals_exhaustive_search() {
+        // Integer-valued features in few levels make many exact distance ties.
+        let mut x = 12345_u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            f32::from(u8::try_from((x >> 16) % 4).unwrap())
+        };
+        let set: Vec<[f32; 5]> = (0..700).map(|_| std::array::from_fn(|_| next())).collect();
+        let queries: Vec<[f32; 5]> = (0..300).map(|_| std::array::from_fn(|_| next())).collect();
+        let tree = FeatureTree::new(&set);
+        for q in &queries {
+            let mut want = (u32::MAX, f32::INFINITY, f32::INFINITY);
+            for (j, f) in set.iter().enumerate() {
+                let d = dist2(q, f);
+                if d < want.1 {
+                    want = (index_u32(j), d, want.1);
+                } else if d < want.2 {
+                    want.2 = d;
+                }
+            }
+            assert_eq!(tree.nearest(q), Some(want));
+        }
+        assert_eq!(FeatureTree::<5>::new(&[]).nearest(&queries[0]), None);
+        assert_eq!(
+            FeatureTree::new(&set[..1]).nearest(&queries[0]).unwrap().2,
+            f32::INFINITY
+        );
     }
 
     #[test]
