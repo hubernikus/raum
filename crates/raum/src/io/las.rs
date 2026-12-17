@@ -25,7 +25,7 @@ pub const GPS_TIME_NS: &str = "gps_time_ns";
 /// actually there, not with the point count a header claims.
 const CHUNK_BYTES: usize = 1 << 24;
 
-/// Reads a LAS or LAZ file; positions are the file coordinates minus `origin`, in metres.
+/// Reads a LAS or LAZ file; positions are the file coordinates minus `origin`, in meters.
 ///
 /// # Errors
 /// [`Error::Value`] when `origin` is not finite or a coordinate moves by more than the larger
@@ -92,9 +92,8 @@ pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> R
 /// the file coordinates; returns `w` once the file is complete.
 ///
 /// The header offset is `origin`, and the scale of each axis is the power of two that fits
-/// its largest coordinate into 31 bits, so every position is stored exactly, except those
-/// more than 128 times smaller than the largest, which round by at most 1/256 of the f32
-/// spacing at the largest. Point format 0 to 3 is used, by whether the cloud has colors and
+/// its largest coordinate into 31 bits, so every position at least 1/64 of the largest is
+/// stored exactly; smaller ones round by at most 1/128 of the f32 spacing at the largest. Point format 0 to 3 is used, by whether the cloud has colors and
 /// GPS times, or 6 and 7 when a classification is above 31 or a return number above 7;
 /// format 6 and 7 always hold a GPS time, written as 0 when the cloud has none.
 /// LAS stores GPS times as f64 seconds, which hold every nanosecond only below 2^23 s; larger
@@ -592,6 +591,20 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn positions_from_a_64th_of_the_maximum_are_exact() {
+        // Maximum 1234.5 < 2^11 gives the scale 2^-19, the f32 spacing in [16, 32).
+        let fine = 12.0 + 2.0_f32.powi(-20);
+        let pos = vec![
+            1234.5, 1.0, 1.0, 19.3, 1.0, 1.0, -31.99, 1.0, 1.0, fine, 1.0, 1.0,
+        ];
+        let back = round_trip(&PointCloud::new(pos.clone()).unwrap(), [0.0; 3], false);
+        let got = back.positions().as_slice().unwrap();
+        assert_eq!(got[..9], pos[..9]);
+        // Above 1/128 of the maximum, but finer than the scale: rounds by half the scale.
+        assert_eq!((got[9] - fine).abs(), 2.0_f32.powi(-20));
     }
 
     #[test]

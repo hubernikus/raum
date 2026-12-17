@@ -90,7 +90,7 @@ pub fn read(path: impl AsRef<Path>) -> Result<PointCloud> {
     read_kind(path.as_ref(), [0.0; 3])
 }
 
-/// Reads the LAS, LAZ or E57 file at `path` with positions relative to `origin`, in metres.
+/// Reads the LAS, LAZ or E57 file at `path` with positions relative to `origin`, in meters.
 ///
 /// # Errors
 /// As [`read`], and [`Error::Value`] for a PLY or PCD file, whose positions have no origin.

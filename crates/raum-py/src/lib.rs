@@ -407,7 +407,7 @@ impl PointCloud {
     }
 }
 
-/// The optional `[3]` origin argument in metres, kept in f64.
+/// The optional `[3]` origin argument in meters, kept in f64.
 fn origin(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[f64; 3]>> {
     obj.map(|o| {
         let v = array::read::<f64>(o, "origin", &[Some(3)])?;
