@@ -109,8 +109,18 @@ class RegistrationResult:
     def rotation_eigenvalues(self) -> NDArray[np.float64]: ...
     @property
     def translation_eigenvalues(self) -> NDArray[np.float64]: ...
+    @property
+    def degenerate_directions(self) -> int: ...
 
-type _Method = Literal["point_to_point", "point_to_plane", "gicp", "vgicp"]
+type _Method = Literal[
+    "point_to_point",
+    "point_to_plane",
+    "gicp",
+    "vgicp",
+    "symmetric",
+    "colored",
+    "normal_distributions",
+]
 type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
 type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]
 
@@ -131,6 +141,8 @@ def icp(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> RegistrationResult: ...
 def icp_batch(
     source: PointCloud,
@@ -149,6 +161,8 @@ def icp_batch(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> list[RegistrationResult]: ...
 def evaluate_registration(
     source: PointCloud,
@@ -159,10 +173,16 @@ def evaluate_registration(
 def preprocess_points(
     cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
 ) -> PointCloud: ...
-def read(path: str | PathLike[str]) -> PointCloud: ...
+def read(path: str | PathLike[str], *, origin: _Array | None = None) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
-def write(path: str | PathLike[str], cloud: PointCloud, *, ascii: bool = False) -> None: ...  # noqa: A002
+def write(
+    path: str | PathLike[str],
+    cloud: PointCloud,
+    *,
+    ascii: bool = False,  # noqa: A002
+    origin: _Array | None = None,
+) -> None: ...
 
 # Filters, exposed as raum.filter; each returns the new cloud and int64 source indices.
 def voxel_downsample(
@@ -180,6 +200,17 @@ def crop_box(
 def crop_oriented_box(
     cloud: PointCloud, pose: _Array, extents: _Array
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
+
+# FPFH, exposed as raum.features.
+def compute_fpfh_feature(
+    cloud: PointCloud, *, knn: int | None = None, radius: float | None = None
+) -> NDArray[np.float32]: ...
+def compute_faster_pfh_feature(
+    cloud: PointCloud, *, normal_radius: float, fpfh_radius: float, max_linearity: float = 1.0
+) -> tuple[NDArray[np.int64], NDArray[np.float32]]: ...
+def match_features(
+    source: _Array, target: _Array, *, mutual: bool = True, max_ratio: float | None = None
+) -> NDArray[np.int64]: ...
 
 # Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
 def euclidean_clusters(

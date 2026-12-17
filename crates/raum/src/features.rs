@@ -1,4 +1,5 @@
-//! Local surface features: per-point covariances, normals, curvature and normal orientation.
+//! Local surface features: per-point covariances, normals, curvature and normal orientation,
+//! and FPFH signatures with their matching for global registration.
 //!
 //! Every feature is computed from the neighbourhood of a point, found by a [`Search`] within
 //! the point's batch segment; the neighbourhood includes the point itself.
@@ -15,6 +16,8 @@
 //! Collinear points are valid: their normal is a deterministic unit vector perpendicular to the
 //! line and their curvature 0.
 
+mod fpfh;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -22,6 +25,8 @@ use nalgebra::{Matrix3, SymmetricEigen, U3, Vector3};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
 use crate::spatial::{KdTree, Neighbor, NeighborLists, UNBOUNDED, radius2};
+
+pub use self::fpfh::{FPFH_BINS, FasterPfh, Keypoints, faster_pfh, fpfh, match_features};
 
 /// The curvature attribute, f32 `[N]`, written by [`estimate_normals`].
 pub const CURVATURE: &str = "curvature";
