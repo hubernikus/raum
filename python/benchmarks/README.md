@@ -1,6 +1,6 @@
 # Benchmarks
 
-raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy, scikit-learn) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
+raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy, scikit-learn, coal) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
 
 ## Run
 
@@ -66,6 +66,7 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `mean_shift` | raum, scikit-learn | bandwidth 0.8 m, bin seeding |
 | `gaussian_mixture` | raum, scikit-learn | 8 full-covariance components, each library's own k-means start with seed 0; the seeds differ, so do the results |
 | `supervoxels` | raum | VCCS with voxels of side `voxel` and seeds of side `5 voxel`, PCL's importances, normals estimated inside the call; no Python package has PCL's supervoxels; on `scan` the undersegmentation error (Neubert and Protzel) and the boundary recall within `voxel` against the room's faces |
+| `convex_hull` | raum, coal, scipy | float32 points, hull with triangles (coal's `convexHull(points, True)`, scipy's Qhull with `Qt`); coal gets them as float64 in a `StdVec_Vec3s` built in setup. Reported: hull vertices |
 
 The clustering tasks run only on datasets with ground-truth labels (`blobs`), the others only on datasets without.
 They report the adjusted Rand index to the ground truth (`ari_truth`) and to scikit-learn's labels with the same parameters (`ari_sklearn`), the number of clusters and the noise fraction; `kmeans` also its inertia, `gaussian_mixture` its mean log-likelihood.

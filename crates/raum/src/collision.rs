@@ -1,0 +1,423 @@
+//! Collision shapes: primitives and convex polytopes with their mass properties, ported from
+//! rucoal, a Rust port of coal.
+//!
+//! Shapes store f32 like the rest of raum; every computation widens them to f64 and runs
+//! rucoal's f64 kernel, then rounds the result to f32 once. Lengths are in meters, mass
+//! properties assume unit density. Distance and collision queries follow in later releases.
+
+mod kernel;
+
+use std::sync::Arc;
+
+use nalgebra::{Matrix3, Vector3};
+
+use crate::core::{Error, Result};
+use kernel::math::{Triangle, Vec3s};
+use kernel::shape::{self as k, MassProperties};
+
+/// A collision shape in its own frame.
+///
+/// Build shapes with the checked constructors ([`Shape::sphere`], ...), which reject negative
+/// or non-finite sizes. Round shapes (capsule, cone, cylinder) lie along z, centered at the
+/// origin; the cone's apex is at `+length / 2`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// A sphere centered at the origin.
+    Sphere {
+        /// The radius in meters.
+        radius: f32,
+    },
+    /// An axis-aligned box centered at the origin.
+    Box {
+        /// The side lengths along x, y and z in meters.
+        size: Vector3<f32>,
+    },
+    /// An axis-aligned ellipsoid centered at the origin.
+    Ellipsoid {
+        /// The radii along x, y and z in meters.
+        radii: Vector3<f32>,
+    },
+    /// A capsule: the points within `radius` of the segment of `length` along z.
+    Capsule {
+        /// The radius in meters.
+        radius: f32,
+        /// The length of the segment in meters (without the caps).
+        length: f32,
+    },
+    /// A cone along z with its base at `-length / 2` and its apex at `+length / 2`.
+    Cone {
+        /// The base radius in meters.
+        radius: f32,
+        /// The height in meters.
+        length: f32,
+    },
+    /// A cylinder along z.
+    Cylinder {
+        /// The radius in meters.
+        radius: f32,
+        /// The height in meters.
+        length: f32,
+    },
+    /// A triangle; it has no volume.
+    Triangle {
+        /// The vertices in meters.
+        vertices: [Vector3<f32>; 3],
+    },
+    /// The plane `normal . x = offset`; it has no volume.
+    Plane {
+        /// The unit normal.
+        normal: Vector3<f32>,
+        /// The offset along the normal in meters.
+        offset: f32,
+    },
+    /// The half-space `normal . x <= offset`; it is unbounded and has no finite volume.
+    Halfspace {
+        /// The unit normal, pointing out of the half-space.
+        normal: Vector3<f32>,
+        /// The offset along the normal in meters.
+        offset: f32,
+    },
+    /// A convex polytope, shared between clones.
+    Convex(Arc<Convex>),
+}
+
+/// `values` as an error unless all are finite and at least zero.
+fn sizes(what: &str, values: &[f32]) -> Result<()> {
+    if values.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        Ok(())
+    } else {
+        Err(Error::Value(format!(
+            "{what} must be finite and non-negative, got {values:?}"
+        )))
+    }
+}
+
+/// `points` as an error unless every coordinate is finite.
+fn finite(what: &str, points: &[Vector3<f32>]) -> Result<()> {
+    if points.iter().flatten().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(Error::Value(format!("{what} must be finite")))
+    }
+}
+
+/// The unit normal and the offset scaled with it, computed in f64 as coal does.
+fn unit_plane(normal: Vector3<f32>, offset: f32) -> Result<(Vector3<f32>, f32)> {
+    finite("the normal and offset", &[normal, Vector3::repeat(offset)])?;
+    let n = normal.cast::<f64>();
+    let l = n.norm();
+    if l <= 0.0 {
+        return Err(Error::Value("the normal must not be zero".into()));
+    }
+    Ok((to_f32(&(n / l)), narrow(f64::from(offset) / l)))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "results round to f32 storage once"
+)]
+fn narrow(v: f64) -> f32 {
+    v as f32
+}
+
+fn to_f32(v: &Vec3s) -> Vector3<f32> {
+    v.map(narrow)
+}
+
+fn widen(v: &Vector3<f32>) -> Vec3s {
+    v.cast::<f64>()
+}
+
+impl Shape {
+    /// A sphere of `radius`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if `radius` is negative or not finite.
+    pub fn sphere(radius: f32) -> Result<Self> {
+        sizes("radius", &[radius])?;
+        Ok(Self::Sphere { radius })
+    }
+
+    /// A box with side lengths `size`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if a side is negative or not finite.
+    pub fn cuboid(size: Vector3<f32>) -> Result<Self> {
+        sizes("size", size.as_slice())?;
+        Ok(Self::Box { size })
+    }
+
+    /// An ellipsoid with `radii`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if a radius is negative or not finite.
+    pub fn ellipsoid(radii: Vector3<f32>) -> Result<Self> {
+        sizes("radii", radii.as_slice())?;
+        Ok(Self::Ellipsoid { radii })
+    }
+
+    /// A capsule of `radius` around a segment of `length`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if `radius` or `length` is negative or not finite.
+    pub fn capsule(radius: f32, length: f32) -> Result<Self> {
+        sizes("radius and length", &[radius, length])?;
+        Ok(Self::Capsule { radius, length })
+    }
+
+    /// A cone of base `radius` and height `length`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if `radius` or `length` is negative or not finite.
+    pub fn cone(radius: f32, length: f32) -> Result<Self> {
+        sizes("radius and length", &[radius, length])?;
+        Ok(Self::Cone { radius, length })
+    }
+
+    /// A cylinder of `radius` and height `length`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if `radius` or `length` is negative or not finite.
+    pub fn cylinder(radius: f32, length: f32) -> Result<Self> {
+        sizes("radius and length", &[radius, length])?;
+        Ok(Self::Cylinder { radius, length })
+    }
+
+    /// A triangle with `vertices`.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if a coordinate is not finite.
+    pub fn triangle(vertices: [Vector3<f32>; 3]) -> Result<Self> {
+        finite("the vertices", &vertices)?;
+        Ok(Self::Triangle { vertices })
+    }
+
+    /// The plane `normal . x = offset`, normalized.
+    ///
+    /// # Errors
+    /// [`Error::Value`] if the normal is zero or a value is not finite (coal falls back to the
+    /// x axis for a zero normal).
+    pub fn plane(normal: Vector3<f32>, offset: f32) -> Result<Self> {
+        let (normal, offset) = unit_plane(normal, offset)?;
+        Ok(Self::Plane { normal, offset })
+    }
+
+    /// The half-space `normal . x <= offset`, normalized.
+    ///
+    /// # Errors
+    /// As [`Shape::plane`].
+    pub fn halfspace(normal: Vector3<f32>, offset: f32) -> Result<Self> {
+        let (normal, offset) = unit_plane(normal, offset)?;
+        Ok(Self::Halfspace { normal, offset })
+    }
+
+    /// Runs `f` on the f64 kernel shape.
+    fn mass<T>(&self, f: impl FnOnce(&dyn MassProperties) -> T) -> T {
+        let w = f64::from;
+        match self {
+            Self::Sphere { radius } => f(&k::Sphere::new(w(*radius))),
+            Self::Box { size } => f(&k::Box::new(w(size.x), w(size.y), w(size.z))),
+            Self::Ellipsoid { radii } => f(&k::Ellipsoid::new(w(radii.x), w(radii.y), w(radii.z))),
+            Self::Capsule { radius, length } => f(&k::Capsule::new(w(*radius), w(*length))),
+            Self::Cone { radius, length } => f(&k::Cone::new(w(*radius), w(*length))),
+            Self::Cylinder { radius, length } => f(&k::Cylinder::new(w(*radius), w(*length))),
+            Self::Triangle { .. } => f(&k::TriangleP),
+            Self::Plane { .. } => f(&k::Plane),
+            Self::Halfspace { .. } => f(&k::Halfspace),
+            Self::Convex(c) => f(&c.0),
+        }
+    }
+
+    /// The volume in cubic meters: 0 for triangles, planes, half-spaces and hulls built
+    /// without triangles.
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        narrow(self.mass(|m| m.compute_volume()))
+    }
+
+    /// The center of mass for unit density, zero for shapes without volume.
+    #[must_use]
+    pub fn center_of_mass(&self) -> Vector3<f32> {
+        to_f32(&self.mass(|m| m.compute_com()))
+    }
+
+    /// The inertia matrix about the origin for unit density; NaN for triangles, planes and
+    /// half-spaces, zero for hulls built without triangles, as coal.
+    #[must_use]
+    pub fn inertia(&self) -> Matrix3<f32> {
+        self.mass(|m| m.compute_moment_of_inertia()).map(narrow)
+    }
+
+    /// The inertia matrix about the center of mass for unit density, NaN and zero as
+    /// [`Shape::inertia`].
+    #[must_use]
+    pub fn central_inertia(&self) -> Matrix3<f32> {
+        self.mass(|m| m.compute_moment_of_inertia_related_to_com())
+            .map(narrow)
+    }
+}
+
+/// A convex polytope with its face planes and the neighbors of each vertex.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Convex(kernel::convex::Convex);
+
+impl Convex {
+    /// The convex hull of `points`, as coal's `ConvexBase::convexHull`.
+    ///
+    /// Only the corners of the hull become vertices; coplanar faces merge as in Qhull. With
+    /// `keep_triangles` the hull keeps its triangulated faces and has a volume and inertia;
+    /// without, it only has its vertices and face planes, as in coal, and reports zero volume.
+    ///
+    /// # Errors
+    /// [`Error::Value`] for a non-finite point, fewer than 4 points, points that span no
+    /// volume, and a vertex with 255 or more neighbors.
+    pub fn hull(points: &[Vector3<f32>], keep_triangles: bool) -> Result<Self> {
+        finite("the points", points)?;
+        let points: Vec<Vec3s> = points.iter().map(widen).collect();
+        kernel::convex::ConvexBase::convex_hull(&points, keep_triangles, None).map(Self)
+    }
+
+    /// The polytope with `vertices` and the triangles `triangles`, each listing its vertex
+    /// indices counter-clockwise seen from outside, as coal's `Convex`. The faces are not
+    /// checked for convexity.
+    ///
+    /// # Errors
+    /// [`Error::Value`] for a non-finite vertex, a triangle index past the vertices, and a
+    /// vertex with 255 or more neighbors.
+    pub fn from_triangles(vertices: &[Vector3<f32>], triangles: &[[u32; 3]]) -> Result<Self> {
+        finite("the vertices", vertices)?;
+        let vertices = Arc::new(vertices.iter().map(widen).collect());
+        let triangles = Arc::new(
+            triangles
+                .iter()
+                .map(|t| Triangle::new(t[0] as usize, t[1] as usize, t[2] as usize))
+                .collect(),
+        );
+        kernel::convex::Convex::new(vertices, triangles).map(Self)
+    }
+
+    /// The vertices in meters.
+    #[must_use]
+    pub fn vertices(&self) -> Vec<Vector3<f32>> {
+        self.0
+            .base
+            .points
+            .as_deref()
+            .map_or_else(Vec::new, |p| p.iter().map(to_f32).collect())
+    }
+
+    /// The triangles as vertex indices, counter-clockwise seen from outside; `None` for a hull
+    /// built without `keep_triangles`.
+    #[must_use]
+    pub fn triangles(&self) -> Option<Vec<[u32; 3]>> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "vertex counts are checked to fit u32 when the polytope is built"
+        )]
+        let index = |t: &Triangle| [t[0] as u32, t[1] as u32, t[2] as u32];
+        self.0
+            .polygons
+            .as_deref()
+            .map(|t| t.iter().map(index).collect())
+    }
+
+    /// The outward unit normals and offsets of the face planes, `normal . x + offset = 0`.
+    #[must_use]
+    pub fn planes(&self) -> (Vec<Vector3<f32>>, Vec<f32>) {
+        let base = &self.0.base;
+        let normals = base.normals.as_deref().map_or(&[][..], Vec::as_slice);
+        let offsets = base.offsets.as_deref().map_or(&[][..], Vec::as_slice);
+        (
+            normals.iter().map(to_f32).collect(),
+            offsets.iter().copied().map(narrow).collect(),
+        )
+    }
+}
+
+impl From<Convex> for Shape {
+    fn from(c: Convex) -> Self {
+        Self::Convex(Arc::new(c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nalgebra::Vector3;
+
+    use super::*;
+
+    #[test]
+    fn checked_constructors_reject_bad_sizes() {
+        assert!(Shape::sphere(-0.1).is_err());
+        assert!(Shape::sphere(f32::NAN).is_err());
+        assert!(Shape::capsule(0.1, f32::INFINITY).is_err());
+        assert!(Shape::cuboid(Vector3::new(1.0, -1.0, 1.0)).is_err());
+        assert!(Shape::plane(Vector3::zeros(), 1.0).is_err());
+        assert!(
+            Shape::triangle([
+                Vector3::zeros(),
+                Vector3::x(),
+                Vector3::new(f32::NAN, 0.0, 0.0)
+            ])
+            .is_err()
+        );
+        assert_eq!(Shape::sphere(0.0).unwrap().volume(), 0.0);
+    }
+
+    #[test]
+    fn plane_is_normalized_in_f64() {
+        let Shape::Plane { normal, offset } =
+            Shape::plane(Vector3::new(0.0, 3.0, 4.0), 10.0).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(normal, Vector3::new(0.0, 0.6, 0.8));
+        assert_eq!(offset, 2.0);
+    }
+
+    #[test]
+    fn mass_properties_round_the_f64_kernel_once() {
+        // 0.375 and 0.625 are exact in f32, so the f64 kernel sees the same values as coal.
+        let s = Shape::cone(0.375, 0.625).unwrap();
+        let kernel = k::Cone::new(0.375, 0.625);
+        assert_eq!(s.volume(), narrow(kernel.compute_volume()));
+        assert_eq!(s.center_of_mass(), to_f32(&kernel.compute_com()));
+        let want = kernel.compute_moment_of_inertia_related_to_com();
+        assert_eq!(s.central_inertia(), want.map(narrow));
+        assert!(
+            Shape::halfspace(Vector3::z(), 0.0)
+                .unwrap()
+                .inertia()
+                .iter()
+                .all(|v| v.is_nan())
+        );
+    }
+
+    #[test]
+    fn convex_hull_and_triangles() {
+        let cube: Vec<Vector3<f32>> = (0..8_u8)
+            .map(|i| Vector3::new(f32::from(i & 1), f32::from((i >> 1) & 1), f32::from(i >> 2)))
+            .chain([Vector3::new(0.5, 0.5, 0.5)])
+            .collect();
+        let hull = Convex::hull(&cube, true).unwrap();
+        assert_eq!(hull.vertices().len(), 8);
+        assert_eq!(hull.triangles().map(|t| t.len()), Some(12));
+        assert_eq!(hull.planes().0.len(), 12);
+        let shape = Shape::from(hull.clone());
+        assert!((shape.volume() - 1.0).abs() < 1e-6);
+        assert!((shape.center_of_mass() - Vector3::repeat(0.5)).amax() < 1e-6);
+
+        let bare = Convex::hull(&cube, false).unwrap();
+        assert_eq!(bare.triangles(), None);
+        assert_eq!(bare.planes().0.len(), 6);
+        assert_eq!(Shape::from(bare).volume(), 0.0);
+
+        let rebuilt = Convex::from_triangles(&hull.vertices(), &hull.triangles().unwrap()).unwrap();
+        assert_eq!(Shape::from(rebuilt).volume(), shape.volume());
+
+        assert!(Convex::hull(&cube[..3], true).is_err());
+        assert!(Convex::hull(&[Vector3::zeros(); 5], true).is_err());
+        assert!(Convex::hull(&[Vector3::new(f32::NAN, 0.0, 0.0); 5], true).is_err());
+        assert!(Convex::from_triangles(&cube, &[[0, 1, 9]]).is_err());
+    }
+}
