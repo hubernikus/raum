@@ -506,7 +506,8 @@ def open3d_variant_solver(kind: str) -> Any:  # noqa: ANN401 -- returns a decora
 
 
 # Symmetric, colored ICP and NDT; Open3D is the only reference of each. NDT searches the 7
-# voxels around the point, Open3D's default.
+# voxels around the point, Open3D's default; raum's NDT gets the Cauchy kernel its docs advise,
+# Open3D's has its Mahalanobis gate built in.
 icp_symmetric = registration("icp_symmetric")
 icp_symmetric.solver("raum")(raum_solver("symmetric"))
 icp_symmetric.solver("open3d")(open3d_variant_solver("symmetric"))
@@ -514,5 +515,5 @@ icp_colored = registration("icp_colored")
 icp_colored.solver("raum")(raum_solver("colored"))
 icp_colored.solver("open3d")(open3d_variant_solver("colored"))
 ndt = registration("ndt")
-ndt.solver("raum")(raum_solver("normal_distributions", voxel_neighbors=7))
+ndt.solver("raum")(raum_solver("normal_distributions", voxel_neighbors=7, kernel="cauchy", kernel_scale=2.0))
 ndt.solver("open3d")(open3d_variant_solver("ndt"))

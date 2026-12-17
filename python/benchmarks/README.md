@@ -49,7 +49,7 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
 | `icp_symmetric` | raum, Open3D | `corr`, normals of both clouds from `k`; both minimise the symmetric objective, raum Gauss-Newton about the pair midpoints, Open3D its half-angle linearisation |
 | `icp_colored` | raum, Open3D | `corr`, target normals from `k`, voxel means of the colors, `lambda_geometric` 0.968; only pairs with colors (`scan_pair`) |
-| `ndt` | raum, Open3D | voxel side `corr`, the 7 voxels around the point; raum the best voxel within `corr`, Open3D the sum of those within a squared Mahalanobis distance of 9, on a grid shifted by half a voxel (see `raum.registration`) |
+| `ndt` | raum, Open3D | voxel side `corr`, the 7 voxels around the point; raum the best voxel within `corr` with a Cauchy kernel of scale 2 on the Mahalanobis distance (its documented advice; without it, 1 % outliers pull plain least squares off), Open3D the sum of those within a squared Mahalanobis distance of 9, on a grid shifted by half a voxel (see `raum.registration`) |
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.

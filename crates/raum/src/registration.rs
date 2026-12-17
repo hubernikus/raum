@@ -45,7 +45,10 @@
 //!   searched whose mean lies within the correspondence distance; `Open3D` instead sums every
 //!   searched voxel within a squared Mahalanobis distance of 9, rounds instead of floors the
 //!   voxel coordinates and takes plain least squares. Magnusson's Gaussian score is
-//!   [`Kernel::Welsch`] on the Mahalanobis distance, with `k² = 2 / d₂`.
+//!   [`Kernel::Welsch`] on the Mahalanobis distance, with `k² = 2 / d₂`. Plain least squares
+//!   lets outliers pull by their whole Mahalanobis distance; [`Kernel::Cauchy`] with scale 2
+//!   kept the widest convergence basin on the benchmark pairs, ahead of Welsch, Tukey and a
+//!   hard gate at 9 (`python/benchmarks`).
 //!
 //! Correspondences are the nearest target point (or voxel mean) within
 //! [`Settings::max_correspondence_distance`], inclusive (`dist² <= max²`, as every raum search;
