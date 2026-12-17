@@ -466,7 +466,7 @@ vgicp.solver("small_gicp")(small_gicp_solver("VGICP"))
 # Global registration from given correspondences. Each trial draws CORRESPONDENCES pairs of
 # voxel centroids: the inliers are source centroids paired with the nearest target centroid
 # under the ground truth (within one voxel), the outliers random pairs; every library gets the
-# same pairs. The pose comes from the correspondences alone, without ICP.
+# same pairs. The pose comes from the correspondences alone, without refinement.
 CORRESPONDENCES = 1000
 # Open3D's tutorial values: the edge checker at 0.9, inliers and the distance checker at 1.5
 # voxels. KISS-Matcher's: pruning at one voxel, solver at 0.75 voxels.
