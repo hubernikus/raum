@@ -6,6 +6,7 @@
 
 mod array;
 mod features;
+mod octree;
 mod region;
 mod registration;
 
@@ -505,6 +506,32 @@ impl KdTree {
         let py = queries.py();
         Ok((export(py, idx, &[q, k])?, export(py, d2, &[q, k])?))
     }
+
+    /// Runs `search` and returns its lists flat: indices, squared distances and `[Q + 1]`
+    /// offsets.
+    fn flat<'py>(
+        queries: &Bound<'py, PyAny>,
+        search: impl Fn(&raum::PointCloud) -> raum::Result<raum::spatial::NeighborLists> + Sync,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let (idx, d2, offsets) = Self::search(queries, |qs| {
+            let lists = search(qs).map_err(|e| py_err(&e))?;
+            let idx: Vec<i64> = lists.indices.iter().map(|&i| i64::from(i)).collect();
+            let offsets = lists
+                .offsets
+                .iter()
+                .map(|&o| i64::try_from(o))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((idx, lists.dist2, offsets))
+        })?;
+        let py = queries.py();
+        let (n, q1) = (idx.len(), offsets.len());
+        Ok((
+            export(py, idx, &[n])?,
+            export(py, d2, &[n])?,
+            export(py, offsets, &[q1])?,
+        ))
+    }
 }
 
 #[pymethods]
@@ -545,24 +572,7 @@ impl KdTree {
         r: &Bound<'_, PyAny>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let r = scalar::<f32>(r, "r")?;
-        let (idx, d2, offsets) = Self::search(queries, |qs| {
-            let lists = self.0.radius_batch(qs, r).map_err(|e| py_err(&e))?;
-            let idx: Vec<i64> = lists.indices.iter().map(|&i| i64::from(i)).collect();
-            let offsets = lists
-                .offsets
-                .iter()
-                .map(|&o| i64::try_from(o))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            Ok((idx, lists.dist2, offsets))
-        })?;
-        let py = queries.py();
-        let (n, q1) = (idx.len(), offsets.len());
-        Ok((
-            export(py, idx, &[n])?,
-            export(py, d2, &[n])?,
-            export(py, offsets, &[q1])?,
-        ))
+        Self::flat(queries, |qs| self.0.radius_batch(qs, r))
     }
 
     /// The at most `k` nearest points within radius `r` of each `[Q, 3]` query, padded like
@@ -721,6 +731,7 @@ fn add_filters(m: &Bound<'_, PyModule>) -> PyResult<()> {
 fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PointCloud>()?;
     m.add_class::<KdTree>()?;
+    octree::register(m)?;
     add_filters(m)?;
     registration::register(m)?;
     features::register(m)?;

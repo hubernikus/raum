@@ -808,3 +808,96 @@ def _region_raum(d: Data, _threads: int) -> Timed:
             cloud, angle_deg=REGION_ANGLE_DEG, min_size=REGION_MIN_SIZE
         )
     )
+
+
+# Octree. Open3D's Octree splits every occupied cell down to its maximum depth and has no
+# neighbor search, so it appears in the build only; the queries compare raum's octree with its
+# kd-tree and scipy.
+OPEN3D_OCTREE_DEPTH = 8
+
+octree_build = task("octree_build")
+
+
+@octree_build.impl("raum")
+def _octree_build_raum(d: Data, _threads: int) -> Timed:
+    spatial = raum_module().spatial
+    return Timed(lambda: spatial.Octree(d.points))
+
+
+@octree_build.impl("raum_kdtree")
+def _octree_build_kdtree(d: Data, _threads: int) -> Timed:
+    spatial = raum_module().spatial
+    return Timed(lambda: spatial.KdTree(d.points))
+
+
+@octree_build.impl("open3d")
+def _octree_build_o3d(d: Data, _threads: int) -> Timed:
+    o3d, cloud = need("open3d"), o3d_cloud(d.points)
+
+    def build() -> object:
+        tree = o3d.geometry.Octree(OPEN3D_OCTREE_DEPTH)
+        tree.convert_from_point_cloud(cloud)
+        return tree
+
+    return Timed(build)
+
+
+@octree_build.impl("scipy")
+def _octree_build_scipy(d: Data, _threads: int) -> Timed:
+    spatial = need("scipy.spatial")
+    return Timed(lambda: spatial.cKDTree(d.points))
+
+
+@functools.cache
+def _scipy_knn10(points: bytes) -> NDArray[np.int64]:
+    p = np.frombuffer(points, np.float32).reshape(-1, 3)
+    return need("scipy.spatial").cKDTree(p).query(p, 10)[1]
+
+
+def knn_agreement(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's pair
+    """Return the fraction of queries whose 10 neighbors equal scipy's, in order."""
+    idx = next(a for a in result if np.issubdtype(np.asarray(a).dtype, np.integer))
+    reference = _scipy_knn10(d.points.tobytes())
+    return {"same_as_scipy": float(np.mean((np.asarray(idx) == reference).all(axis=1)))}
+
+
+octree_knn = task("octree_knn10", metrics=knn_agreement)
+
+
+@octree_knn.impl("raum")
+def _octree_knn_raum(d: Data, _threads: int) -> Timed:
+    tree = raum_module().spatial.Octree(d.points)
+    return Timed(lambda: tree.knn(d.points, 10))
+
+
+@octree_knn.impl("raum_kdtree")
+def _octree_knn_kdtree(d: Data, _threads: int) -> Timed:
+    tree = raum_module().spatial.KdTree(d.points)
+    return Timed(lambda: tree.knn(d.points, 10))
+
+
+@octree_knn.impl("scipy")
+def _octree_knn_scipy(d: Data, threads: int) -> Timed:
+    tree = need("scipy.spatial").cKDTree(d.points)
+    return Timed(lambda: tree.query(d.points, 10, workers=threads))
+
+
+octree_radius = task("octree_radius")
+
+
+@octree_radius.impl("raum")
+def _octree_radius_raum(d: Data, _threads: int) -> Timed:
+    r, tree = radius_m(d), raum_module().spatial.Octree(d.points)
+    return Timed(lambda: tree.radius(d.points, r))
+
+
+@octree_radius.impl("raum_kdtree")
+def _octree_radius_kdtree(d: Data, _threads: int) -> Timed:
+    r, tree = radius_m(d), raum_module().spatial.KdTree(d.points)
+    return Timed(lambda: tree.radius(d.points, r))
+
+
+@octree_radius.impl("scipy")
+def _octree_radius_scipy(d: Data, threads: int) -> Timed:
+    r, tree = radius_m(d), need("scipy.spatial").cKDTree(d.points)
+    return Timed(lambda: tree.query_ball_point(d.points, r, workers=threads, return_sorted=True))
