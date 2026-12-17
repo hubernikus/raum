@@ -1,7 +1,7 @@
+// Derived from PCL 1.14.1 (BSD-3-Clause), https://github.com/PointCloudLibrary/pcl surface/include/pcl/surface/{mls.h,impl/mls.hpp}.
+// Copyright (c) 2009-2011, Willow Garage, Inc.
+
 //! Moving least squares (MLS) smoothing and upsampling, as PCL's `MovingLeastSquares`.
-//!
-//! Ported from PCL 1.14.1, `surface/include/pcl/surface/impl/mls.hpp` and `mls.h`
-//! (BSD-3-Clause, Copyright (c) 2009-2011, Willow Garage, Inc.; see `THIRD_PARTY_NOTICES`).
 //!
 //! Each point is replaced by its projection onto a local surface fitted to the points within
 //! `radius` of it: the least-squares plane of those points (unweighted centroid and
