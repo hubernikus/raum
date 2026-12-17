@@ -26,7 +26,7 @@ pub const MAX_ORDER: usize = 8;
 /// Iteration cap of the orthogonal projection, which PCL leaves unbounded.
 const MAX_PROJECTION_ITERATIONS: usize = 100;
 
-/// Most points [`Upsampling::SampleLocalPlane`] may add per input point.
+/// Most points upsampling may add per input point.
 const MAX_SAMPLES_PER_POINT: f64 = 1_048_576.0;
 
 /// How a point is projected onto the fitted polynomial, as PCL's `ProjectionMethod`.
@@ -120,6 +120,16 @@ impl Mls {
                 )));
             }
         }
+        // A kept point has at least 3 neighbors, so it adds at most points_in_radius / 6.
+        if let Upsampling::RandomUniformDensity {
+            points_in_radius, ..
+        } = self.upsampling
+            && points_in_radius / 6 > 1 << 20
+        {
+            return Err(Error::Value(format!(
+                "points_in_radius {points_in_radius} adds over {MAX_SAMPLES_PER_POINT} points per point"
+            )));
+        }
         Ok(())
     }
 }
@@ -146,7 +156,7 @@ impl Mls {
 ///
 /// # Errors
 /// [`Error::Value`] when the radius or an upsampling length is not positive and finite, the
-/// order exceeds [`MAX_ORDER`] or the sampling grid would add over 2^20 points per point;
+/// order exceeds [`MAX_ORDER`] or the upsampling could add over 2^20 points per point;
 /// [`Error::Shape`] when there are more than `u32::MAX` points.
 pub fn moving_least_squares(cloud: &PointCloud, mls: &Mls) -> Result<(PointCloud, Vec<u32>)> {
     mls.check()?;

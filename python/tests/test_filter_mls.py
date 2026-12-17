@@ -196,6 +196,7 @@ def test_invalid_arguments() -> None:
         {"radius": 0.5, "upsampling": "random_uniform_density"},
         {"radius": 0.5, "upsampling": "random_uniform_density", "points_in_radius": -1},
         {"radius": 0.5, "upsampling": "random_uniform_density", "points_in_radius": 9, "seed": -1},
+        {"radius": 0.5, "upsampling": "random_uniform_density", "points_in_radius": 2**62},
     ]
     for kwargs in bad:
         with pytest.raises(ValueError, match=r"."):

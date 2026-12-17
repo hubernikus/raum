@@ -370,6 +370,13 @@ fn invalid_parameters_are_rejected() {
             },
             ..Mls::new(1.0)
         },
+        Mls {
+            upsampling: Upsampling::RandomUniformDensity {
+                points_in_radius: usize::MAX,
+                seed: 0,
+            },
+            ..Mls::new(1.0)
+        },
     ];
     for mls in bad {
         assert!(
