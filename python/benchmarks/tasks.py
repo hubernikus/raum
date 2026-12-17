@@ -903,6 +903,246 @@ def _region_raum(d: Data, _threads: int) -> Timed:
     )
 
 
+# Clustering, on datasets with ground-truth labels. Every library gets the same points and
+# parameters; the metrics compare the labels with the ground truth and with scikit-learn's.
+DBSCAN_EPS_M = 0.3
+DBSCAN_MIN_SAMPLES = 10
+HDBSCAN_MIN_CLUSTER_SIZE = 20
+KMEANS_CLUSTERS = 8
+OPTICS_MIN_SAMPLES = 10
+MEAN_SHIFT_BANDWIDTH_M = 0.8
+MIXTURE_COMPONENTS = 8
+# The second result of tasks that return (labels, value).
+CLUSTER_VALUE = {"kmeans": "inertia", "gaussian_mixture": "log_likelihood"}
+
+
+def sklearn_labels(name: str, d: Data) -> NDArray[np.int64]:
+    """Return scikit-learn's labels of the clustering task `name` on `d` (random seeds: 0)."""
+    cl = need("sklearn.cluster")
+    x = d.points.astype(np.float64)
+    if name == "dbscan":
+        return cl.DBSCAN(eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES).fit(x).labels_
+    if name == "hdbscan":
+        return cl.HDBSCAN(min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE).fit(x).labels_
+    if name == "optics":
+        return cl.OPTICS(min_samples=OPTICS_MIN_SAMPLES).fit(x).labels_
+    if name == "mean_shift":
+        return cl.MeanShift(bandwidth=MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True).fit(x).labels_
+    if name == "gaussian_mixture":
+        mixture = need("sklearn.mixture").GaussianMixture(MIXTURE_COMPONENTS, random_state=0)
+        return mixture.fit_predict(x)
+    return cl.KMeans(KMEANS_CLUSTERS, random_state=0).fit(x).labels_
+
+
+def cluster_metrics(name: str) -> Any:  # noqa: ANN401 -- returns a Metrics function
+    """Make the metrics of task `name`: ARI to the truth and to sklearn, clusters, noise."""
+
+    def metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- labels or (labels, value)
+        ari = need("sklearn.metrics").adjusted_rand_score
+        out: dict[str, float] = {}
+        if name in CLUSTER_VALUE:
+            result, out[CLUSTER_VALUE[name]] = result[0], float(result[1])
+        labels = np.asarray(result)
+        assert d.labels is not None  # noqa: S101 -- labeled tasks run on labeled data only
+        out["ari_truth"] = float(ari(d.labels, labels))
+        out["ari_sklearn"] = float(ari(sklearn_labels(name, d), labels))
+        out["clusters"] = float(len(set(labels.tolist()) - {-1}))
+        out["noise"] = float(np.mean(labels == -1))
+        return out
+
+    return metrics
+
+
+dbscan = task("dbscan", metrics=cluster_metrics("dbscan"), labeled=True)
+
+
+@dbscan.impl("raum")
+def _dbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.dbscan(d.points, DBSCAN_EPS_M, DBSCAN_MIN_SAMPLES))
+
+
+@dbscan.impl("sklearn")
+def _dbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").DBSCAN(
+        eps=DBSCAN_EPS_M, min_samples=DBSCAN_MIN_SAMPLES, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+hdbscan = task("hdbscan", metrics=cluster_metrics("hdbscan"), labeled=True)
+
+
+@hdbscan.impl("raum")
+def _hdbscan_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.hdbscan(d.points, HDBSCAN_MIN_CLUSTER_SIZE))
+
+
+@hdbscan.impl("sklearn")
+def _hdbscan_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").HDBSCAN(
+        min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+kmeans = task("kmeans", metrics=cluster_metrics("kmeans"), labeled=True)
+
+
+@kmeans.impl("raum")
+def _kmeans_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        r = cluster.kmeans(d.points, KMEANS_CLUSTERS, seed=0)
+        return r.labels, float(r.inertia[0])
+
+    return Timed(run)
+
+
+@kmeans.impl("sklearn")
+def _kmeans_sklearn(d: Data, _threads: int) -> Timed:
+    model = need("sklearn.cluster").KMeans(KMEANS_CLUSTERS, random_state=0)
+    x = d.points.astype(np.float64)
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        model.fit(x)
+        return model.labels_, float(model.inertia_)
+
+    return Timed(run)
+
+
+optics = task("optics", metrics=cluster_metrics("optics"), labeled=True)
+
+
+@optics.impl("raum")
+def _optics_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(lambda: cluster.optics(d.points, OPTICS_MIN_SAMPLES).labels)
+
+
+@optics.impl("sklearn")
+def _optics_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").OPTICS(min_samples=OPTICS_MIN_SAMPLES, n_jobs=threads)
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+mean_shift = task("mean_shift", metrics=cluster_metrics("mean_shift"), labeled=True)
+
+
+@mean_shift.impl("raum")
+def _mean_shift_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+    return Timed(
+        lambda: cluster.mean_shift(d.points, MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True).labels
+    )
+
+
+@mean_shift.impl("sklearn")
+def _mean_shift_sklearn(d: Data, threads: int) -> Timed:
+    model = need("sklearn.cluster").MeanShift(
+        bandwidth=MEAN_SHIFT_BANDWIDTH_M, bin_seeding=True, n_jobs=threads
+    )
+    x = d.points.astype(np.float64)
+    return Timed(lambda: model.fit(x).labels_)
+
+
+gaussian_mixture = task(
+    "gaussian_mixture", metrics=cluster_metrics("gaussian_mixture"), labeled=True
+)
+
+
+@gaussian_mixture.impl("raum")
+def _gaussian_mixture_raum(d: Data, _threads: int) -> Timed:
+    cluster = raum_module().cluster
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        r = cluster.gaussian_mixture(d.points, MIXTURE_COMPONENTS, seed=0)
+        return r.labels, float(r.lower_bound[0])
+
+    return Timed(run)
+
+
+@gaussian_mixture.impl("sklearn")
+def _gaussian_mixture_sklearn(d: Data, _threads: int) -> Timed:
+    model = need("sklearn.mixture").GaussianMixture(MIXTURE_COMPONENTS, random_state=0)
+    x = d.points.astype(np.float64)
+
+    def run() -> tuple[NDArray[np.int32], float]:
+        labels = model.fit_predict(x)
+        return labels, float(model.lower_bound_)
+
+    return Timed(run)
+
+
+# Supervoxels. PCL's SupervoxelClustering has no Python binding, so raum's runs alone; on the
+# room, its boundaries are scored against the faces.
+SUPERVOXEL_SEEDS_PER_VOXEL = 5
+
+
+def undersegmentation_error(labels: NDArray[np.integer], truth: NDArray[np.integer]) -> float:
+    """Return Neubert and Protzel's undersegmentation error of `labels` against `truth`.
+
+    The sum over supervoxels S and the parts G they overlap of min(|S & G|, |S - G|), over the
+    number of points; points labeled -1 by either are left out.
+    """
+    keep = (labels >= 0) & (truth >= 0)
+    pairs, inside = np.unique(
+        np.column_stack([labels[keep], truth[keep]]), axis=0, return_counts=True
+    )
+    size = np.bincount(pairs[:, 0], weights=inside)[pairs[:, 0]]
+    return float(np.minimum(inside, size - inside).sum() / max(keep.sum(), 1))
+
+
+def boundary_recall(
+    points: NDArray[np.float32],
+    labels: NDArray[np.integer],
+    truth: NDArray[np.integer],
+    radius: float,
+) -> float:
+    """Return the fraction of the part boundary points that lie on a supervoxel boundary.
+
+    A point is on a boundary of a labeling when a point within `radius` has another label.
+    """
+    pairs = need("scipy.spatial").cKDTree(points).query_pairs(radius, output_type="ndarray")
+
+    def on_boundary(lab: NDArray[np.integer]) -> NDArray[np.bool_]:
+        cut = pairs[lab[pairs[:, 0]] != lab[pairs[:, 1]]]
+        out = np.zeros(len(points), bool)
+        out[cut.ravel()] = True
+        return out
+
+    edge = on_boundary(truth)
+    return float(on_boundary(labels)[edge].mean()) if edge.any() else 1.0
+
+
+def supervoxel_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- raum's graph
+    """Return the number of supervoxels and, on the room, the UE and BR against its faces."""
+    labels = np.asarray(result.labels)
+    out = {"supervoxels": float(len(result)), "unassigned": float(np.mean(labels < 0))}
+    if d.name == "scan":
+        truth = room_faces(d.points)
+        out["ue"] = undersegmentation_error(labels, truth)
+        near = truth >= 0
+        out["br"] = boundary_recall(d.points[near], labels[near], truth[near], d.voxel_m)
+    return out
+
+
+supervoxel = task("supervoxels", metrics=supervoxel_metrics)
+
+
+@supervoxel.impl("raum")
+def _supervoxel_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
+    return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
+
+
 # Primitive fitting. Every library gets the same synthetic primitive with ground truth (the
 # dataset only sets the number of points, see data.primitive_scene), the same inlier distance
 # and at most SAC_ITERATIONS hypotheses; normals for raum are estimated in setup.
@@ -991,67 +1231,3 @@ def _pyransac3d(t: Task, kind: str, shape: str) -> None:
 _pyransac3d(sac_plane, "plane", "Plane")
 _pyransac3d(sac_sphere, "sphere", "Sphere")
 _pyransac3d(sac_cylinder, "cylinder", "Cylinder")
-
-
-# Supervoxels. PCL's SupervoxelClustering has no Python binding, so raum's runs alone; on the
-# room, its boundaries are scored against the faces.
-SUPERVOXEL_SEEDS_PER_VOXEL = 5
-
-
-def undersegmentation_error(labels: NDArray[np.integer], truth: NDArray[np.integer]) -> float:
-    """Return Neubert and Protzel's undersegmentation error of `labels` against `truth`.
-
-    The sum over supervoxels S and the parts G they overlap of min(|S & G|, |S - G|), over the
-    number of points; points labeled -1 by either are left out.
-    """
-    keep = (labels >= 0) & (truth >= 0)
-    pairs, inside = np.unique(
-        np.column_stack([labels[keep], truth[keep]]), axis=0, return_counts=True
-    )
-    size = np.bincount(pairs[:, 0], weights=inside)[pairs[:, 0]]
-    return float(np.minimum(inside, size - inside).sum() / max(keep.sum(), 1))
-
-
-def boundary_recall(
-    points: NDArray[np.float32],
-    labels: NDArray[np.integer],
-    truth: NDArray[np.integer],
-    radius: float,
-) -> float:
-    """Return the fraction of the part boundary points that lie on a supervoxel boundary.
-
-    A point is on a boundary of a labeling when a point within `radius` has another label.
-    """
-    pairs = need("scipy.spatial").cKDTree(points).query_pairs(radius, output_type="ndarray")
-
-    def on_boundary(lab: NDArray[np.integer]) -> NDArray[np.bool_]:
-        cut = pairs[lab[pairs[:, 0]] != lab[pairs[:, 1]]]
-        out = np.zeros(len(points), bool)
-        out[cut.ravel()] = True
-        return out
-
-    edge = on_boundary(truth)
-    return float(on_boundary(labels)[edge].mean()) if edge.any() else 1.0
-
-
-def supervoxel_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- raum's graph
-    """Return the number of supervoxels and, on the room, the UE and BR against its faces."""
-    labels = np.asarray(result.labels)
-    out = {"supervoxels": float(len(result)), "unassigned": float(np.mean(labels < 0))}
-    if d.name == "scan":
-        truth = room_faces(d.points)
-        out["ue"] = undersegmentation_error(labels, truth)
-        near = truth >= 0
-        out["br"] = boundary_recall(d.points[near], labels[near], truth[near], d.voxel_m)
-    return out
-
-
-supervoxel = task("supervoxels", metrics=supervoxel_metrics)
-
-
-@supervoxel.impl("raum")
-def _supervoxel_raum(d: Data, _threads: int) -> Timed:
-    raum = raum_module()
-    cloud = raum.PointCloud(d.points)
-    seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
-    return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
