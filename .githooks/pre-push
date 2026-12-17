@@ -4,6 +4,8 @@
 # Skip with `git push --no-verify` or RAUM_SKIP_PRE_PUSH=1; remote CI then runs in full.
 # After a pass, a detached job waits until the commit is on GitHub and gives it the commit
 # status "pre-push", which lets remote CI skip its heavy job for exactly that commit.
+# git holds its SSH connection open while the gate runs; GitHub may drop it as idle, and the
+# push then dies with SIGPIPE (exit 141). Passed commits are remembered, so pushing again is quick.
 set -euo pipefail
 if [ "${RAUM_SKIP_PRE_PUSH:-0}" = 1 ]; then
     echo "pre-push: skipped (RAUM_SKIP_PRE_PUSH=1), remote CI runs in full" >&2
@@ -19,7 +21,12 @@ done
 
 # Kept between pushes so target/ stays warm; everything else is replaced by the commit.
 dir=$(git rev-parse --show-toplevel)/target/pre-push
+passed=$(git rev-parse --git-common-dir)/pre-push.passed
 for sha in "${shas[@]}"; do
+    if grep -qsx "$sha" "$passed"; then
+        echo "pre-push: $sha passed ./dev.sh make ci before" >&2
+        continue
+    fi
     echo "pre-push: ./dev.sh make ci on $sha" >&2
     mkdir -p "$dir"
     find "$dir" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
@@ -31,6 +38,7 @@ for sha in "${shas[@]}"; do
         echo "pre-push: make ci failed on $sha (git push --no-verify skips the gate)" >&2
         exit 1
     fi
+    echo "$sha" >>"$passed"
 done
 
 # owner/name from https://, ssh:// and scp-like URLs, host aliases included.
