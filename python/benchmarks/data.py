@@ -31,6 +31,7 @@ class Data:
     `t_target_source` is the 4x4 ground truth that maps source points into the target frame.
     `voxel_m` is the dataset's downsampling resolution, used by the filter and registration tasks.
     `colors` and `target_colors` are `[N, 3]` colors in [0, 1] of a colored pair, else None.
+    `triangles` are the `[F, 3]` int64 vertex indices of a mesh, whose vertices are `points`.
     """
 
     name: str
@@ -40,11 +41,17 @@ class Data:
     t_target_source: NDArray[np.float64] | None = None
     colors: NDArray[np.float32] | None = None
     target_colors: NDArray[np.float32] | None = None
+    triangles: NDArray[np.int64] | None = None
 
     @property
     def is_pair(self) -> bool:
         """Whether this is a registration pair."""
         return self.target is not None
+
+    @property
+    def is_mesh(self) -> bool:
+        """Whether this is a triangle mesh."""
+        return self.triangles is not None
 
     @property
     def diagonal_m(self) -> float:
@@ -97,6 +104,32 @@ def sphere(n: int) -> Data:
     v = rng.normal(size=(n, 3))
     v /= np.linalg.norm(v, axis=1, keepdims=True)
     return Data("sphere", (v + rng.normal(0, 1e-3, v.shape)).astype(np.float32), 0.02)
+
+
+def torus_mesh(n: int, noise_m: float = 0.0) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+    """Return a closed torus (radii 1 m, 0.3 m) of about `n` grid vertices, facing outward.
+
+    `noise_m` moves every vertex by Gaussian noise of that standard deviation.
+    """
+    nu = max(3, round(np.sqrt(3 * n)))
+    nv = max(3, n // nu)
+    u, v = np.meshgrid(
+        np.arange(nu) * 2 * np.pi / nu, np.arange(nv) * 2 * np.pi / nv, indexing="ij"
+    )
+    ring = 1.0 + 0.3 * np.cos(v)
+    p = np.stack([ring * np.cos(u), ring * np.sin(u), 0.3 * np.sin(v)], axis=-1).reshape(-1, 3)
+    p += np.random.default_rng(SEED).normal(0, noise_m, p.shape)
+    i, j = (a.ravel() for a in np.meshgrid(np.arange(nu), np.arange(nv), indexing="ij"))
+    a, b = i * nv + j, (i + 1) % nu * nv + j
+    c, d = (i + 1) % nu * nv + (j + 1) % nv, i * nv + (j + 1) % nv
+    tris = np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)])
+    return p.astype(np.float32), tris.astype(np.int64)
+
+
+def torus(n: int) -> Data:
+    """Make a torus mesh of about `n` vertices with 1 mm Gaussian noise."""
+    p, tris = torus_mesh(n, 1e-3)
+    return Data("torus", p, 0.02, triangles=tris)
 
 
 def plane(n: int) -> Data:
@@ -269,6 +302,14 @@ def bunny() -> Data:
     return Data("bunny", ply(member(fetch(BUNNY), "bunny/reconstruction/bun_zipper.ply")), 0.002)
 
 
+def bunny_mesh() -> Data:
+    """Load the Stanford bunny reconstruction as a mesh, 35947 vertices and 69451 triangles."""
+    o3d = importlib.import_module("open3d")
+    m = o3d.io.read_triangle_mesh(member(fetch(BUNNY), "bunny/reconstruction/bun_zipper.ply"))
+    p, tris = np.asarray(m.vertices, np.float32), np.asarray(m.triangles, np.int64)
+    return Data("bunny_mesh", p, 0.002, triangles=tris)
+
+
 def bunny_pair() -> Data:
     """Range scans bun045 (source) and bun000 (target) of the bunny, aligned by bun.conf."""
     tar = fetch(BUNNY)
@@ -316,9 +357,11 @@ SYNTHETIC: dict[str, Callable[[int], Data]] = {
     "plane": plane,
     "scan": scan,
     "scan_pair": scan_pair,
+    "torus": torus,
 }
 REAL: dict[str, Callable[[], Data]] = {
     "bunny": bunny,
+    "bunny_mesh": bunny_mesh,
     "bunny_pair": bunny_pair,
     "dragon": dragon,
     "lidar_pair": lidar_pair,
@@ -341,16 +384,20 @@ def load(name: str, n: int) -> Data:
             voxel_m=np.float64(d.voxel_m),
             target=np.empty((0, 3), np.float32) if d.target is None else d.target,
             t_target_source=np.empty(0) if d.t_target_source is None else d.t_target_source,
+            triangles=np.empty((0, 3), np.int64) if d.triangles is None else d.triangles,
         )
         tmp.rename(path)
     with np.load(path) as z:
         pair = len(z["target"]) > 0
+        # Caches written before meshes have no triangles.
+        mesh = "triangles" in z and len(z["triangles"]) > 0
         return Data(
             name,
             z["points"],
             float(z["voxel_m"]),
             z["target"] if pair else None,
             rigid(z["t_target_source"]) if pair else None,
+            triangles=z["triangles"] if mesh else None,
         )
 
 

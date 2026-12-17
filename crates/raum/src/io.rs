@@ -66,11 +66,26 @@
 //! Writing LAS fails for attributes it has no field for, such as normals, rather than
 //! dropping them, and for values that do not fit their field: integers out of range, or f32
 //! values that are not whole numbers.
+//!
+//! # Meshes
+//! [`read_mesh`] and [`write_mesh`] read and write a [`TriangleMesh`] as `.ply`, `.stl` or
+//! `.obj`, any case.
+//! They are separate from [`read`] and [`write()`], which keep returning and taking a
+//! [`PointCloud`] for every file, faces or not, so that the result type is known before the
+//! file is opened; [`read`] of a PLY mesh gives its vertices.
+//! - PLY: the vertices as for point clouds, plus the `vertex_indices` lists of the `face`
+//!   element; see [`ply::read_mesh`].
+//! - STL: binary and ascii; see [`stl`].
+//! - OBJ: positions, colors, normals and faces; see [`obj`].
+//!
+//! Polygons are split into triangle fans.
 
 pub mod e57;
 pub mod las;
+pub mod obj;
 pub mod pcd;
 pub mod ply;
+pub mod stl;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -78,6 +93,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
+use crate::mesh::TriangleMesh;
 
 /// Reads the point cloud at `path`, a `.ply`, `.pcd`, `.las`, `.laz` or `.e57` file.
 ///
@@ -150,7 +166,6 @@ fn write_as(
     encoding: Encoding,
     origin: Option<[f64; 3]>,
 ) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let kind = kind(path)?;
     match kind {
         Kind::E57 => return Err(format_error("raum reads E57 files but does not write them")),
@@ -160,6 +175,22 @@ fn write_as(
         Kind::Ply | Kind::Pcd if origin.is_some() => return Err(no_origin()),
         _ => {}
     }
+    replace(path, |mut w| {
+        match kind {
+            Kind::Ply => ply::write(&mut w, cloud, encoding)?,
+            Kind::Pcd => pcd::write(&mut w, cloud, encoding)?,
+            _ => w = las::write(w, cloud, origin.unwrap_or_default(), kind == Kind::Laz)?,
+        }
+        Ok(w)
+    })
+}
+
+/// Replaces the file at `path` with what `write` writes, through a temporary file.
+fn replace(
+    path: &Path,
+    write: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>>,
+) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     // Through a symlink to its target, so that the rename below keeps the link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -167,12 +198,7 @@ fn write_as(
     let tmp = target.with_file_name(format!(".{name}.{}.{id}.tmp", std::process::id()));
     // A failure halfway, such as a full disk, leaves an existing file as it was.
     let written = (|| {
-        let mut w = BufWriter::new(File::create_new(&tmp)?);
-        match kind {
-            Kind::Ply => ply::write(&mut w, cloud, encoding)?,
-            Kind::Pcd => pcd::write(&mut w, cloud, encoding)?,
-            _ => w = las::write(w, cloud, origin.unwrap_or_default(), kind == Kind::Laz)?,
-        }
+        let w = write(BufWriter::new(File::create_new(&tmp)?))?;
         let file = w
             .into_inner()
             .map_err(std::io::IntoInnerError::into_error)?;
@@ -187,6 +213,69 @@ fn write_as(
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// Reads the triangle mesh at `path`, a `.ply`, `.stl` or `.obj` file.
+///
+/// # Errors
+/// [`Error::Io`] when the file cannot be read, [`Error::Format`] when the extension is
+/// unknown or the file is malformed, as described for [`ply::read_mesh`], [`stl::read`] and
+/// [`obj::read`].
+pub fn read_mesh(path: impl AsRef<Path>) -> Result<TriangleMesh> {
+    let path = path.as_ref();
+    let ext = mesh_extension(path)?;
+    let file = File::open(path)?;
+    match ext {
+        "ply" => ply::read_mesh(file),
+        "stl" => stl::read(file),
+        _ => obj::read(file),
+    }
+}
+
+/// Writes `mesh` to `path` as binary PLY, binary STL or OBJ, chosen by the extension.
+///
+/// # Errors
+/// [`Error::Format`] when the extension is unknown or the mesh cannot be written, as
+/// described for [`ply::write_mesh`], [`stl::write`] and [`obj::write`]; [`Error::Io`] when
+/// writing fails.
+pub fn write_mesh(path: impl AsRef<Path>, mesh: &TriangleMesh) -> Result<()> {
+    write_mesh_as(path.as_ref(), mesh, Encoding::Binary)
+}
+
+/// Writes `mesh` to `path` as ascii PLY, ascii STL or OBJ, chosen by the extension.
+///
+/// # Errors
+/// As [`write_mesh`].
+pub fn write_mesh_ascii(path: impl AsRef<Path>, mesh: &TriangleMesh) -> Result<()> {
+    write_mesh_as(path.as_ref(), mesh, Encoding::Ascii)
+}
+
+fn write_mesh_as(path: &Path, mesh: &TriangleMesh, encoding: Encoding) -> Result<()> {
+    let ext = mesh_extension(path)?;
+    replace(path, |mut w| {
+        match ext {
+            "ply" => ply::write_mesh(&mut w, mesh, encoding)?,
+            "stl" => stl::write(&mut w, mesh, encoding)?,
+            _ => obj::write(&mut w, mesh)?,
+        }
+        Ok(w)
+    })
+}
+
+fn mesh_extension(path: &Path) -> Result<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    ["ply", "stl", "obj"]
+        .into_iter()
+        .find(|&e| ext.as_deref() == Some(e))
+        .ok_or_else(|| {
+            Error::Format(format!(
+                "{} has no .ply, .stl or .obj extension",
+                path.display()
+            ))
+        })
 }
 
 fn no_origin() -> Error {
@@ -1011,7 +1100,7 @@ pub(crate) mod tests {
 
     /// Flips random bytes, truncates and appends to `valid` many times; reading must return
     /// without panicking.
-    pub(crate) fn fuzz(valid: &[u8], read: fn(&[u8]) -> Result<PointCloud>) {
+    pub(crate) fn fuzz<T>(valid: &[u8], read: fn(&[u8]) -> Result<T>) {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move || {
             state ^= state << 13;
@@ -1068,6 +1157,46 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("invalid file: x")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn meshes_dispatch_on_extension() {
+        let dir = std::env::temp_dir().join(format!("raum-mesh-io-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m = crate::mesh::tests::cube(1.0);
+        m.compute_vertex_normals();
+        for name in ["a.ply", "b.OBJ", "c.Stl"] {
+            let path = dir.join(name);
+            for ascii in [false, true] {
+                if ascii {
+                    write_mesh_ascii(&path, &m).unwrap();
+                } else {
+                    write_mesh(&path, &m).unwrap();
+                }
+                let back = read_mesh(&path).unwrap();
+                if name == "c.Stl" {
+                    let joined = back.remove_duplicated_vertices();
+                    assert_eq!(joined.vertices().len(), 8);
+                    assert_eq!(joined.volume().unwrap(), [1.0]);
+                } else {
+                    assert_eq!(back, m, "{name}");
+                }
+            }
+        }
+        assert!(matches!(
+            read_mesh(dir.join("d.pcd")),
+            Err(Error::Format(_))
+        ));
+        assert!(matches!(
+            write_mesh(dir.join("e"), &m),
+            Err(Error::Format(_))
+        ));
+        assert!(matches!(read(dir.join("b.OBJ")), Err(Error::Format(_))));
+        assert!(matches!(
+            read_mesh(dir.join("missing.obj")),
+            Err(Error::Io(std::io::ErrorKind::NotFound, _))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

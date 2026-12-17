@@ -808,3 +808,239 @@ def _region_raum(d: Data, _threads: int) -> Timed:
             cloud, angle_deg=REGION_ANGLE_DEG, min_size=REGION_MIN_SIZE
         )
     )
+
+
+# Triangle meshes, on the mesh datasets (torus, bunny_mesh) only.
+
+
+def mesh_of(d: Data) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+    """Return the vertices and triangles of a mesh dataset."""
+    if d.triangles is None:
+        msg = f"{d.name} is not a mesh"
+        raise ValueError(msg)
+    return d.points, d.triangles
+
+
+def o3d_mesh(p: NDArray[np.float32], tris: NDArray[np.int64]) -> Any:  # noqa: ANN401 -- untyped
+    """Make a legacy Open3D mesh."""
+    o3d = need("open3d")
+    v, t = o3d.utility.Vector3dVector(p.astype(np.float64)), o3d.utility.Vector3iVector(tris)
+    return o3d.geometry.TriangleMesh(v, t)
+
+
+def trimesh_mesh(p: NDArray[np.float32], tris: NDArray[np.int64]) -> Any:  # noqa: ANN401 -- untyped
+    """Make a trimesh mesh as given, without its default merging and cleanup."""
+    return need("trimesh").Trimesh(p.astype(np.float64), tris, process=False)
+
+
+def mesh_io_tasks(ext: str) -> None:
+    """Register reading a mesh of positions and triangles as `ext`.
+
+    Every library reads the same binary file (OBJ is text), written by raum.
+    """
+    read = task(f"mesh_{ext}_read", mesh=True)
+
+    def source(d: Data) -> Path:
+        raum = raum_module()
+        path = scratch() / f"source.{ext}"
+        raum.io.write_mesh(path, raum.TriangleMesh(*mesh_of(d)))
+        return path
+
+    @read.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        path, raum = source(d), raum_module()
+        return Timed(lambda: raum.io.read_mesh(path))
+
+    @read.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        path, o3d = source(d), need("open3d")
+        return Timed(lambda: o3d.io.read_triangle_mesh(path))
+
+    @read.impl("trimesh")
+    def _(d: Data, _threads: int) -> Timed:
+        path, trimesh = source(d), need("trimesh")
+        return Timed(lambda: trimesh.load_mesh(path, process=False))
+
+
+def mesh_write_tasks(ext: str) -> None:
+    """Register writing a mesh of positions and triangles as binary `ext` (OBJ is text)."""
+    write = task(f"mesh_{ext}_write", mesh=True)
+
+    def out() -> Path:
+        return scratch() / f"mesh.{ext}"
+
+    def written(_result: object, _d: Data) -> dict[str, float]:
+        return {"file_mb": out().stat().st_size / 2**20}
+
+    write.metrics = written
+
+    @write.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        mesh, path = raum.TriangleMesh(*mesh_of(d)), out()
+        return Timed(lambda: raum.io.write_mesh(path, mesh))
+
+    @write.impl("open3d")
+    def _(d: Data, _threads: int) -> Timed:
+        o3d, mesh, path = need("open3d"), o3d_mesh(*mesh_of(d)), out()
+        if ext == "stl":
+            mesh.compute_triangle_normals()  # Open3D writes STL only with them
+        return Timed(lambda: o3d.io.write_triangle_mesh(path, mesh))
+
+    @write.impl("trimesh")
+    def _(d: Data, _threads: int) -> Timed:
+        mesh, path = trimesh_mesh(*mesh_of(d)), out()
+        return Timed(lambda: mesh.export(path))
+
+
+for mesh_ext in ("ply", "stl", "obj"):
+    mesh_io_tasks(mesh_ext)
+    mesh_write_tasks(mesh_ext)
+
+
+def normals_error(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's mesh
+    """Return the largest angle between the vertex normals and float64 area-weighted ones."""
+    p, tris = mesh_of(d)
+    corners = p.astype(np.float64)[tris]
+    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    ref = np.zeros((len(p), 3))
+    for k in range(3):
+        np.add.at(ref, tris[:, k], cross)
+    ref /= np.linalg.norm(ref, axis=1, keepdims=True)
+    got = np.asarray(result.vertex_normals, np.float64)
+    # Through atan2, as arccos of a dot product near 1 loses half the digits.
+    sin = np.linalg.norm(np.cross(got, ref), axis=1)
+    angle = np.arctan2(sin, np.sum(got * ref, axis=1))
+    return {"max_error_deg": float(np.degrees(angle).max())}
+
+
+mesh_normals = task("mesh_vertex_normals", mesh=True, metrics=normals_error)
+
+
+@mesh_normals.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = raum_module().TriangleMesh(*mesh_of(d))
+    return Timed(lambda: (mesh.compute_vertex_normals(), mesh)[1])
+
+
+@mesh_normals.impl("open3d")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = o3d_mesh(*mesh_of(d))
+    return Timed(mesh.compute_vertex_normals)
+
+
+@mesh_normals.impl("trimesh")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = trimesh_mesh(*mesh_of(d))
+    # A cached property: the reset drops the cache so that every run computes it.
+    return Timed(lambda: (mesh.vertex_normals, mesh)[1], mesh._cache.clear)  # noqa: SLF001
+
+
+def area_error(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- a number or array
+    """Return the relative error of the surface area against float64 numpy."""
+    p, tris = mesh_of(d)
+    corners = p.astype(np.float64)[tris]
+    ref = (
+        0.5
+        * np.linalg.norm(
+            np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1
+        ).sum()
+    )
+    return {"area_rel_error": abs(float(np.asarray(result).ravel()[0]) - ref) / ref}
+
+
+mesh_area = task("mesh_surface_area", mesh=True, metrics=area_error)
+
+
+@mesh_area.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = raum_module().TriangleMesh(*mesh_of(d))
+    return Timed(mesh.surface_area)
+
+
+@mesh_area.impl("open3d")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = o3d_mesh(*mesh_of(d))
+    return Timed(mesh.get_surface_area)
+
+
+@mesh_area.impl("trimesh")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = trimesh_mesh(*mesh_of(d))
+    return Timed(lambda: mesh.area, mesh._cache.clear)  # noqa: SLF001
+
+
+def watertight(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- a bool or list
+    """Report whether the library found the mesh watertight."""
+    return {"watertight": float(bool(np.asarray(result).ravel()[0]))}
+
+
+mesh_watertight = task("mesh_watertight", mesh=True, metrics=watertight)
+
+
+@mesh_watertight.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = raum_module().TriangleMesh(*mesh_of(d))
+    return Timed(mesh.is_watertight)
+
+
+@mesh_watertight.impl("open3d")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = o3d_mesh(*mesh_of(d))
+    return Timed(mesh.is_watertight)
+
+
+@mesh_watertight.impl("trimesh")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = trimesh_mesh(*mesh_of(d))
+    return Timed(lambda: mesh.is_watertight and mesh.is_winding_consistent, mesh._cache.clear)  # noqa: SLF001
+
+
+def soup(d: Data) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+    """Return the mesh as a triangle soup, three vertices per triangle as STL stores it."""
+    p, tris = mesh_of(d)
+    return p[tris].reshape(-1, 3), np.arange(3 * len(tris)).reshape(-1, 3)
+
+
+def vertices_out(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's mesh
+    """Count the vertices left, to show that every library merged the same."""
+    return {"vertices_out": float(len(result.vertices))}
+
+
+mesh_dedup = task("mesh_remove_duplicated_vertices", mesh=True, metrics=vertices_out)
+
+
+@mesh_dedup.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    mesh = raum_module().TriangleMesh(*soup(d))
+    return Timed(mesh.remove_duplicated_vertices)
+
+
+@mesh_dedup.impl("open3d")
+def _(d: Data, _threads: int) -> Timed:
+    # In place, so every run gets a fresh copy from the reset.
+    source = o3d_mesh(*soup(d))
+    mesh: list[Any] = [None]
+
+    def reset() -> None:
+        mesh[0] = type(source)(source)
+
+    def run() -> object:
+        return mesh[0].remove_duplicated_vertices()
+
+    return Timed(run, reset)
+
+
+@mesh_dedup.impl("trimesh")
+def _(d: Data, _threads: int) -> Timed:
+    p, tris = soup(d)
+    mesh: list[Any] = [None]
+
+    def reset() -> None:
+        mesh[0] = trimesh_mesh(p, tris)
+
+    def run() -> object:
+        mesh[0].merge_vertices(merge_tex=True, merge_norm=True)
+        return mesh[0]
+
+    return Timed(run, reset)

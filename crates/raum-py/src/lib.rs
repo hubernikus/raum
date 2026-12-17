@@ -6,6 +6,7 @@
 
 mod array;
 mod features;
+mod mesh;
 mod region;
 mod registration;
 
@@ -725,6 +726,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     registration::register(m)?;
     features::register(m)?;
     region::register(m)?;
+    mesh::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)
 }

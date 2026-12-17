@@ -1,4 +1,9 @@
-"""Reading and writing point clouds, chosen by the file extension.
+"""Reading and writing point clouds and triangle meshes, chosen by the file extension.
+
+Triangle meshes are read and written by `read_mesh` and `write_mesh` as PLY, STL or OBJ, so
+that `read` always returns a `PointCloud` (the vertices, for a PLY mesh). STL keeps three
+vertices per triangle, as stored; `TriangleMesh.remove_duplicated_vertices` joins them.
+OBJ materials and texture coordinates are not read.
 
 PLY and PCD are read and written, LAS and LAZ too, E57 only read. LAS and E57 hold float64
 coordinates, often georeferenced, that float32 cannot hold to 0.1 mm: `read` then raises
@@ -9,6 +14,6 @@ cloud per scan, each with its pose applied. LAS GPS times are split into the int
 The Rust docs of `raum::io` list every attribute mapping.
 """
 
-from raum._raum import read, write
+from raum._raum import read, read_mesh, write, write_mesh
 
-__all__ = ["read", "write"]
+__all__ = ["read", "read_mesh", "write", "write_mesh"]

@@ -65,8 +65,8 @@ pub enum Device {
 /// Contiguous row-major data with a shape whose first dimension is the number of points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Buffer<T> {
-    data: Vec<T>,
-    shape: Vec<usize>,
+    pub(crate) data: Vec<T>,
+    pub(crate) shape: Vec<usize>,
 }
 
 impl<T> Buffer<T> {
@@ -157,9 +157,9 @@ impl Attribute {
 /// A single cloud is a batch of one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointCloud {
-    positions: Buffer<f32>,
-    offsets: Vec<usize>,
-    attributes: BTreeMap<String, Attribute>,
+    pub(crate) positions: Buffer<f32>,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) attributes: BTreeMap<String, Attribute>,
 }
 
 impl PointCloud {
@@ -308,34 +308,7 @@ impl PointCloud {
     /// [`Error::Dtype`] when a built-in attribute has the wrong element type.
     pub fn set_attribute(&mut self, name: impl Into<String>, value: Attribute) -> Result<()> {
         let name = name.into();
-        let shape = value.shape();
-        if shape[0] != self.len() {
-            return Err(Error::Shape(format!(
-                "attribute {name:?} has {} rows for {} points",
-                shape[0],
-                self.len()
-            )));
-        }
-        let builtin: Option<(&str, &[usize])> = match name.as_str() {
-            Self::NORMALS | Self::COLORS => Some(("f32", &[3])),
-            Self::COVARIANCES => Some(("f32", &[3, 3])),
-            Self::LABELS => Some(("i32", &[])),
-            _ => None,
-        };
-        if let Some((dtype, row)) = builtin {
-            if value.dtype() != dtype {
-                return Err(Error::Dtype(format!(
-                    "attribute {name:?} must be {dtype}, not {}",
-                    value.dtype()
-                )));
-            }
-            if &shape[1..] != row {
-                return Err(Error::Shape(format!(
-                    "attribute {name:?} must have rows of shape {row:?}, not {:?}",
-                    &shape[1..]
-                )));
-            }
-        }
+        check_attribute(&name, &value, self.len(), "points")?;
         self.attributes.insert(name, value);
         Ok(())
     }
@@ -347,17 +320,60 @@ impl PointCloud {
         for p in self.positions.data.as_chunks_mut::<3>().0 {
             *p = (r * Vector3::from(*p) + t).into();
         }
-        if let Some(Attribute::F32(normals)) = self.attributes.get_mut(Self::NORMALS) {
-            for n in normals.data.as_chunks_mut::<3>().0 {
-                *n = (r * Vector3::from(*n)).into();
-            }
+        rotate_attributes(&mut self.attributes, &r);
+    }
+}
+
+/// Checks `value` as the attribute `name` of `rows` `what` (points, faces): one row each, and
+/// the element type and row shape of the built-in names such as [`PointCloud::NORMALS`].
+pub(crate) fn check_attribute(
+    name: &str,
+    value: &Attribute,
+    rows: usize,
+    what: &str,
+) -> Result<()> {
+    let shape = value.shape();
+    if shape[0] != rows {
+        return Err(Error::Shape(format!(
+            "attribute {name:?} has {} rows for {rows} {what}",
+            shape[0]
+        )));
+    }
+    let builtin: Option<(&str, &[usize])> = match name {
+        PointCloud::NORMALS | PointCloud::COLORS => Some(("f32", &[3])),
+        PointCloud::COVARIANCES => Some(("f32", &[3, 3])),
+        PointCloud::LABELS => Some(("i32", &[])),
+        _ => None,
+    };
+    if let Some((dtype, row)) = builtin {
+        if value.dtype() != dtype {
+            return Err(Error::Dtype(format!(
+                "attribute {name:?} must be {dtype}, not {}",
+                value.dtype()
+            )));
         }
-        if let Some(Attribute::F32(covs)) = self.attributes.get_mut(Self::COVARIANCES) {
-            for c in covs.data.as_chunks_mut::<9>().0 {
-                let rotated = r * Matrix3::from_row_slice(c) * r.transpose();
-                // Column-major storage of the transpose is the row-major layout.
-                c.copy_from_slice(rotated.transpose().as_slice());
-            }
+        if &shape[1..] != row {
+            return Err(Error::Shape(format!(
+                "attribute {name:?} must have rows of shape {row:?}, not {:?}",
+                &shape[1..]
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rotates the [`PointCloud::NORMALS`] and [`PointCloud::COVARIANCES`] in `attributes` by `r`.
+pub(crate) fn rotate_attributes(attributes: &mut BTreeMap<String, Attribute>, r: &Matrix3<f32>) {
+    if let Some(Attribute::F32(normals)) = attributes.get_mut(PointCloud::NORMALS) {
+        for n in normals.data.as_chunks_mut::<3>().0 {
+            *n = (r * Vector3::from(*n)).into();
+        }
+    }
+    if let Some(Attribute::F32(covs)) = attributes.get_mut(PointCloud::COVARIANCES) {
+        for c in covs.data.as_chunks_mut::<9>().0 {
+            let rotated = r * Matrix3::from_row_slice(c) * r.transpose();
+            // Column-major storage of the transpose is the row-major layout.
+            c.copy_from_slice(rotated.transpose().as_slice());
         }
     }
 }
@@ -478,23 +494,30 @@ impl PointCloud {
         Ok(Self {
             positions: gather(&self.positions, indices),
             offsets,
-            attributes: self
-                .attributes
-                .iter()
-                .map(|(name, attr)| {
-                    let attr = match attr {
-                        Attribute::F32(b) => Attribute::F32(gather(b, indices)),
-                        Attribute::I32(b) => Attribute::I32(gather(b, indices)),
-                    };
-                    (name.clone(), attr)
-                })
-                .collect(),
+            attributes: gather_attributes(&self.attributes, indices),
         })
     }
 }
 
+/// The rows `indices`, which must be in range, of every attribute.
+pub(crate) fn gather_attributes(
+    attributes: &BTreeMap<String, Attribute>,
+    indices: &[u32],
+) -> BTreeMap<String, Attribute> {
+    attributes
+        .iter()
+        .map(|(name, attr)| {
+            let attr = match attr {
+                Attribute::F32(b) => Attribute::F32(gather(b, indices)),
+                Attribute::I32(b) => Attribute::I32(gather(b, indices)),
+            };
+            (name.clone(), attr)
+        })
+        .collect()
+}
+
 /// The rows `indices` of `b`, which must be in range.
-fn gather<T: Copy>(b: &Buffer<T>, indices: &[u32]) -> Buffer<T> {
+pub(crate) fn gather<T: Copy>(b: &Buffer<T>, indices: &[u32]) -> Buffer<T> {
     let width: usize = b.shape[1..].iter().product();
     let mut data = Vec::with_capacity(indices.len() * width);
     for &i in indices {

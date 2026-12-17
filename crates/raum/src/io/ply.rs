@@ -4,10 +4,12 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use super::{
-    Builtin, Bytes, Columns, Encoding, Field, Scalar, Slot, Values, check_fits, columns, end_row,
-    format_error, next_row, parse_token, plan, rows, split_header, tokens, write_body,
+    Builtin, Bytes, Columns, Encoding, Field, Scalar, Slot, UserColumn, Values, check_fits,
+    columns, end_row, format_error, next_row, parse_token, plan, rows, split_header, tokens,
+    write_body,
 };
 use crate::core::{PointCloud, Result};
+use crate::mesh::TriangleMesh;
 
 /// Reads a PLY file.
 ///
@@ -17,11 +19,44 @@ use crate::core::{PointCloud, Result};
 /// ascii row holds more or fewer values than its element, or the data holds invalid values;
 /// [`crate::Error::Io`] when reading fails. Data after the last element is ignored.
 pub fn read(r: impl Read) -> Result<PointCloud> {
+    Ok(read_parts(r, false)?.0)
+}
+
+/// Reads a PLY mesh: the vertices as [`read`] does, and the `vertex_indices` (or
+/// `vertex_index`) lists of the `face` element, polygons split into triangle fans
+/// `(v0, v1, v2), (v0, v2, v3), ...`. A file without a face element gives a mesh without
+/// triangles; other face properties, such as face colors, are skipped.
+///
+/// # Errors
+/// As [`read`], and [`crate::Error::Format`] when a face has fewer than 3 vertices, its
+/// indices are not integers or index a vertex that does not exist, or the face element has
+/// no `vertex_indices` list.
+pub fn read_mesh(r: impl Read) -> Result<TriangleMesh> {
+    let (cloud, triangles) = read_parts(r, true)?;
+    mesh(cloud, triangles)
+}
+
+/// The vertices, and with `faces` the fan-triangulated face lists.
+fn read_parts(r: impl Read, faces: bool) -> Result<(PointCloud, Vec<u32>)> {
     let (lines, body) = split_header(r, |l| l == "end_header")?;
     let (big, elements) = parse_header(&lines)?;
     if elements.iter().filter(|e| e.name == "vertex").count() != 1 {
         return Err(format_error("a PLY point cloud needs one vertex element"));
     }
+    let face_lists = |e: &Element| {
+        let lists = e
+            .props
+            .iter()
+            .filter(|p| matches!(p, Prop::List(l) if l.indices));
+        e.name != "face" || lists.count() == 1
+    };
+    if faces && !elements.iter().all(face_lists) {
+        return Err(format_error(
+            "the face element needs one vertex_indices list",
+        ));
+    }
+    let mut triangles = Vec::new();
+    let mut polygon = Vec::new();
     let mut cloud = Columns::default();
     let mut bytes = Bytes {
         data: &body,
@@ -31,36 +66,7 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
     let mut lines = rows(&body);
     for el in &elements {
         let is_vertex = el.name == "vertex";
-        let fields: Vec<_> = el
-            .props
-            .iter()
-            .filter_map(|p| match p {
-                Prop::Value(f) => Some(f.clone()),
-                Prop::List { .. } => None,
-            })
-            .collect();
-        let (slots, user) = if is_vertex {
-            plan(&fields, builtin)?
-        } else {
-            let skip = fields.iter().map(|f| Slot {
-                ty: f.ty,
-                dest: super::Dest::Skip,
-            });
-            (skip.collect(), Vec::new())
-        };
-        // plan gives one slot per scalar property, in order.
-        let mut next = slots.iter().copied();
-        let items: Vec<_> = el
-            .props
-            .iter()
-            .filter_map(|p| match p {
-                Prop::Value(_) => next.next().map(Item::Value),
-                Prop::List { count, item } => Some(Item::List {
-                    count: *count,
-                    item: *item,
-                }),
-            })
-            .collect();
+        let (slots, user, items) = plan_element(el)?;
         if items.is_empty() {
             continue;
         }
@@ -69,7 +75,7 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
             Some(_) => {
                 let size = |i: &Item| match i {
                     Item::Value(s) => s.ty.size(),
-                    Item::List { count, .. } => count.size(),
+                    Item::List(l) => l.count.size(),
                 };
                 (items.iter().map(size).sum(), bytes.remaining())
             }
@@ -92,15 +98,26 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
                 match (it, big) {
                     (Item::Value(s), Some(_)) => cols.set(i, *s, bytes.value(s.ty)?),
                     (Item::Value(s), None) => cols.set(i, *s, parse_token(&mut text, s.ty)?),
-                    (Item::List { count, item }, Some(_)) => {
-                        let n = count.to_count(bytes.value(*count)?);
-                        let len = n.and_then(|n| n.checked_mul(item.size()));
-                        bytes.skip(len.ok_or_else(|| format_error("invalid list length"))?)?;
-                    }
-                    (Item::List { count, item }, None) => {
-                        let n = count.to_count(parse_token(&mut text, *count)?);
-                        for _ in 0..n.ok_or_else(|| format_error("invalid list length"))? {
-                            parse_token(&mut text, *item)?;
+                    (Item::List(l), _) => {
+                        let mut next = |ty| match big {
+                            Some(_) => bytes.value(ty),
+                            None => parse_token(&mut text, ty),
+                        };
+                        let n = l.count.to_count(next(l.count)?);
+                        let n = n.ok_or_else(|| format_error("invalid list length"))?;
+                        if faces && l.indices {
+                            polygon.clear();
+                            for _ in 0..n {
+                                polygon.push(index(l.item, next(l.item)?)?);
+                            }
+                            fan(&polygon, &mut triangles)?;
+                        } else if big.is_some() {
+                            let len = n.checked_mul(l.item.size());
+                            bytes.skip(len.ok_or_else(|| format_error("invalid list length"))?)?;
+                        } else {
+                            for _ in 0..n {
+                                next(l.item)?;
+                            }
                         }
                     }
                 }
@@ -111,7 +128,75 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
     // Data after the last element is ignored: the PLY description does not address trailing
     // data, PCL ignores it (ply_parser.cpp warns about extra ascii data and goes on) and some
     // exporters append a newline.
-    cloud.into_cloud()
+    Ok((cloud.into_cloud()?, triangles))
+}
+
+/// The slots of the scalar properties of `el`, its user columns and all its properties as
+/// items; only the vertex element has destinations.
+fn plan_element(el: &Element) -> Result<(Vec<Slot>, Vec<UserColumn>, Vec<Item>)> {
+    let is_vertex = el.name == "vertex";
+    let fields: Vec<_> = el
+        .props
+        .iter()
+        .filter_map(|p| match p {
+            Prop::Value(f) => Some(f.clone()),
+            Prop::List(_) => None,
+        })
+        .collect();
+    let (slots, user) = if is_vertex {
+        plan(&fields, builtin)?
+    } else {
+        let skip = fields.iter().map(|f| Slot {
+            ty: f.ty,
+            dest: super::Dest::Skip,
+        });
+        (skip.collect(), Vec::new())
+    };
+    // plan gives one slot per scalar property, in order.
+    let mut next = slots.iter().copied();
+    let items: Vec<_> = el
+        .props
+        .iter()
+        .filter_map(|p| match p {
+            Prop::Value(_) => next.next().map(Item::Value),
+            Prop::List(l) => Some(Item::List(*l)),
+        })
+        .collect();
+    Ok((slots, user, items))
+}
+
+fn index(ty: Scalar, raw: u64) -> Result<u32> {
+    if ty.is_float() {
+        return Err(format_error("vertex indices must have an integer type"));
+    }
+    u32::try_from(ty.to_i64(raw))
+        .map_err(|_| format_error(format!("vertex index {} is invalid", ty.to_i64(raw))))
+}
+
+/// Appends the triangle fan of `polygon`.
+fn fan(polygon: &[u32], triangles: &mut Vec<u32>) -> Result<()> {
+    if polygon.len() < 3 {
+        return Err(format_error(format!(
+            "a face has {} vertices, fewer than 3",
+            polygon.len()
+        )));
+    }
+    for w in polygon[1..].windows(2) {
+        triangles.extend([polygon[0], w[0], w[1]]);
+    }
+    Ok(())
+}
+
+/// The mesh of a file's vertices and triangles, shared by the mesh readers; an index past the
+/// vertices is a format error.
+pub(super) fn mesh(vertices: PointCloud, triangles: Vec<u32>) -> Result<TriangleMesh> {
+    if let Some(&i) = triangles.iter().find(|&&i| i as usize >= vertices.len()) {
+        return Err(format_error(format!(
+            "a face uses vertex {i} of {}",
+            vertices.len()
+        )));
+    }
+    TriangleMesh::new(vertices, triangles)
 }
 
 /// Writes `cloud` as PLY, binary little endian or ascii.
@@ -120,7 +205,31 @@ pub fn read(r: impl Read) -> Result<PointCloud> {
 /// [`crate::Error::Format`] for a batch of more than one cloud, or a user attribute whose
 /// name is empty, contains whitespace, is one of the built-in property names or clashes with
 /// another property; [`crate::Error::Io`] when writing fails.
-pub fn write(mut w: impl Write, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
+pub fn write(w: impl Write, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
+    write_parts(w, cloud, None, encoding)
+}
+
+/// Writes `mesh` as PLY: its vertices as [`write()`] does, and its triangles as a `face`
+/// element with a `vertex_indices` list of `uint`, as `Open3D` writes it. Face attributes
+/// are not written.
+///
+/// # Errors
+/// As [`write()`].
+pub fn write_mesh(w: impl Write, mesh: &TriangleMesh, encoding: Encoding) -> Result<()> {
+    write_parts(
+        w,
+        mesh.vertices(),
+        Some(mesh.triangles().as_slice()?),
+        encoding,
+    )
+}
+
+fn write_parts(
+    mut w: impl Write,
+    cloud: &PointCloud,
+    triangles: Option<&[u32]>,
+    encoding: Encoding,
+) -> Result<()> {
     let reserved = ["x", "y", "z", "nx", "ny", "nz", "red", "green", "blue"];
     let cols = columns(
         cloud,
@@ -156,9 +265,34 @@ pub fn write(mut w: impl Write, cloud: &PointCloud, encoding: Encoding) -> Resul
             }
         }
     }
+    if let Some(triangles) = triangles {
+        let faces = triangles.len() / 3;
+        header.push_str("element face ");
+        header.push_str(&faces.to_string());
+        header.push_str("\nproperty list uchar uint vertex_indices\n");
+    }
     header.push_str("end_header\n");
     w.write_all(header.as_bytes())?;
     write_body(&mut w, &cols, cloud.len(), encoding)?;
+    let mut out = Vec::new();
+    for t in triangles.unwrap_or_default().as_chunks::<3>().0 {
+        match encoding {
+            Encoding::Binary => {
+                out.push(3);
+                for i in t {
+                    out.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+            Encoding::Ascii => {
+                out.extend_from_slice(format!("3 {} {} {}\n", t[0], t[1], t[2]).as_bytes());
+            }
+        }
+        if out.len() >= 1 << 16 {
+            w.write_all(&out)?;
+            out.clear();
+        }
+    }
+    w.write_all(&out)?;
     w.flush()?;
     Ok(())
 }
@@ -166,13 +300,21 @@ pub fn write(mut w: impl Write, cloud: &PointCloud, encoding: Encoding) -> Resul
 #[derive(Debug)]
 enum Prop {
     Value(Field),
-    List { count: Scalar, item: Scalar },
+    List(List),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct List {
+    count: Scalar,
+    item: Scalar,
+    /// Whether these are the vertex indices of a face.
+    indices: bool,
 }
 
 #[derive(Debug)]
 enum Item {
     Value(Slot),
-    List { count: Scalar, item: Scalar },
+    List(List),
 }
 
 #[derive(Debug)]
@@ -242,14 +384,20 @@ fn parse_header(lines: &[String]) -> Result<(Option<bool>, Vec<Element>)> {
                     .map_err(|_| format_error(format!("invalid element count {count:?}")))?,
                 props: Vec::new(),
             }),
-            ["property", "list", count, item, _] => {
+            ["property", "list", count, item, name] => {
                 let count = scalar(count)?;
                 if count.is_float() {
                     return Err(format_error("a list length must be an integer type"));
                 }
                 let item = scalar(item)?;
                 let el = elements.last_mut().ok_or_else(no_element)?;
-                el.props.push(Prop::List { count, item });
+                let indices =
+                    el.name == "face" && matches!(*name, "vertex_indices" | "vertex_index");
+                el.props.push(Prop::List(List {
+                    count,
+                    item,
+                    indices,
+                }));
             }
             ["property", ty, name] => {
                 let field = Field {
@@ -614,5 +762,93 @@ mod tests {
         fuzz(&write_vec(&pc, Encoding::Binary), |d| read(d));
         fuzz(&write_vec(&pc, Encoding::Ascii), |d| read(d));
         fuzz(&big_endian_file(), |d| read(d));
+    }
+
+    fn mesh_vec(m: &TriangleMesh, encoding: Encoding) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_mesh(&mut out, m, encoding).unwrap();
+        out
+    }
+
+    #[test]
+    fn meshes_round_trip_with_face_lists() {
+        let mut m = crate::mesh::tests::cube(2.0);
+        m.compute_vertex_normals();
+        for encoding in [Encoding::Binary, Encoding::Ascii] {
+            let out = mesh_vec(&m, encoding);
+            assert_eq!(read_mesh(&out[..]).unwrap(), m, "{encoding:?}");
+            // read keeps giving the vertices.
+            assert_eq!(&read(&out[..]).unwrap(), m.vertices());
+        }
+        let text = String::from_utf8(mesh_vec(&m, Encoding::Ascii)).unwrap();
+        assert!(
+            text.contains("element face 12\nproperty list uchar uint vertex_indices\nend_header\n")
+        );
+        assert!(text.ends_with("\n3 3 7 5\n"));
+        let empty = TriangleMesh::new(PointCloud::new(vec![]).unwrap(), vec![]).unwrap();
+        assert_eq!(
+            read_mesh(&mesh_vec(&empty, Encoding::Binary)[..]).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn reads_polygons_as_fans_and_skips_other_face_properties() {
+        let file = "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\n\
+            property float z\nelement face 2\nproperty float quality\n\
+            property list char short vertex_index\nproperty list uchar float uv\n\
+            element edge 1\nproperty int a\nend_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n0 0 1\n\
+            0.5 4 0 1 2 3 2 0.1 0.2\n1.5 3 4 1 0 0\n7\n";
+        let m = read_mesh(file.as_bytes()).unwrap();
+        assert_eq!(
+            m.triangles().as_slice().unwrap(),
+            &[0, 1, 2, 0, 2, 3, 4, 1, 0]
+        );
+        assert_eq!(m.face_attributes().count(), 0);
+        let m = read_mesh(&big_endian_file()[..]).unwrap();
+        assert_eq!(m.triangles().as_slice().unwrap(), &[0, 1, 0]);
+        // A PLY point cloud is a mesh without triangles.
+        let cloud = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\n\
+            property float y\nproperty float z\nend_header\n1 2 3\n";
+        assert_eq!(read_mesh(cloud.as_bytes()).unwrap().num_faces(), 0);
+    }
+
+    #[test]
+    fn rejects_malformed_faces() {
+        let good = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n\
+            property float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n\
+            0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+        assert!(read_mesh(good.as_bytes()).is_ok());
+        let bad = [
+            ("two corners", good.replace("3 0 1 2", "2 0 1")),
+            ("past the vertices", good.replace("3 0 1 2", "3 0 1 3")),
+            ("negative", good.replace("3 0 1 2", "3 0 -1 2")),
+            ("short", good.replace("3 0 1 2", "3 0 1")),
+            ("float type", good.replace("uchar int", "uchar float")),
+            ("no indices", good.replace("vertex_indices", "corners")),
+        ];
+        for (what, file) in &bad {
+            assert!(
+                matches!(read_mesh(file.as_bytes()), Err(Error::Format(_))),
+                "{what}"
+            );
+        }
+        // Reading the vertices does not look at the faces, as before meshes.
+        assert!(read(bad[1].1.as_bytes()).is_ok());
+        assert!(read(bad[5].1.as_bytes()).is_ok());
+        let mut big = mesh_vec(&crate::mesh::tests::cube(1.0), Encoding::Binary);
+        let at = big.len() - 4;
+        big[at..].copy_from_slice(&9_u32.to_le_bytes());
+        assert!(matches!(read_mesh(&big[..]), Err(Error::Format(_))));
+        let batch = PointCloud::batched(vec![0.0; 6], vec![0, 1, 2]).unwrap();
+        let batch = TriangleMesh::batched(batch, vec![], vec![0, 0, 0]).unwrap();
+        assert!(write_mesh(Vec::new(), &batch, Encoding::Binary).is_err());
+    }
+
+    #[test]
+    fn meshes_survive_random_corruption() {
+        let m = crate::mesh::tests::cube(1.0);
+        fuzz(&mesh_vec(&m, Encoding::Binary), |d| read_mesh(d));
+        fuzz(&mesh_vec(&m, Encoding::Ascii), |d| read_mesh(d));
     }
 }

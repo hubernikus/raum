@@ -10,7 +10,8 @@ Early development: usable, but the API may still change before 1.0.
 These modules exist; everything else is planned.
 
 - `core`: columnar point clouds, batches, rigid transforms.
-- `io`: PLY, PCD, LAS and LAZ reading and writing; E57 reading.
+- `mesh`: columnar triangle meshes with vertex and face attributes, normals, area, volume, closedness checks and cleanup.
+- `io`: PLY, PCD, LAS and LAZ reading and writing; E57 reading; meshes as PLY, STL and OBJ.
 - `spatial`: kd-tree search.
 - `features`: normals, curvature, covariances, normal orientation.
 - `filter`: voxel downsampling, outlier removal, cropping.
@@ -41,6 +42,11 @@ from raum.registration import icp, preprocess_points
 src, tgt = preprocess_points(pts, 0.05), preprocess_points(pts + 0.01, 0.05)
 result = icp(src, tgt, max_correspondence_distance=0.1, method="gicp")
 tf = result.transformation  # float64 [4, 4], maps the source onto the target
+
+mesh = raum.io.read_mesh("part.stl")  # .ply, .stl, .obj; STL keeps 3 vertices per triangle
+mesh = mesh.remove_duplicated_vertices()
+mesh.compute_vertex_normals()
+area, volume = mesh.surface_area(), mesh.volume()  # float64 [B], volume needs is_watertight()
 ```
 
 Feature methods change the cloud in place, as in Open3D, and hold it exclusively while they run without the GIL.

@@ -21,6 +21,15 @@ could be written by another thread while raum reads it.
 """
 
 from raum import features, filter, io, registration, segment  # noqa: A004  # the module name matches the docs, as raum.io
-from raum._raum import KdTree, PointCloud
+from raum._raum import KdTree, PointCloud, TriangleMesh
 
-__all__ = ["KdTree", "PointCloud", "features", "filter", "io", "registration", "segment"]
+__all__ = [
+    "KdTree",
+    "PointCloud",
+    "TriangleMesh",
+    "features",
+    "filter",
+    "io",
+    "registration",
+    "segment",
+]
