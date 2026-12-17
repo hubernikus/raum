@@ -47,7 +47,7 @@ def rigid(seed: int = 0) -> np.ndarray:
     "kwargs",
     [{}, {"salient_radius": 0.12, "non_max_radius": 0.08}, {"gamma_21": 0.9, "min_neighbors": 8}],
 )
-def test_iss_matches_open3d(kwargs: dict[str, float]) -> None:
+def test_iss_matches_open3d(kwargs: dict[str, Any]) -> None:
     """The keypoints are Open3D's, up to ties between points with the same neighbors.
 
     Two points with the same neighbors have the same saliency, so both are maxima; raum keeps
@@ -63,8 +63,8 @@ def test_iss_matches_open3d(kwargs: dict[str, float]) -> None:
     pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(p))
     o3d_kwargs = {"salient_radius": 0.0, "non_max_radius": 0.0, **kwargs}
     want = np.asarray(o3d.geometry.keypoint.compute_iss_keypoints(pcd, **o3d_kwargs).points)
-    index = {tuple(q): i for i, q in enumerate(p)}
-    want_idx = {index[tuple(q)] for q in want}
+    index = {tuple(q): i for i, q in enumerate(p.tolist())}
+    want_idx = {index[tuple(q)] for q in want.tolist()}
     assert len(want_idx) > 0
     assert want_idx <= set(got.tolist())
     tree = spatial.cKDTree(p)
@@ -107,7 +107,7 @@ def line(normals: list[list[float]]) -> raum.PointCloud:
 
 
 @pytest.mark.parametrize("response", ["harris", "noble", "lowe", "tomasi"])
-def test_harris_peaks_where_normals_vary_most(response: str) -> None:
+def test_harris_peaks_where_normals_vary_most(response: Any) -> None:  # noqa: ANN401 -- a response name
     """Point 3 sees three orthogonal normals: the only response above the threshold's peak."""
     h = float(np.sqrt(0.5))
     ex, ey, ez = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
@@ -127,8 +127,9 @@ def test_harris_curvature_and_errors() -> None:
         pc, radius=0.15, threshold=0.1, response="curvature"
     )
     np.testing.assert_array_equal(got, [2, 4])
+    unknown: Any = "moravec"
     with pytest.raises(ValueError, match="response must be"):
-        raum.features.compute_harris_keypoints(pc, radius=0.15, response="moravec")
+        raum.features.compute_harris_keypoints(pc, radius=0.15, response=unknown)
     with pytest.raises(TypeError, match="bool"):
         raum.features.compute_harris_keypoints(pc, radius=False)
     with pytest.raises(ValueError, match="float32"):
@@ -174,6 +175,7 @@ def test_shot_matches_itself_under_motion() -> None:
     moved = pts @ t[:3, :3].T.astype(np.float32) + t[:3, 3].astype(np.float32)
     a, b = raum.PointCloud(pts), raum.PointCloud(moved)
     a.estimate_normals(knn=12)
+    assert a.normals is not None
     b.normals = a.normals @ t[:3, :3].T.astype(np.float32)
     fa = raum.features.compute_shot_feature(a, radius=0.25)
     fb = raum.features.compute_shot_feature(b, radius=0.25)
