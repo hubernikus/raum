@@ -819,7 +819,7 @@ def undersegmentation_error(labels: NDArray[np.integer], truth: NDArray[np.integ
     """Return Neubert and Protzel's undersegmentation error of `labels` against `truth`.
 
     The sum over supervoxels S and the parts G they overlap of min(|S & G|, |S - G|), over the
-    number of points; points labelled -1 by either are left out.
+    number of points; points labeled -1 by either are left out.
     """
     keep = (labels >= 0) & (truth >= 0)
     pairs, inside = np.unique(
@@ -837,7 +837,7 @@ def boundary_recall(
 ) -> float:
     """Return the fraction of the part boundary points that lie on a supervoxel boundary.
 
-    A point is on a boundary of a labelling when a point within `radius` has another label.
+    A point is on a boundary of a labeling when a point within `radius` has another label.
     """
     pairs = need("scipy.spatial").cKDTree(points).query_pairs(radius, output_type="ndarray")
 

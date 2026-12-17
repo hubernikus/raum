@@ -79,8 +79,8 @@ impl SupervoxelGraph {
 }
 
 /// Supervoxels of each cloud of the batch, VCCS (Papon et al. 2013) as PCL's
-/// `SupervoxelClustering::extract`: voxels of side `voxel_size` metres grow from seeds on a
-/// grid of side `seed_size` metres, claiming adjacent voxels by the distance
+/// `SupervoxelClustering::extract`: voxels of side `voxel_size` meters grow from seeds on a
+/// grid of side `seed_size` meters, claiming adjacent voxels by the distance
 /// `spatial_importance |Δx| / seed_size + normal_importance (1 - |n·n'|) +
 /// color_importance |Δc|`.
 ///

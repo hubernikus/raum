@@ -224,3 +224,15 @@ fn results_do_not_depend_on_thread_count() {
         assert_eq!(run(threads), one);
     }
 }
+
+#[test]
+fn non_finite_given_normals_are_left_out() {
+    let mut points = row();
+    points.push([0.6, 0.5, 0.5]);
+    let mut normals = vec![[0.0, 0.0, 1.0]; 12];
+    normals.push([f32::NAN, 0.0, 0.0]);
+    let c = with(cloud(&points), PointCloud::NORMALS, &normals);
+    let g = supervoxels(&c, &Supervoxels::new(1.0, 4.0)).unwrap();
+    assert_eq!(g.labels, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0]);
+    assert_eq!(g.normals, [[0.0, 0.0, 1.0]; 3]);
+}

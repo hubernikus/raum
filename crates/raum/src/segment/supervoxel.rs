@@ -67,7 +67,7 @@ pub struct SupervoxelGraph {
 /// # Algorithm
 /// 1. The points are binned into voxels of side `voxel_size` (a [`VoxelHash`], origin at 0;
 ///    PCL's octree starts at the bounding-box minimum). Each voxel gets the mean position and
-///    color of its points and a normal: the normalized sum of the points'
+///    color of its points and a normal: the normalized sum of the points' finite
 ///    [`PointCloud::NORMALS`] when set, else, as PCL, the plane normal of its own centroid
 ///    and those of its neighbors and their neighbors (repeats counted), turned towards the
 ///    origin. Voxels are adjacent when they share a face, an edge or a corner.
@@ -88,8 +88,11 @@ pub struct SupervoxelGraph {
 ///   distance 0 from it.
 /// - A voxel nearest to two seed cells seeds one supervoxel (PCL: two, the first left with
 ///   a voxel it does not own).
-/// - The leaves of a supervoxel are visited by voxel index (PCL: by memory address), sums run
-///   in f64, and the radius in step 2 is inclusive (PCL: FLANN, exclusive).
+/// - Voxels are numbered by first point (PCL: in octree leaf order), which sets the order in
+///   which a supervoxel visits its voxels; sums run in f64, and the radius in step 2 is
+///   inclusive (PCL: FLANN, exclusive).
+/// - Non-finite given normals are left out of a voxel's normal (PCL adds them, so the voxel
+///   normal becomes NaN).
 /// - Colors are compared as given, so `[0, 1]` colors match PCL's 0-255 colors divided by
 ///   255. Without [`PointCloud::COLORS`] the color term is 0.
 /// - The estimated normal of a voxel without neighbors is `[0, 0, 0]` (PCL: NaN); no
