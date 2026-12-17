@@ -70,7 +70,7 @@ impl Octree {
         self.0.len()
     }
 
-    /// The largest number of points a node holds without splitting, above `max_depth`.
+    /// The largest number of points a node holds without splitting, below `max_depth`.
     #[getter]
     fn leaf_size(&self) -> usize {
         self.0.leaf_size()

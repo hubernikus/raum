@@ -18,7 +18,7 @@ from raum.spatial import KdTree, Octree
 
 
 def cloud(n: int, seed: int = 0, grid: float | None = None) -> NDArray[np.float32]:
-    """Return `n` random points in a 2 m cube, snapped to `grid` metres for ties."""
+    """Return `n` random points in a 2 m cube, snapped to `grid` meters for ties."""
     p = np.random.default_rng(seed).uniform(-1, 1, (n, 3))
     if grid is not None:
         p = np.round(p / grid) * grid
