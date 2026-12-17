@@ -1,7 +1,8 @@
-//! Reading and writing point clouds as PLY and PCD.
+//! Reading and writing point clouds as PLY, PCD, LAS and LAZ, and reading E57.
 //!
-//! [`read`] and [`write()`] pick the format by the file extension (`.ply` or `.pcd`, any case);
-//! [`ply`] and [`pcd`] read from any [`Read`] and write to any [`Write`].
+//! [`read`] and [`write()`] pick the format by the file extension (`.ply`, `.pcd`, `.las`,
+//! `.laz` or `.e57`, any case); [`ply`] and [`pcd`] read from any [`Read`] and write to any
+//! [`Write`], [`las`] and [`e57`] need [`Seek`](std::io::Seek) too.
 //! Files come from outside, so every count and size in a header is checked against the data
 //! that is actually there before anything is allocated from it; malformed files return
 //! [`Error::Format`], never a panic.
@@ -16,6 +17,11 @@
 //!   and points with NaN coordinates are kept, so indices still map to pixels.
 //!   `VIEWPOINT` is ignored; padding fields named `_` are skipped.
 //!   Writing produces binary or ascii with `HEIGHT 1`.
+//! - LAS 1.0 to 1.4 and LAZ, through the `las` and `laz` crates, every point format.
+//!   Writing produces LAS 1.4 with point format 0 to 3, or 6 and 7 when needed; see
+//!   [`las::write`]. Waveforms, extra bytes and fields not listed below are not read.
+//! - E57, through the `e57` crate: every scan becomes one cloud of a batch with its pose
+//!   applied; see [`e57::read`]. Images and fields not listed below are not read.
 //!
 //! # Attribute mapping
 //! | raum | PLY | PCD |
@@ -26,8 +32,17 @@
 //! | [`PointCloud::LABELS`] | `label`, integer type up to 32 bits; written as `int` | `label`, integer type up to 4 bytes; written as `U 4` |
 //! | user attribute `<name>` | any other scalar property `<name>`, shape `[N]` | any other field `<name>`, shape `[N]` for `COUNT 1`, else `[N, COUNT]`; `covariances` with `COUNT 9` is `[N, 3, 3]` |
 //!
-//! Positions, normals and float attributes are stored as f32, so f64 values lose precision
-//! (absolute timestamps in particular).
+//! | raum | LAS / LAZ | E57 |
+//! |---|---|---|
+//! | positions | `X Y Z` with scale and offset, minus the origin | `cartesianX/Y/Z`, or spherical converted, with the scan pose applied, minus the origin |
+//! | [`PointCloud::COLORS`] | `Red Green Blue` / 65535; written rounded to 16 bits | `colorRed/Green/Blue` scaled by the color limits to [0, 1]; NaN where invalid |
+//! | `intensity` | `Intensity`, i32 | `intensity` as stored, f32; NaN where invalid |
+//! | `classification`, `return_number`, `number_of_returns` | the fields of those names, i32 | – |
+//! | `gps_time_s`, `gps_time_ns` | `GPS Time` as whole seconds and nanoseconds, i32 each | – |
+//! | `row`, `column` | – | `rowIndex`, `columnIndex`, i32 |
+//!
+//! Positions, normals and float attributes are stored as f32, so f64 values of PLY and PCD
+//! lose precision (absolute timestamps in particular).
 //! User attributes are i32 for integer types up to 32 bits (`uint`/`U 4` values above
 //! `i32::MAX` keep their bits and read as negative) and f32 for everything else.
 //! Writing gives i32 attributes the type `int`/`I 4` and f32 ones `float`/`F 4`.
@@ -35,7 +50,25 @@
 //! is written as one PCD field with that `COUNT`, or as PLY properties `<name>_0`,
 //! `<name>_1`, ... in row-major order, which read back as separate attributes.
 //! Colors are quantized to 8 bits when written, as in `Open3D` and PCL.
+//!
+//! # Large coordinates
+//! LAS and E57 store f64 coordinates, often georeferenced (UTM northings near 5e6 m), where
+//! f32 has a spacing of 0.5 m.
+//! Reading subtracts an origin in f64 before rounding to f32 ([`read_with_origin`]; [`read`]
+//! uses 0) and fails with [`Error::Value`] instead of losing precision: when rounding moves a
+//! coordinate by more than 0.1 mm, or by more than half the resolution of a LAS file if that
+//! is coarser. The error suggests an origin near the data.
+//! [`write_with_origin`] adds the origin back as the LAS header offset.
+//! GPS times, f64 seconds, are split into two i32 attributes kept to 1 ns, finer than f64
+//! itself holds for current GPS times.
+//! LAS fields always exist, so reading a LAS file always gives `intensity`,
+//! `classification`, `return_number` and `number_of_returns`, zero when not recorded.
+//! Writing LAS fails for attributes it has no field for, such as normals, rather than
+//! dropping them, and for values that do not fit their field: integers out of range, or f32
+//! values that are not whole numbers.
 
+pub mod e57;
+pub mod las;
 pub mod pcd;
 pub mod ply;
 
@@ -46,42 +79,87 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
 
-/// Reads the point cloud at `path`, a `.ply` or `.pcd` file.
+/// Reads the point cloud at `path`, a `.ply`, `.pcd`, `.las`, `.laz` or `.e57` file.
 ///
 /// # Errors
 /// [`Error::Io`] when the file cannot be read, [`Error::Format`] when the extension is
-/// unknown or the file is malformed, as described for [`ply::read`] and [`pcd::read`].
+/// unknown or the file is malformed, as described for [`ply::read`], [`pcd::read`],
+/// [`las::read`] and [`e57::read`]; [`Error::Value`] when coordinates of a LAS or E57 file need
+/// an origin, see [`read_with_origin`].
 pub fn read(path: impl AsRef<Path>) -> Result<PointCloud> {
+    read_kind(path.as_ref(), [0.0; 3])
+}
+
+/// Reads the LAS, LAZ or E57 file at `path` with positions relative to `origin`, in metres.
+///
+/// # Errors
+/// As [`read`], and [`Error::Value`] for a PLY or PCD file, whose positions have no origin.
+pub fn read_with_origin(path: impl AsRef<Path>, origin: [f64; 3]) -> Result<PointCloud> {
     let path = path.as_ref();
-    let is_ply = is_ply(path)?;
+    if matches!(kind(path)?, Kind::Ply | Kind::Pcd) {
+        return Err(no_origin());
+    }
+    read_kind(path, origin)
+}
+
+fn read_kind(path: &Path, origin: [f64; 3]) -> Result<PointCloud> {
+    let kind = kind(path)?;
     let file = File::open(path)?;
-    if is_ply {
-        ply::read(file)
-    } else {
-        pcd::read(file)
+    match kind {
+        Kind::Ply => ply::read(file),
+        Kind::Pcd => pcd::read(file),
+        Kind::Las | Kind::Laz => las::read(BufReader::new(file), origin),
+        Kind::E57 => e57::read(BufReader::new(file), origin),
     }
 }
 
-/// Writes `cloud` to `path` as binary PLY or PCD, chosen by the extension.
+/// Writes `cloud` to `path` as binary PLY, PCD, LAS or LAZ, chosen by the extension.
 ///
 /// # Errors
-/// [`Error::Format`] when the extension is unknown or the cloud cannot be written, as
-/// described for [`ply::write`] and [`pcd::write`]; [`Error::Io`] when writing fails.
+/// [`Error::Format`] when the extension is unknown or `.e57`, or the cloud cannot be written,
+/// as described for [`ply::write`], [`pcd::write`] and [`las::write`]; [`Error::Value`] for
+/// values LAS cannot hold; [`Error::Io`] when writing fails.
 pub fn write(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<()> {
-    write_as(path.as_ref(), cloud, Encoding::Binary)
+    write_as(path.as_ref(), cloud, Encoding::Binary, None)
 }
 
 /// Writes `cloud` to `path` as ascii PLY or PCD, chosen by the extension.
 ///
 /// # Errors
-/// As [`write()`].
+/// As [`write()`], and [`Error::Format`] for LAS and LAZ, which have no ascii encoding.
 pub fn write_ascii(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<()> {
-    write_as(path.as_ref(), cloud, Encoding::Ascii)
+    write_as(path.as_ref(), cloud, Encoding::Ascii, None)
 }
 
-fn write_as(path: &Path, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
+/// Writes `cloud` to `path` as LAS or LAZ with positions plus `origin` as the file
+/// coordinates; see [`las::write`].
+///
+/// # Errors
+/// As [`write()`], and [`Error::Value`] for a PLY or PCD file, whose positions have no origin.
+pub fn write_with_origin(
+    path: impl AsRef<Path>,
+    cloud: &PointCloud,
+    origin: [f64; 3],
+) -> Result<()> {
+    write_as(path.as_ref(), cloud, Encoding::Binary, Some(origin))
+}
+
+fn write_as(
+    path: &Path,
+    cloud: &PointCloud,
+    encoding: Encoding,
+    origin: Option<[f64; 3]>,
+) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let is_ply = is_ply(path)?;
+    let kind = kind(path)?;
+    match kind {
+        Kind::E57 => return Err(format_error("raum reads E57 files but does not write them")),
+        Kind::Las | Kind::Laz if encoding == Encoding::Ascii => {
+            return Err(format_error("LAS and LAZ have no ascii encoding"));
+        }
+        Kind::Ply | Kind::Pcd if origin.is_some() => return Err(no_origin()),
+        _ => {}
+    }
     // Through a symlink to its target, so that the rename below keeps the link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -90,10 +168,10 @@ fn write_as(path: &Path, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
     // A failure halfway, such as a full disk, leaves an existing file as it was.
     let written = (|| {
         let mut w = BufWriter::new(File::create_new(&tmp)?);
-        if is_ply {
-            ply::write(&mut w, cloud, encoding)?;
-        } else {
-            pcd::write(&mut w, cloud, encoding)?;
+        match kind {
+            Kind::Ply => ply::write(&mut w, cloud, encoding)?,
+            Kind::Pcd => pcd::write(&mut w, cloud, encoding)?,
+            _ => w = las::write(w, cloud, origin.unwrap_or_default(), kind == Kind::Laz)?,
         }
         let file = w
             .into_inner()
@@ -111,19 +189,70 @@ fn write_as(path: &Path, cloud: &PointCloud, encoding: Encoding) -> Result<()> {
     written
 }
 
-fn is_ply(path: &Path) -> Result<bool> {
+fn no_origin() -> Error {
+    Error::Value("an origin applies only to LAS, LAZ and E57 files".into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ply,
+    Pcd,
+    Las,
+    Laz,
+    E57,
+}
+
+fn kind(path: &Path) -> Result<Kind> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("ply") => Ok(true),
-        Some("pcd") => Ok(false),
+        Some("ply") => Ok(Kind::Ply),
+        Some("pcd") => Ok(Kind::Pcd),
+        Some("las") => Ok(Kind::Las),
+        Some("laz") => Ok(Kind::Laz),
+        Some("e57") => Ok(Kind::E57),
         _ => Err(Error::Format(format!(
-            "{} has no .ply or .pcd extension",
+            "{} has no .ply, .pcd, .las, .laz or .e57 extension",
             path.display()
         ))),
     }
+}
+
+/// Rounding coordinates to f32 by up to this much is no loss: it is an order of magnitude
+/// below the ranging noise of terrestrial and airborne laser scanners.
+const MAX_ROUNDING_M: f64 = 1e-4;
+
+fn check_finite_origin(origin: [f64; 3]) -> Result<()> {
+    if origin.iter().all(|o| o.is_finite()) {
+        Ok(())
+    } else {
+        Err(Error::Value(format!("origin {origin:?} is not finite")))
+    }
+}
+
+/// `p - origin` as f32, or [`Error::Value`] when rounding moves a coordinate by more than
+/// its `tolerance_m`.
+fn relative(p: [f64; 3], origin: [f64; 3], tolerance_m: [f64; 3]) -> Result<[f32; 3]> {
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        let v = p[k] - origin[k];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the rounding is checked right after"
+        )]
+        let f = v as f32;
+        if (f64::from(f) - v).abs() > tolerance_m[k] {
+            return Err(Error::Value(format!(
+                "coordinate {} m minus the origin {} m rounds to f32 by more than {} m; read \
+                 with an origin near the data, such as [{:.0}, {:.0}, {:.0}]",
+                p[k], origin[k], tolerance_m[k], p[0], p[1], p[2]
+            )));
+        }
+        out[k] = f;
+    }
+    Ok(out)
 }
 
 /// How a file stores its values.

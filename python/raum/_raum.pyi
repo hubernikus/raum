@@ -159,10 +159,16 @@ def evaluate_registration(
 def preprocess_points(
     cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
 ) -> PointCloud: ...
-def read(path: str | PathLike[str]) -> PointCloud: ...
+def read(path: str | PathLike[str], *, origin: _Array | None = None) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
-def write(path: str | PathLike[str], cloud: PointCloud, *, ascii: bool = False) -> None: ...  # noqa: A002
+def write(
+    path: str | PathLike[str],
+    cloud: PointCloud,
+    *,
+    ascii: bool = False,  # noqa: A002
+    origin: _Array | None = None,
+) -> None: ...
 
 # Filters, exposed as raum.filter; each returns the new cloud and int64 source indices.
 def voxel_downsample(

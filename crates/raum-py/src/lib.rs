@@ -405,25 +405,49 @@ impl PointCloud {
     }
 }
 
-/// Reads a `.ply` or `.pcd` point cloud.
-#[pyfunction]
-fn read(py: Python<'_>, path: PathBuf) -> PyResult<PointCloud> {
-    py.detach(|| raum::io::read(path))
-        .map(PointCloud)
-        .map_err(|e| py_err(&e))
+/// The optional `[3]` origin argument in metres, kept in f64.
+fn origin(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[f64; 3]>> {
+    obj.map(|o| {
+        let v = array::read::<f64>(o, "origin", &[Some(3)])?;
+        Ok([v[0], v[1], v[2]])
+    })
+    .transpose()
 }
 
-/// Writes a point cloud as `.ply` or `.pcd`, binary unless `ascii` is true.
+/// Reads a `.ply`, `.pcd`, `.las`, `.laz` or `.e57` point cloud, LAS and E57 positions
+/// relative to `origin`.
 #[pyfunction]
-#[pyo3(signature = (path, cloud, *, ascii = false))]
-fn write(py: Python<'_>, path: PathBuf, cloud: &PointCloud, ascii: bool) -> PyResult<()> {
+#[pyo3(signature = (path, *, origin = None))]
+fn read(py: Python<'_>, path: PathBuf, origin: Option<&Bound<'_, PyAny>>) -> PyResult<PointCloud> {
+    let origin = self::origin(origin)?;
+    py.detach(|| match origin {
+        Some(o) => raum::io::read_with_origin(path, o),
+        None => raum::io::read(path),
+    })
+    .map(PointCloud)
+    .map_err(|e| py_err(&e))
+}
+
+/// Writes a point cloud as `.ply`, `.pcd`, `.las` or `.laz`, binary unless `ascii` is true,
+/// LAS positions plus `origin`.
+#[pyfunction]
+#[pyo3(signature = (path, cloud, *, ascii = false, origin = None))]
+fn write(
+    py: Python<'_>,
+    path: PathBuf,
+    cloud: &PointCloud,
+    ascii: bool,
+    origin: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let origin = self::origin(origin)?;
     let cloud = &cloud.0;
-    py.detach(|| {
-        if ascii {
-            raum::io::write_ascii(path, cloud)
-        } else {
-            raum::io::write(path, cloud)
-        }
+    py.detach(|| match (origin, ascii) {
+        (Some(o), false) => raum::io::write_with_origin(path, cloud, o),
+        (Some(_), true) => Err(raum::Error::Value(
+            "an origin applies only to binary LAS and LAZ files".into(),
+        )),
+        (None, true) => raum::io::write_ascii(path, cloud),
+        (None, false) => raum::io::write(path, cloud),
     })
     .map_err(|e| py_err(&e))
 }
