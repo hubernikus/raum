@@ -316,6 +316,76 @@ io_tasks("ply")
 io_tasks("pcd")
 
 
+def las_tasks(ext: str) -> None:
+    """Register reading and writing a cloud of positions as `ext` (LAS or LAZ), against laspy.
+
+    Both libraries read the same file, written by raum. Each writes positions only; raum
+    chooses a power-of-two scale per axis, laspy gets 0.1 mm.
+    """
+    read, write = task(f"{ext}_read"), task(f"{ext}_write")
+
+    def source(d: Data) -> Path:
+        raum = raum_module()
+        path = scratch() / f"source.{ext}"
+        raum.io.write(path, raum.PointCloud(d.points))
+        return path
+
+    @read.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        path, raum = source(d), raum_module()
+        return Timed(lambda: raum.io.read(path))
+
+    @read.impl("laspy")
+    def _(d: Data, _threads: int) -> Timed:
+        path, laspy = source(d), need("laspy")
+        return Timed(lambda: laspy.read(path))
+
+    @write.impl("raum")
+    def _(d: Data, _threads: int) -> Timed:
+        raum = raum_module()
+        cloud, path = raum.PointCloud(d.points), scratch() / f"cloud.{ext}"
+        return Timed(lambda: raum.io.write(path, cloud))
+
+    @write.impl("laspy")
+    def _(d: Data, _threads: int) -> Timed:
+        laspy = need("laspy")
+        header = laspy.LasHeader(point_format=0, version="1.4")
+        header.offsets = np.zeros(3)
+        header.scales = np.full(3, 1e-4)
+        las = laspy.LasData(header)
+        las.xyz = d.points.astype(np.float64)
+        path = scratch() / f"laspy.{ext}"
+        return Timed(lambda: las.write(path))
+
+
+las_tasks("las")
+las_tasks("laz")
+e57_read = task("e57_read")
+
+
+def e57_source(d: Data) -> Path:
+    """Write the positions as one E57 scan with pye57, as raum does not write E57."""
+    path = scratch() / "source.e57"
+    path.unlink(missing_ok=True)
+    e57 = need("pye57").E57(str(path), mode="w")
+    p = d.points.astype(np.float64)
+    e57.write_scan_raw({"cartesianX": p[:, 0], "cartesianY": p[:, 1], "cartesianZ": p[:, 2]})
+    e57.close()
+    return path
+
+
+@e57_read.impl("raum")
+def _(d: Data, _threads: int) -> Timed:
+    path, raum = e57_source(d), raum_module()
+    return Timed(lambda: raum.io.read(path))
+
+
+@e57_read.impl("pye57")
+def _(d: Data, _threads: int) -> Timed:
+    path, pye57 = e57_source(d), need("pye57")
+    return Timed(lambda: pye57.E57(str(path)).read_scan(0, ignore_missing_fields=True))
+
+
 # Registration. Every library gets the same voxel centroids of the pair (setup) and runs only
 # the alignment from each initial guess (timed); trees, normals and covariances are built in
 # setup, as the feature tasks time them. Convergence criteria are each library's defaults.

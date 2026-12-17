@@ -43,6 +43,8 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `voxel_downsample` | raum, Open3D, small_gicp | `voxel`; Open3D's grid starts at the minimum bound, raum's and small_gicp's at the origin, so its point count differs |
 | `statistical_outliers` | raum, Open3D | `k`, 2 standard deviations |
 | `ply_*`, `pcd_*` | raum, Open3D | binary positions; Open3D writes PLY as float64 |
+| `las_*`, `laz_*` | raum, laspy (lazrs) | positions; raum writes a power-of-two scale per axis, laspy 0.1 mm |
+| `e57_read` | raum, pye57 | positions of one scan written by pye57 |
 | `icp_point` | raum, Open3D, small_gicp | `corr`; raum Gauss-Newton, Open3D closed form (SVD), small_gicp Levenberg-Marquardt |
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |

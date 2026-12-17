@@ -33,6 +33,9 @@ bench = [
     "kiss-matcher==1.0.2; platform_machine == 'x86_64'",
     "scipy==1.18.1",
     "scikit-learn==1.10.0",
+    "laspy==2.7.0",
+    "lazrs==0.9.0",
+    "pye57==0.4.19; platform_machine == 'x86_64'",
 ]
 
 [tool.maturin]
