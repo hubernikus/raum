@@ -61,7 +61,8 @@ raum takes the initial guess as float32.
 Global registration gets no initial guess.
 Each of the 10 trials draws 1000 correspondences between the voxel centroids of the pair:
 the inliers pair a source centroid with the nearest target centroid under the ground truth (within one voxel), the outliers are random pairs.
-Every library gets the same correspondences; only the solve is timed, with no refinement afterwards, and the metrics and success criterion are those of the local registration.
+Every library gets the same correspondences; only the solve is timed, with no ICP afterwards, and the metrics and success criterion are those of the local registration.
+raum's RANSAC refits its best hypothesis on all its inlier correspondences, Open3D's returns the fit of the sample.
 
 ## Data
 
