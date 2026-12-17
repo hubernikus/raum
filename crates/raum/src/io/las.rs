@@ -34,6 +34,8 @@ const CHUNK_BYTES: usize = 1 << 24;
 /// malformed or ends early; [`Error::Io`] when reading fails.
 pub fn read<R: Read + Seek + Send + Sync + 'static>(r: R, origin: [f64; 3]) -> Result<PointCloud> {
     check_finite_origin(origin)?;
+    let mut r = r;
+    check_evlr_length(&mut r)?;
     let mut reader = Reader::new(r).map_err(las_error)?;
     let t = *reader.header().transforms();
     let tolerance_m = [t.x, t.y, t.z].map(|t| (t.scale.abs() / 2.0).max(MAX_ROUNDING_M));
@@ -375,6 +377,44 @@ fn transforms(pos: &[f32], origin: [f64; 3]) -> Result<Vector<Transform>> {
     })
 }
 
+/// Fails when the first extended VLR of a LAS 1.4 file claims more bytes than the file has.
+///
+/// The `las` crate allocates that claimed length up front, and a failed allocation aborts the
+/// process, so a corrupt or hostile length is caught here. Offsets are those of the LAS 1.4
+/// header (R15, table 3); `r` is left where it started.
+fn check_evlr_length(r: &mut (impl Read + Seek)) -> Result<()> {
+    use std::io::SeekFrom;
+    let start = r.stream_position()?;
+    let end = r.seek(SeekFrom::End(0))?;
+    let mut at = |pos: u64, buf: &mut [u8]| -> Result<bool> {
+        r.seek(SeekFrom::Start(start.saturating_add(pos)))?;
+        match r.read_exact(buf) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let (mut version, mut first, mut count, mut len) = ([0; 2], [0; 8], [0; 4], [0; 8]);
+    if at(24, &mut version)?
+        && version[0] == 1
+        && version[1] >= 4
+        && at(235, &mut first)?
+        && at(243, &mut count)?
+    {
+        let first = u64::from_le_bytes(first);
+        // The EVLR header: reserved (2), user id (16), record id (2), record length (8), ...
+        if first > 0
+            && u32::from_le_bytes(count) > 0
+            && at(first.saturating_add(20), &mut len)?
+            && u64::from_le_bytes(len) > end.saturating_sub(start.saturating_add(first) + 60)
+        {
+            return Err(format_error("an extended VLR is longer than the file"));
+        }
+    }
+    r.seek(SeekFrom::Start(start))?;
+    Ok(())
+}
+
 fn las_error(e: las::Error) -> Error {
     match e {
         las::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -643,6 +683,16 @@ mod tests {
                 assert!(matches!(r, Err(Error::Format(_))), "{compress} {len}");
             }
             crate::io::tests::fuzz(&valid, |b| read(Cursor::new(b.to_vec()), [0.0; 3]));
+            // An extended VLR claiming 100 GiB once made the las crate abort on allocation.
+            let mut evlr = valid.clone();
+            let end = u64::try_from(evlr.len()).unwrap();
+            evlr[235..243].copy_from_slice(&end.to_le_bytes());
+            evlr[243..247].copy_from_slice(&1_u32.to_le_bytes());
+            evlr.extend_from_slice(&[0; 20]);
+            evlr.extend_from_slice(&(100_u64 << 30).to_le_bytes());
+            evlr.extend_from_slice(&[0; 32]);
+            let r = read(Cursor::new(evlr), [0.0; 3]);
+            assert!(matches!(r, Err(Error::Format(m)) if m.contains("extended VLR")));
         }
         assert!(matches!(
             read(Cursor::new(b"PLY\n".to_vec()), [0.0; 3]),
