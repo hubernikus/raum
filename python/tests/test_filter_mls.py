@@ -2,7 +2,8 @@
 
 PCL has no Python wheel, so `pcl_mls` transcribes `MLSResult::computeMLSSurface`,
 `projectQueryPoint`, `projectPointOrthogonalToPolynomialSurface` and
-`projectPointSimpleToPolynomialSurface` of PCL 1.14.1 line by line in float64 numpy.
+`projectPointSimpleToPolynomialSurface` (upsampling SAMPLE_LOCAL_PLANE) of PCL 1.14.1
+line by line in float64 numpy.
 """
 
 from typing import Literal
@@ -51,10 +52,17 @@ def derivatives(c: F64, order: int, u: float, v: float) -> tuple[float, ...]:
     return float(z), float(z_u), float(z_v), float(z_uu), float(z_vv), float(z_uv)
 
 
-def pcl_mls(  # noqa: PLR0915 -- a line-by-line transcription
-    points: NDArray[np.float32], radius: float, order: int, method: str
+def pcl_mls(  # noqa: C901, PLR0912, PLR0915 -- a line-by-line transcription
+    points: NDArray[np.float32],
+    radius: float,
+    order: int,
+    method: str,
+    grid: tuple[float, float] | None = None,
 ) -> tuple[F64, F64]:
-    """PCL's MovingLeastSquares with upsampling NONE: projected points and normals."""
+    """PCL's MovingLeastSquares: projected points and normals.
+
+    Upsampling NONE, or SAMPLE_LOCAL_PLANE with `grid` as (radius, step).
+    """
     p64 = points.astype(np.float64)
     count = (order + 1) * (order + 2) // 2
     out_p, out_n = [], []
@@ -76,7 +84,25 @@ def pcl_mls(  # noqa: PLR0915 -- a line-by-line transcription
                 [terms(order, a, b) for a, b in zip(d @ u_axis, d @ v_axis, strict=True)]
             )
             c = np.linalg.solve((mat.T * weight) @ mat, (mat.T * weight) @ (d @ normal))
-        if c is None or method == "plane":
+        if grid is not None:
+            # float32 loop variables, as PCL's.
+            r, step = np.float32(grid[0]), np.float32(grid[1])
+            u = -r
+            while u <= r:
+                v = -r
+                while v <= r:
+                    if np.float64(u * u + v * v) < np.float64(r) ** 2:
+                        # projectPointSimpleToPolynomialSurface
+                        uu, vv, w, n = float(u), float(v), 0.0, normal
+                        if c is not None:
+                            w, z_u, z_v, *_ = derivatives(c, order, uu, vv)
+                            n = normal - (z_u * u_axis + z_v * v_axis)
+                            n = n / np.linalg.norm(n)
+                        out_p.append(mean + uu * u_axis + vv * v_axis + w * normal)
+                        out_n.append(n)
+                    v = np.float32(v + step)
+                u = np.float32(u + step)
+        elif c is None or method == "plane":
             out_p.append(mean)
             out_n.append(normal)
         elif method == "simple":
@@ -143,6 +169,25 @@ def test_matches_the_pcl_transcription(method: Projection, order: int) -> None:
     assert out.normals is not None
     dots = np.abs(np.sum(out.normals * ref_n, axis=1))
     np.testing.assert_allclose(dots, 1.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("order", [1, 2])
+def test_sample_local_plane_matches_the_pcl_transcription(order: int) -> None:
+    """The grid samples of every point, in PCL's order, within float32 rounding of PCL's."""
+    pts = noisy_sphere(300, 0.01)
+    out, idx = flt.moving_least_squares(
+        raum.PointCloud(pts),
+        0.4,
+        order=order,
+        upsampling="sample_local_plane",
+        upsampling_radius=0.03,
+        upsampling_step=0.01,
+    )
+    ref_p, ref_n = pcl_mls(pts, 0.4, order, "simple", (0.03, 0.01))
+    np.testing.assert_array_equal(np.bincount(idx, minlength=300), len(ref_p) // 300)
+    np.testing.assert_allclose(out.positions, ref_p, atol=2e-6)
+    assert out.normals is not None
+    np.testing.assert_allclose(np.abs(np.sum(out.normals * ref_n, axis=1)), 1.0, atol=1e-6)
 
 
 def test_smoothing_a_noisy_sphere() -> None:
