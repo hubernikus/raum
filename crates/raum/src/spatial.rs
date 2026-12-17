@@ -1,7 +1,8 @@
-//! Spatial search: a kd-tree for exact nearest-neighbor queries and a sparse voxel hash.
+//! Spatial search: a kd-tree and an octree for exact nearest-neighbor queries and a sparse
+//! voxel hash.
 //!
-//! Both store `u32` indices into the positions they were built from, never copies of
-//! attributes, and both skip points with a NaN or infinite coordinate: such points are never
+//! All store `u32` indices into the positions they were built from, never copies of
+//! attributes, and all skip points with a NaN or infinite coordinate: such points are never
 //! returned.
 
 use std::collections::HashMap;
@@ -12,6 +13,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rayon::prelude::*;
 
 use crate::core::{Error, PointCloud, Result};
+
+mod octree;
+pub use octree::{MAX_OCTREE_DEPTH, NO_CHILD, Octree, OctreeNode, RayHit};
 
 /// A point found by a [`KdTree`] query.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,54 +259,9 @@ impl KdTree {
         k: usize,
         r2: f32,
     ) -> Result<NeighborLists> {
-        if queries.batch_size() != self.segments() {
-            return Err(Error::Offsets(format!(
-                "{} query segments for {} tree segments",
-                queries.batch_size(),
-                self.segments()
-            )));
-        }
-        let qs: &[[f32; 3]] = queries.positions().as_slice()?.as_chunks().0;
-        let qoff = queries.offsets();
-        let parts: Vec<_> = qs
-            .par_chunks(CHUNK)
-            .enumerate()
-            .map(|(c, chunk)| {
-                let first = c * CHUNK;
-                let mut seg = qoff.partition_point(|&o| o <= first) - 1;
-                let mut counts = Vec::with_capacity(chunk.len());
-                let mut indices = Vec::with_capacity(chunk.len() * k.min(64));
-                let mut dist2 = Vec::with_capacity(indices.capacity());
-                let mut out = Vec::new();
-                for (j, &q) in chunk.iter().enumerate() {
-                    while qoff[seg + 1] <= first + j {
-                        seg += 1;
-                    }
-                    self.search(&self.roots[seg..=seg], q, k, r2, &mut out);
-                    counts.push(out.len());
-                    indices.extend(out.iter().map(|n| n.index));
-                    dist2.extend(out.iter().map(|n| n.dist2));
-                }
-                (counts, indices, dist2)
-            })
-            .collect();
-        let total = parts.iter().map(|p| p.1.len()).sum();
-        let mut lists = NeighborLists {
-            offsets: Vec::with_capacity(qs.len() + 1),
-            indices: Vec::with_capacity(total),
-            dist2: Vec::with_capacity(total),
-        };
-        lists.offsets.push(0);
-        for (counts, indices, dist2) in parts {
-            for c in counts {
-                lists
-                    .offsets
-                    .push(lists.offsets[lists.offsets.len() - 1] + c);
-            }
-            lists.indices.extend(indices);
-            lists.dist2.extend(dist2);
-        }
-        Ok(lists)
+        search_segments(queries, self.segments(), k, |seg, q, out| {
+            self.search(&self.roots[seg..=seg], q, k, r2, out);
+        })
     }
 
     /// `f` of the index and the neighbors of every point of `cloud`, the cloud the tree was
@@ -558,6 +517,64 @@ impl KdTree {
             }
         }
     }
+}
+
+/// Runs `search` (segment, query, output) on every query of `queries`, in parallel, within
+/// its batch segment of a tree with `segments` segments; `k` bounds the expected list sizes.
+pub(crate) fn search_segments(
+    queries: &PointCloud,
+    segments: usize,
+    k: usize,
+    search: impl Fn(usize, [f32; 3], &mut Vec<Neighbor>) + Sync,
+) -> Result<NeighborLists> {
+    if queries.batch_size() != segments {
+        return Err(Error::Offsets(format!(
+            "{} query segments for {} tree segments",
+            queries.batch_size(),
+            segments
+        )));
+    }
+    let qs: &[[f32; 3]] = queries.positions().as_slice()?.as_chunks().0;
+    let qoff = queries.offsets();
+    let parts: Vec<_> = qs
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            let first = c * CHUNK;
+            let mut seg = qoff.partition_point(|&o| o <= first) - 1;
+            let mut counts = Vec::with_capacity(chunk.len());
+            let mut indices = Vec::with_capacity(chunk.len() * k.min(64));
+            let mut dist2 = Vec::with_capacity(indices.capacity());
+            let mut out = Vec::new();
+            for (j, &q) in chunk.iter().enumerate() {
+                while qoff[seg + 1] <= first + j {
+                    seg += 1;
+                }
+                search(seg, q, &mut out);
+                counts.push(out.len());
+                indices.extend(out.iter().map(|n| n.index));
+                dist2.extend(out.iter().map(|n| n.dist2));
+            }
+            (counts, indices, dist2)
+        })
+        .collect();
+    let total = parts.iter().map(|p| p.1.len()).sum();
+    let mut lists = NeighborLists {
+        offsets: Vec::with_capacity(qs.len() + 1),
+        indices: Vec::with_capacity(total),
+        dist2: Vec::with_capacity(total),
+    };
+    lists.offsets.push(0);
+    for (counts, indices, dist2) in parts {
+        for c in counts {
+            lists
+                .offsets
+                .push(lists.offsets[lists.offsets.len() - 1] + c);
+        }
+        lists.indices.extend(indices);
+        lists.dist2.extend(dist2);
+    }
+    Ok(lists)
 }
 
 /// More than the depth of any tree: [`build_node`] halves the points per level, so `u32::MAX`
