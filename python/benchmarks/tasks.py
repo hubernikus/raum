@@ -957,3 +957,36 @@ def _supervoxel_raum(d: Data, _threads: int) -> Timed:
     cloud = raum.PointCloud(d.points)
     seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
     return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))
+
+
+def hull_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's hull
+    """Count the hull vertices, to show that every library found the same hull."""
+    if hasattr(result, "vertices") and not callable(result.vertices):
+        n = len(result.vertices)  # raum's Shape, scipy's ConvexHull
+    else:
+        n = result.num_points  # coal's ConvexBase
+    return {"vertices": float(n)}
+
+
+convex_hull = task("convex_hull", metrics=hull_metrics)
+
+
+@convex_hull.impl("raum")
+def _hull_raum(d: Data, _threads: int) -> Timed:
+    shape = raum_module().collision.Shape
+    return Timed(lambda: shape.convex_hull(d.points, keep_triangles=True))
+
+
+@convex_hull.impl("coal")
+def _hull_coal(d: Data, _threads: int) -> Timed:
+    coal = need("coal")
+    points = coal.StdVec_Vec3s()
+    for p in d.points.astype(np.float64):
+        points.append(p)
+    return Timed(lambda: coal.ConvexBase.convexHull(points, True, None))  # noqa: FBT003
+
+
+@convex_hull.impl("scipy")
+def _hull_scipy(d: Data, _threads: int) -> Timed:
+    spatial = need("scipy.spatial")
+    return Timed(lambda: spatial.ConvexHull(d.points.astype(np.float64)))

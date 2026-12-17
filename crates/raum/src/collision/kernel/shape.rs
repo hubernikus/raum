@@ -1,0 +1,260 @@
+// Derived from rucoal 0.1.2 (BSD-3-Clause), https://github.com/hubernikus/rucoal crates/rucoal/src/shape/{geometric_shapes,geometric_shapes_utility}.rs,
+// a port of coal 3.0.3 (BSD-3-Clause), https://github.com/coal-library/coal include/coal/shape/geometric_shapes.h and src/shape/geometric_shapes{,_utility}.cpp.
+// Copyright (c) 2026, the rucoal authors.
+// Copyright (c) 2008-2014, Willow Garage, Inc.; 2014-2016, Open Source Robotics Foundation; 2014-2023, CNRS; 2016-2020, Toyota Research Institute; 2018-2025, INRIA.
+
+//! Primitive shapes in f64 and their volume, center of mass and inertia.
+
+use std::f64::consts::PI;
+
+use super::math::{Matrix3s, Vec3s};
+
+/// Volume, center of mass and inertia for unit density.
+///
+/// The defaults hold for shapes without a finite volume: zero volume and center of mass,
+/// NaN inertia.
+pub(crate) trait MassProperties {
+    /// Center of mass.
+    fn compute_com(&self) -> Vec3s {
+        Vec3s::zeros()
+    }
+
+    /// Inertia matrix about the origin.
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        Matrix3s::repeat(f64::NAN)
+    }
+
+    /// Volume in cubic meters.
+    fn compute_volume(&self) -> f64 {
+        0.0
+    }
+
+    /// Inertia matrix about the center of mass (parallel axis theorem).
+    fn compute_moment_of_inertia_related_to_com(&self) -> Matrix3s {
+        let c = self.compute_moment_of_inertia();
+        let com = self.compute_com();
+        let v = self.compute_volume();
+        Matrix3s::new(
+            c[(0, 0)] - v * (com[1] * com[1] + com[2] * com[2]),
+            c[(0, 1)] + v * com[0] * com[1],
+            c[(0, 2)] + v * com[0] * com[2],
+            c[(1, 0)] + v * com[1] * com[0],
+            c[(1, 1)] - v * (com[0] * com[0] + com[2] * com[2]),
+            c[(1, 2)] + v * com[1] * com[2],
+            c[(2, 0)] + v * com[2] * com[0],
+            c[(2, 1)] + v * com[2] * com[1],
+            c[(2, 2)] - v * (com[0] * com[0] + com[1] * com[1]),
+        )
+    }
+}
+
+/// Triangle; it has no volume, so the mass properties need none of its data, and its vertices
+/// join with the narrowphase.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TriangleP;
+
+/// Box centered at the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Box {
+    /// Half side lengths in meters.
+    pub(crate) half_side: Vec3s,
+}
+
+impl Box {
+    /// Box with side lengths `x`, `y`, `z`.
+    pub(crate) fn new(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            half_side: Vec3s::new(x / 2.0, y / 2.0, z / 2.0),
+        }
+    }
+}
+
+/// Sphere centered at the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sphere {
+    /// Radius in meters.
+    pub(crate) radius: f64,
+}
+
+impl Sphere {
+    /// Sphere of radius `radius`.
+    pub(crate) const fn new(radius: f64) -> Self {
+        Self { radius }
+    }
+}
+
+/// Axis-aligned ellipsoid centered at the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Ellipsoid {
+    /// Radii along x, y, z in meters.
+    pub(crate) radii: Vec3s,
+}
+
+impl Ellipsoid {
+    /// Ellipsoid with radii `rx`, `ry`, `rz`.
+    pub(crate) fn new(rx: f64, ry: f64, rz: f64) -> Self {
+        Self {
+            radii: Vec3s::new(rx, ry, rz),
+        }
+    }
+}
+
+/// A shape along z centered at the origin, given by its radius and length: capsule, cone,
+/// cylinder.
+macro_rules! round_shape {
+    ($($(#[$doc:meta])* $name:ident),*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub(crate) struct $name {
+            /// Radius in meters.
+            pub(crate) radius: f64,
+            /// Half length in meters.
+            pub(crate) half_length: f64,
+        }
+
+        impl $name {
+            /// Shape of `radius` and length `lz`.
+            pub(crate) const fn new(radius: f64, lz: f64) -> Self {
+                Self { radius, half_length: lz / 2.0 }
+            }
+        }
+    )*};
+}
+
+round_shape!(
+    /// Capsule along z centered at the origin; the length is that of its segment.
+    Capsule,
+    /// Cone along z centered at the origin, apex at `+half_length`.
+    Cone,
+    /// Cylinder along z centered at the origin.
+    Cylinder
+);
+
+/// Half-space `n . x <= d`; unbounded, so the mass properties need none of its data.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Halfspace;
+
+/// Plane `n . x = d`; it has no volume, so the mass properties need none of its data.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Plane;
+
+/// A triangle has no volume: the defaults apply.
+impl MassProperties for TriangleP {}
+/// A half-space is unbounded: the defaults apply.
+impl MassProperties for Halfspace {}
+/// A plane has no volume: the defaults apply.
+impl MassProperties for Plane {}
+
+impl MassProperties for Box {
+    fn compute_volume(&self) -> f64 {
+        8.0 * self.half_side.product()
+    }
+
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let v = self.compute_volume();
+        let s = self.half_side.component_mul(&self.half_side) * v;
+        Matrix3s::from_diagonal(&(Vec3s::new(s[1] + s[2], s[0] + s[2], s[0] + s[1]) / 3.0))
+    }
+}
+
+impl MassProperties for Sphere {
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let i = 0.4 * self.radius * self.radius * self.compute_volume();
+        Matrix3s::identity() * i
+    }
+
+    fn compute_volume(&self) -> f64 {
+        4.0 * PI * self.radius * self.radius * self.radius / 3.0
+    }
+}
+
+impl MassProperties for Ellipsoid {
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let v = self.compute_volume();
+        let a2 = v * self.radii[0] * self.radii[0];
+        let b2 = v * self.radii[1] * self.radii[1];
+        let c2 = v * self.radii[2] * self.radii[2];
+        Matrix3s::from_diagonal(&Vec3s::new(
+            0.2 * (b2 + c2),
+            0.2 * (a2 + c2),
+            0.2 * (a2 + b2),
+        ))
+    }
+
+    fn compute_volume(&self) -> f64 {
+        4.0 * PI * self.radii[0] * self.radii[1] * self.radii[2] / 3.0
+    }
+}
+
+impl MassProperties for Capsule {
+    fn compute_volume(&self) -> f64 {
+        PI * self.radius * self.radius * ((self.half_length * 2.0) + self.radius * 4.0 / 3.0)
+    }
+
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let (r, hl) = (self.radius, self.half_length);
+        let v_cyl = r * r * (hl * 2.0) * PI;
+        let v_sph = r * r * r * PI * 4.0 / 3.0;
+        let h2 = hl * hl;
+        let r2 = r * r;
+        let ix = v_cyl * (h2 / 3. + r2 / 4.) + v_sph * (0.4 * r2 + h2 + 0.75 * r * hl);
+        let iz = (0.5 * v_cyl + 0.4 * v_sph) * r * r;
+        Matrix3s::from_diagonal(&Vec3s::new(ix, ix, iz))
+    }
+}
+
+impl MassProperties for Cone {
+    fn compute_volume(&self) -> f64 {
+        PI * self.radius * self.radius * (self.half_length * 2.0) / 3.0
+    }
+
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let (r, hl) = (self.radius, self.half_length);
+        let v = self.compute_volume();
+        let ix = v * (0.4 * hl * hl + 3.0 * r * r / 20.0);
+        let iz = 0.3 * v * r * r;
+        Matrix3s::from_diagonal(&Vec3s::new(ix, ix, iz))
+    }
+
+    fn compute_com(&self) -> Vec3s {
+        Vec3s::new(0.0, 0.0, -0.5 * self.half_length)
+    }
+}
+
+impl MassProperties for Cylinder {
+    fn compute_volume(&self) -> f64 {
+        PI * self.radius * self.radius * (self.half_length * 2.0)
+    }
+
+    fn compute_moment_of_inertia(&self) -> Matrix3s {
+        let (r, hl) = (self.radius, self.half_length);
+        let v = self.compute_volume();
+        let ix = v * (r * r / 4.0 + hl * hl / 3.0);
+        let iz = v * r * r / 2.0;
+        Matrix3s::from_diagonal(&Vec3s::new(ix, ix, iz))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructors_store_half_lengths() {
+        assert_eq!(Box::new(1.0, 2.0, 3.0).half_side, Vec3s::new(0.5, 1.0, 1.5));
+        assert_eq!(Capsule::new(0.1, 2.0).half_length, 1.0);
+        assert_eq!(Cone::new(0.1, 3.0).half_length, 1.5);
+        assert_eq!(
+            Cylinder::new(0.4, 1.0),
+            Cylinder {
+                radius: 0.4,
+                half_length: 0.5
+            }
+        );
+        assert_eq!(
+            Ellipsoid::new(1.0, 2.0, 3.0).radii,
+            Vec3s::new(1.0, 2.0, 3.0)
+        );
+        assert_eq!(Sphere::new(0.3).radius, 0.3);
+    }
+}

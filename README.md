@@ -15,6 +15,7 @@ These modules exist; everything else is planned.
 - `features`: normals, curvature, covariances, normal orientation.
 - `filter`: voxel downsampling, outlier removal, cropping.
 - `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
+- `collision`: shapes (primitives, convex hulls) and their mass properties, ported from rucoal and coal; queries follow.
 
 ## Python
 

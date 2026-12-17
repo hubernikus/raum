@@ -1,6 +1,6 @@
 # Benchmarks
 
-raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
+raum against its reference libraries (Open3D, small_gicp, KISS-Matcher, scipy, coal) on the same data, in the bench image that `./dev.sh` uses (in the slim `dev` image the reference rows skip).
 
 ## Run
 
@@ -60,6 +60,7 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `euclidean_clusters` | raum, scipy, Open3D, scikit-learn | tolerance half the median distance to the 30th neighbor; scipy: connected components of `query_pairs`, the exact reference (ARI reported against it); Open3D `cluster_dbscan` and scikit-learn `DBSCAN` with one minimum point, the same partition |
 | `region_growing` | raum | PCL's settings with 10 degrees and at least 100 points per region, normals from `k` built in setup; no Python package has PCL's region growing; on `scan` the ARI against the room's faces (points within 5 cm of one) |
 | `supervoxels` | raum | VCCS with voxels of side `voxel` and seeds of side `5 voxel`, PCL's importances, normals estimated inside the call; no Python package has PCL's supervoxels; on `scan` the undersegmentation error (Neubert and Protzel) and the boundary recall within `voxel` against the room's faces |
+| `convex_hull` | raum, coal, scipy | float32 points, hull with triangles (coal's `convexHull(points, True)`, scipy's Qhull with `Qt`); coal gets them as float64 in a `StdVec_Vec3s` built in setup. Reported: hull vertices |
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
