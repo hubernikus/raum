@@ -40,6 +40,8 @@ class Data:
     t_target_source: NDArray[np.float64] | None = None
     colors: NDArray[np.float32] | None = None
     target_colors: NDArray[np.float32] | None = None
+    # The ground-truth cluster of each point, -1 for noise; only clustering datasets have it.
+    labels: NDArray[np.int64] | None = None
 
     @property
     def is_pair(self) -> bool:
@@ -150,6 +152,26 @@ def scan_pair(n: int) -> Data:
     t[:3, 3] = [0.5, -0.3, 0.1]
     moved = transform(np.linalg.inv(t), source)
     return Data("scan_pair", moved, 0.1, target, t, texture(source), texture(target))
+
+
+# scikit-learn's HDBSCAN is quadratic in the points, so the clustering data stays small.
+BLOBS_POINTS_MAX = 20_000
+
+
+def blobs(n: int) -> Data:
+    """At most BLOBS_POINTS_MAX points: 8 Gaussian blobs and 5 % uniform noise, with labels.
+
+    The blobs have widths of 0.1 to 0.5 m and centers in a 10 m cube; the noise fills a 12 m one.
+    """
+    n = min(n, BLOBS_POINTS_MAX)
+    rng = np.random.default_rng(SEED)
+    centers, widths = rng.uniform(-5, 5, (8, 3)), rng.uniform(0.1, 0.5, 8)
+    labels = rng.integers(0, 8, n)
+    points = centers[labels] + rng.normal(size=(n, 3)) * widths[labels, None]
+    noise = n // 20
+    points[:noise] = rng.uniform(-6, 6, (noise, 3))
+    labels[:noise] = -1
+    return Data("blobs", points.astype(np.float32), 0.1, labels=labels)
 
 
 @dataclass(frozen=True)
@@ -316,6 +338,7 @@ SYNTHETIC: dict[str, Callable[[int], Data]] = {
     "plane": plane,
     "scan": scan,
     "scan_pair": scan_pair,
+    "blobs": blobs,
 }
 REAL: dict[str, Callable[[], Data]] = {
     "bunny": bunny,
