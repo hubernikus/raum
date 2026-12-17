@@ -118,10 +118,14 @@ fn match_features<'py>(
         Ok(shape[1])
     };
     let (ds, dt) = (width(source)?, width(target)?);
+    let wrong_shape = || {
+        PyValueError::new_err(format!(
+            "expected source and target of shape (N, {FPFH_BINS}) (FPFH) or (N, {SHOT_BINS}) \
+             (SHOT), got {ds} and {dt} columns"
+        ))
+    };
     if ds != dt {
-        return Err(PyValueError::new_err(format!(
-            "source has {ds} columns and target {dt}"
-        )));
+        return Err(wrong_shape());
     }
     let pairs = match ds {
         FPFH_BINS => py.detach(|| {
@@ -140,11 +144,7 @@ fn match_features<'py>(
                 max_ratio,
             )
         }),
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "expected {FPFH_BINS} (FPFH) or {SHOT_BINS} (SHOT) columns, got {ds}"
-            )));
-        }
+        _ => return Err(wrong_shape()),
     }
     .map_err(|e| py_err(&e))?;
     indices_array(py, pairs.as_flattened(), &[pairs.len(), 2])
