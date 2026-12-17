@@ -53,6 +53,7 @@ class Task:
     `calls` is how many operations one run performs; times are reported per operation.
     `runs`, when set, replaces the number of timed runs asked for on the command line.
     `metrics` turns the result of the last timed run into reported numbers.
+    `pair` and `scans` select the datasets: registration pairs, sequences of scans, or clouds.
     """
 
     name: str
@@ -61,6 +62,7 @@ class Task:
     metrics: Metrics | None = None
     runs: int | None = None
     impls: dict[str, Prepare] = field(default_factory=dict)
+    scans: bool = False
 
     def impl(self, lib: str) -> Callable[[Prepare], Prepare]:
         """Register the decorated function as the implementation of `lib`."""
@@ -75,9 +77,16 @@ class Task:
 TASKS: dict[str, Task] = {}
 
 
-def task(name: str, *, pair: bool = False, calls: int = 1, metrics: Metrics | None = None) -> Task:
+def task(
+    name: str,
+    *,
+    pair: bool = False,
+    calls: int = 1,
+    metrics: Metrics | None = None,
+    scans: bool = False,
+) -> Task:
     """Create a task and add it to TASKS."""
-    TASKS[name] = t = Task(name, pair, calls, metrics)
+    TASKS[name] = t = Task(name, pair, calls, metrics, scans=scans)
     return t
 
 

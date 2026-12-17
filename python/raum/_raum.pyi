@@ -207,3 +207,57 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
+# Pose graphs and multi-scan registration, exposed as raum.pipelines.
+@final
+class PoseGraph:
+    def __init__(
+        self,
+        nodes: _Array,
+        edges: _Array | None = None,
+        transformations: _Array | None = None,
+        information: _Array | None = None,
+        uncertain: Sequence[bool] | None = None,
+        confidence: _Array | None = None,
+    ) -> None: ...
+    @property
+    def nodes(self) -> NDArray[np.float64]: ...
+    @property
+    def edges(self) -> NDArray[np.int64]: ...
+    @property
+    def transformations(self) -> NDArray[np.float64]: ...
+    @property
+    def information(self) -> NDArray[np.float64]: ...
+    @property
+    def uncertain(self) -> NDArray[np.bool_]: ...
+    @property
+    def confidence(self) -> NDArray[np.float64]: ...
+
+def global_optimization(
+    pose_graph: PoseGraph,
+    *,
+    max_correspondence_distance: float = 0.075,
+    edge_prune_threshold: float = 0.25,
+    preference_loop_closure: float = 1.0,
+    reference_node: int | None = None,
+    max_iterations: int = 100,
+    max_iterations_lm: int = 20,
+) -> PoseGraph: ...
+def get_information_matrix(
+    source: PointCloud,
+    target: PointCloud,
+    max_correspondence_distance: float,
+    transformation: _Array | None = None,
+) -> NDArray[np.float64]: ...
+def multiway_registration(
+    scans: Sequence[PointCloud],
+    *,
+    max_correspondence_distance: float,
+    coarse_distance: float | None = None,
+    method: Literal["point_to_plane", "point_to_point", "gicp"] = "point_to_plane",
+    init: _Array | None = None,
+    max_iterations: int = 30,
+    edge_prune_threshold: float = 0.25,
+    preference_loop_closure: float = 1.0,
+    reference_node: int | None = 0,
+) -> PoseGraph: ...

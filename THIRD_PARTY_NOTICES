@@ -39,7 +39,7 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 Open3D 0.20.0, https://github.com/isl-org/Open3D
 License: MIT
-Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs
+Files: crates/raum/src/registration.rs, crates/raum/src/features/fpfh.rs, crates/raum/src/pipelines.rs
 
 The MIT License (MIT)
 

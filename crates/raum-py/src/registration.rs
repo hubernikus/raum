@@ -32,7 +32,7 @@ impl<'py, T: array::Dtype> FromPyObject<'_, 'py> for Num<T> {
     clippy::cast_possible_truncation,
     reason = "overflow is checked; the rest rounds as float32 storage does"
 )]
-fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
+pub(crate) fn f32_arg(Num(v): Num<f64>, name: &str) -> PyResult<f32> {
     let out = v as f32;
     if v.is_finite() && !out.is_finite() {
         return Err(PyValueError::new_err(format!("{name} overflows float32")));

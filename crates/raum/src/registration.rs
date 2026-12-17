@@ -474,7 +474,7 @@ pub fn preprocess(cloud: &PointCloud, voxel_size: f32, k: usize) -> Result<Point
     Ok(out)
 }
 
-fn per_segment(
+pub(crate) fn per_segment(
     source: &PointCloud,
     target: &PointCloud,
     tfs: &[Transform],
@@ -496,7 +496,7 @@ fn per_segment(
     }
 }
 
-fn segments<'a>(
+pub(crate) fn segments<'a>(
     source: &'a PointCloud,
     target: &'a PointCloud,
 ) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> + 'a {

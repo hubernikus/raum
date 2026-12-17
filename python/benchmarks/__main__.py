@@ -175,7 +175,7 @@ def parse() -> argparse.Namespace:
     p.add_argument("--tasks", default=",".join(TASKS), help="comma-separated, default all")
     p.add_argument(
         "--data",
-        default="scan,scan_pair",
+        default="scan,scan_pair,scan_sequence",
         help=f"comma-separated; synthetic {', '.join(SYNTHETIC)}; downloaded {', '.join(REAL)}",
     )
     p.add_argument("--points", type=int, default=200_000, help="points of synthetic data")
@@ -212,7 +212,8 @@ def main() -> int:
     for task_name in args.tasks.split(","):
         t = TASKS[task_name]
         for dataset in args.data.split(","):
-            if load(dataset, args.points).is_pair != t.pair:
+            d = load(dataset, args.points)
+            if (d.is_pair, d.is_scans) != (t.pair, t.scans):
                 continue
             for lib in t.impls:
                 if libs and lib not in libs:

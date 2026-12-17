@@ -12,8 +12,18 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmarks.data import Data, voxel_centroids
-from benchmarks.harness import Solve, Timed, need, registration, task
+from benchmarks.data import Data, rotation, voxel_centroids
+from benchmarks.harness import (
+    INIT_ROT_DEG,
+    INIT_TRANS,
+    SUCCESS_ROT_DEG,
+    SUCCESS_TRANS,
+    Solve,
+    Timed,
+    need,
+    registration,
+    task,
+)
 
 KNN_FEATURES = 20
 OUTLIER_STD = 2.0
@@ -673,3 +683,240 @@ def _region_raum(d: Data, _threads: int) -> Timed:
             cloud, angle_deg=REGION_ANGLE_DEG, min_size=REGION_MIN_SIZE
         )
     )
+
+
+# Pose graphs and multiway registration on sequences of scans. Every library starts from the
+# same initial poses: the ground truth of each scan but the first, perturbed as the
+# registration trials. Pose errors are against the ground truth, with the first scan fixed.
+MULTIWAY_COARSE = 3.0
+POSE_GRAPH_GAP = 4
+POSE_GRAPH_OUTLIERS = 0.3
+POSE_GRAPH_CORRESPONDENCES = 1000.0
+
+
+def perturbations(
+    n: int, diagonal_m: float, rng: np.random.Generator, rot_deg: float, trans: float
+) -> list[NDArray[np.float64]]:
+    """Return `n` rigid offsets rotating by `rot_deg` and moving by `trans` of the diagonal."""
+    out = []
+    for _ in range(n):
+        offset = np.eye(4)
+        offset[:3, :3] = rotation(rng.normal(size=3), rot_deg)
+        direction = rng.normal(size=3)
+        offset[:3, 3] = direction / np.linalg.norm(direction) * trans * diagonal_m
+        out.append(offset)
+    return out
+
+
+def scan_poses(d: Data) -> NDArray[np.float64]:
+    """Return the ground-truth poses of a sequence."""
+    if d.poses is None:
+        msg = f"{d.name} is not a sequence of scans"
+        raise ValueError(msg)
+    return d.poses
+
+
+def initial_poses(d: Data) -> NDArray[np.float64]:
+    """Return the initial poses: the ground truth, perturbed for every scan but the first."""
+    gt = scan_poses(d)
+    rng = np.random.default_rng(1)
+    offsets = perturbations(len(gt), d.diagonal_m, rng, INIT_ROT_DEG, INIT_TRANS)
+    return np.array([gt[0]] + [o @ p for o, p in zip(offsets[1:], gt[1:], strict=True)])
+
+
+def pose_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- (poses, edges kept)
+    """Return the median and largest pose errors, the success rate and the edges kept.
+
+    A scan succeeds within the thresholds of the registration trials.
+    """
+    poses, kept = result
+    errors = []
+    for p, t in zip(poses, scan_poses(d), strict=True):
+        diff = np.linalg.inv(t) @ p
+        cos = (np.trace(diff[:3, :3]) - 1) / 2
+        errors.append((np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))), np.linalg.norm(diff[:3, 3])))
+    e = np.array(errors)
+    ok = (e[:, 0] < SUCCESS_ROT_DEG) & (e[:, 1] < SUCCESS_TRANS * d.diagonal_m)
+    return {
+        "rot_err_deg": float(np.median(e[:, 0])),
+        "max_rot_err_deg": float(e[:, 0].max()),
+        "trans_err_m": float(np.median(e[:, 1])),
+        "max_trans_err_m": float(e[:, 1].max()),
+        "success_rate": float(ok.mean()),
+        "edges": float(kept),
+    }
+
+
+def noisy_pose_graph(d: Data) -> dict[str, Any]:
+    """Return a pose graph of the sequence's ground truth with noise and outlier loop closures.
+
+    Odometry joins consecutive scans, loop closures each scan to the next POSE_GRAPH_GAP; the
+    edges have 0.2 degree and 0.1 % noise, a POSE_GRAPH_OUTLIERS share of the loop closures
+    30 degrees and 20 %. Nodes start chained along the odometry.
+    """
+    gt = scan_poses(d)
+    rng = np.random.default_rng(2)
+    edges, tfs, infos, uncertain = [], [], [], []
+    for i in range(len(gt)):
+        for j in range(i + 1, min(i + 1 + POSE_GRAPH_GAP, len(gt))):
+            loop = j > i + 1
+            bad = loop and rng.random() < POSE_GRAPH_OUTLIERS
+            rot, trans = (30.0, 0.2) if bad else (0.2, 0.001)
+            [noise] = perturbations(1, d.diagonal_m, rng, rot, trans)
+            a = rng.normal(size=(6, 6))
+            info = a @ a.T + 6 * np.eye(6)
+            edges.append((i, j))
+            tfs.append(noise @ np.linalg.inv(gt[j]) @ gt[i])
+            infos.append(info * POSE_GRAPH_CORRESPONDENCES / info[5, 5])
+            uncertain.append(loop)
+    nodes = [gt[0]]
+    for (i, j), t in zip(edges, tfs, strict=True):
+        if j == i + 1:
+            nodes.append(nodes[i] @ np.linalg.inv(t))
+    return {
+        "nodes": np.array(nodes),
+        "edges": np.array(edges),
+        "transformations": np.array(tfs),
+        "information": np.array(infos),
+        "uncertain": uncertain,
+    }
+
+
+pose_graph = task("pose_graph", metrics=pose_metrics, scans=True)
+
+
+@pose_graph.impl("raum")
+def _pose_graph_raum(d: Data, _threads: int) -> Timed:
+    pipelines = raum_module().pipelines
+    graph = pipelines.PoseGraph(**noisy_pose_graph(d))
+
+    def run() -> tuple[NDArray[np.float64], int]:
+        out = pipelines.global_optimization(graph, reference_node=0)
+        return out.nodes, len(out.edges)
+
+    return Timed(run)
+
+
+def o3d_pose_graph(g: dict[str, Any]) -> Any:  # noqa: ANN401 -- Open3D is untyped
+    """Return an Open3D PoseGraph of the arrays `g`."""
+    reg = need("open3d").pipelines.registration
+    out = reg.PoseGraph()
+    for p in g["nodes"]:
+        out.nodes.append(reg.PoseGraphNode(p))
+    for (i, j), t, info, unc in zip(
+        g["edges"], g["transformations"], g["information"], g["uncertain"], strict=True
+    ):
+        out.edges.append(reg.PoseGraphEdge(int(i), int(j), t, info, uncertain=unc))
+    return out
+
+
+def o3d_optimize(graph: Any, corr: float) -> tuple[NDArray[np.float64], int]:  # noqa: ANN401 -- Open3D is untyped
+    """Optimize the Open3D `graph` in place as global_optimization with the first node fixed."""
+    o3d = need("open3d")
+    reg = o3d.pipelines.registration
+    o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
+    option = reg.GlobalOptimizationOption(
+        max_correspondence_distance=corr, edge_prune_threshold=0.25, reference_node=0
+    )
+    reg.global_optimization(
+        graph,
+        reg.GlobalOptimizationLevenbergMarquardt(),
+        reg.GlobalOptimizationConvergenceCriteria(),
+        option,
+    )
+    return np.array([np.asarray(n.pose) for n in graph.nodes]), len(graph.edges)
+
+
+@pose_graph.impl("open3d")
+def _pose_graph_o3d(d: Data, _threads: int) -> Timed:
+    g = noisy_pose_graph(d)
+    o3d_pose_graph(g)
+    # Open3D optimizes in place, so each run gets a fresh copy, built untimed.
+    graphs: list[Any] = []
+    return Timed(
+        lambda: o3d_optimize(graphs.pop(), 0.075),
+        reset=lambda: graphs.append(o3d_pose_graph(g)),
+    )
+
+
+def multiway_input(d: Data) -> tuple[list[NDArray[np.float64]], float, float]:
+    """Return the voxel centroids of every scan and the fine and coarse distances."""
+    fine = CORRESPONDENCE_VOXELS * d.voxel_m
+    return (
+        [voxel_centroids(s, d.voxel_m).astype(np.float64) for s in d.scans],
+        fine,
+        MULTIWAY_COARSE * fine,
+    )
+
+
+multiway = task("multiway", metrics=pose_metrics, scans=True)
+multiway.runs = 1
+
+
+@multiway.impl("raum")
+def _multiway_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    scans, fine, coarse = multiway_input(d)
+    clouds = [raum.PointCloud(s) for s in scans]
+    for c in clouds:
+        c.estimate_normals(knn=KNN_FEATURES)
+    init = initial_poses(d)
+
+    def run() -> tuple[NDArray[np.float64], int]:
+        out = raum.pipelines.multiway_registration(
+            clouds,
+            max_correspondence_distance=fine,
+            coarse_distance=coarse,
+            init=init,
+            max_iterations=MAX_ITERATIONS,
+        )
+        return out.nodes, len(out.edges)
+
+    return Timed(run)
+
+
+@multiway.impl("open3d")
+def _multiway_o3d(d: Data, _threads: int) -> Timed:
+    o3d = need("open3d")
+    reg = o3d.pipelines.registration
+    scans, fine, coarse = multiway_input(d)
+    clouds = [o3d_cloud(s.astype(np.float32)) for s in scans]
+    for c in clouds:
+        c.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(KNN_FEATURES))
+    init = initial_poses(d)
+    estimation = reg.TransformationEstimationPointToPlane()
+    criteria = reg.ICPConvergenceCriteria(max_iteration=MAX_ITERATIONS)
+
+    def pair(
+        i: int, j: int, guess: NDArray[np.float64]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        c = reg.registration_icp(clouds[i], clouds[j], coarse, guess, estimation, criteria)
+        f = reg.registration_icp(clouds[i], clouds[j], fine, c.transformation, estimation, criteria)
+        info = reg.get_information_matrix_from_point_clouds(
+            clouds[i], clouds[j], fine, f.transformation
+        )
+        return np.asarray(f.transformation), np.asarray(info)
+
+    def run() -> tuple[NDArray[np.float64], int]:
+        # Open3D's multiway registration tutorial, with raum's initial guesses: odometry from the
+        # relative initial poses, loop closures from the poses chained along the odometry.
+        n = len(clouds)
+        odometry = [pair(j - 1, j, np.linalg.inv(init[j]) @ init[j - 1]) for j in range(1, n)]
+        nodes = [init[0]]
+        for t, _ in odometry:
+            nodes.append(nodes[-1] @ np.linalg.inv(t))
+        graph = reg.PoseGraph()
+        for p in nodes:
+            graph.nodes.append(reg.PoseGraphNode(p))
+        for i in range(n):
+            for j in range(i + 1, n):
+                if j == i + 1:
+                    t, info = odometry[i]
+                else:
+                    t, info = pair(i, j, np.linalg.inv(nodes[j]) @ nodes[i])
+                    if info[5, 5] == 0:
+                        continue
+                graph.edges.append(reg.PoseGraphEdge(i, j, t, info, uncertain=j > i + 1))
+        return o3d_optimize(graph, fine)
+
+    return Timed(run)
