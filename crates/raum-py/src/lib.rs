@@ -7,6 +7,7 @@
 mod array;
 mod cluster;
 mod features;
+mod pipelines;
 mod region;
 mod registration;
 mod supervoxel;
@@ -728,6 +729,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cluster::register(m)?;
     features::register(m)?;
     region::register(m)?;
+    pipelines::register(m)?;
     supervoxel::register(m)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(write, m)?)

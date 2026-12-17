@@ -26,9 +26,11 @@ TIMEOUT_S = 60
 
 @dataclass(frozen=True)
 class Data:
-    """A cloud, or a registration pair whose source is `points`.
+    """A cloud, a registration pair whose source is `points`, or a sequence of scans.
 
     `t_target_source` is the 4x4 ground truth that maps source points into the target frame.
+    A sequence concatenates its scans in `points`, scan `i` at `offsets[i]:offsets[i + 1]` in
+    its own frame, and `poses[i]` is the 4x4 ground truth mapping it into the world.
     `voxel_m` is the dataset's downsampling resolution, used by the filter and registration tasks.
     `colors` and `target_colors` are `[N, 3]` colors in [0, 1] of a colored pair, else None.
     """
@@ -40,6 +42,8 @@ class Data:
     t_target_source: NDArray[np.float64] | None = None
     colors: NDArray[np.float32] | None = None
     target_colors: NDArray[np.float32] | None = None
+    offsets: NDArray[np.int64] | None = None
+    poses: NDArray[np.float64] | None = None
     # The ground-truth cluster of each point, -1 for noise; only clustering datasets have it.
     labels: NDArray[np.int64] | None = None
 
@@ -47,6 +51,19 @@ class Data:
     def is_pair(self) -> bool:
         """Whether this is a registration pair."""
         return self.target is not None
+
+    @property
+    def is_scans(self) -> bool:
+        """Whether this is a sequence of scans."""
+        return self.offsets is not None
+
+    @property
+    def scans(self) -> list[NDArray[np.float32]]:
+        """The scans of a sequence, each in its own frame."""
+        if self.offsets is None:
+            msg = f"{self.name} is not a sequence of scans"
+            raise ValueError(msg)
+        return [self.points[a:b] for a, b in zip(self.offsets[:-1], self.offsets[1:], strict=True)]
 
     @property
     def diagonal_m(self) -> float:
@@ -152,6 +169,37 @@ def scan_pair(n: int) -> Data:
     t[:3, 3] = [0.5, -0.3, 0.1]
     moved = transform(np.linalg.inv(t), source)
     return Data("scan_pair", moved, 0.1, target, t, texture(source), texture(target))
+
+
+def sequence(
+    name: str, scans: list[NDArray[np.float32]], poses: list[NDArray[np.float64]], voxel_m: float
+) -> Data:
+    """Return a sequence of `scans`, each in its own frame, posed into the world by `poses`."""
+    offsets = np.cumsum([0] + [len(s) for s in scans]).astype(np.int64)
+    return Data(name, np.concatenate(scans), voxel_m, offsets=offsets, poses=np.array(poses))
+
+
+SEQUENCE_VIEWS = 12
+SEQUENCE_RANGE_M = 6.0
+
+
+def scan_sequence(n: int) -> Data:
+    """Return the room seen from 12 viewpoints on an ellipse, each scan the points within 6 m of it.
+
+    Each scan samples the room anew, in the frame of a sensor 1.5 m high facing along the path.
+    """
+    rng = np.random.default_rng(SEED)
+    scans, poses = [], []
+    for i in range(SEQUENCE_VIEWS):
+        a = 2 * np.pi * i / SEQUENCE_VIEWS
+        t = np.eye(4)
+        t[:3, :3] = rotation(np.array([0.0, 0.0, 1.0]), np.degrees(a) + 90)
+        t[:3, 3] = [5 + 3 * np.cos(a), 4 + 2.5 * np.sin(a), 1.5]
+        pts = room(n, rng)
+        near = pts[np.linalg.norm(pts - t[:3, 3], axis=1) < SEQUENCE_RANGE_M]
+        scans.append(transform(np.linalg.inv(t), near))
+        poses.append(t)
+    return sequence("scan_sequence", scans, poses, 0.1)
 
 
 # scikit-learn's HDBSCAN is quadratic in the points, so the clustering data stays small.
@@ -291,9 +339,8 @@ def bunny() -> Data:
     return Data("bunny", ply(member(fetch(BUNNY), "bunny/reconstruction/bun_zipper.ply")), 0.002)
 
 
-def bunny_pair() -> Data:
-    """Range scans bun045 (source) and bun000 (target) of the bunny, aligned by bun.conf."""
-    tar = fetch(BUNNY)
+def bunny_poses(tar: Path) -> dict[str, NDArray[np.float64]]:
+    """Return the pose of each bunny scan from bun.conf."""
     poses = {}
     for line in member(tar, "bunny/data/bun.conf").read_text().splitlines():
         if line.startswith("bmesh"):
@@ -302,9 +349,34 @@ def bunny_pair() -> Data:
             # The quaternion is the conjugate of (x, y, z, w): only that aligns the scans to
             # 0.3 mm, against 3 cm as written.
             poses[name] = pose([tx, ty, tz], [-qx, -qy, -qz, qw])
+    return poses
+
+
+def bunny_pair() -> Data:
+    """Range scans bun045 (source) and bun000 (target) of the bunny, aligned by bun.conf."""
+    tar = fetch(BUNNY)
+    poses = bunny_poses(tar)
     source, target = (ply(member(tar, f"bunny/data/{n}")) for n in ("bun045.ply", "bun000.ply"))
     t = np.linalg.inv(poses["bun000.ply"]) @ poses["bun045.ply"]
     return Data("bunny_pair", source, 0.002, target, t)
+
+
+BUNNY_TURNTABLE = [
+    "bun000.ply",
+    "bun045.ply",
+    "bun090.ply",
+    "bun180.ply",
+    "bun270.ply",
+    "bun315.ply",
+]
+
+
+def bunny_scans() -> Data:
+    """Load the six turntable scans of the bunny, bun000 to bun315 in order, posed by bun.conf."""
+    tar = fetch(BUNNY)
+    poses = bunny_poses(tar)
+    scans = [ply(member(tar, f"bunny/data/{n}")) for n in BUNNY_TURNTABLE]
+    return sequence("bunny_scans", scans, [poses[n] for n in BUNNY_TURNTABLE], 0.002)
 
 
 def dragon() -> Data:
@@ -338,11 +410,13 @@ SYNTHETIC: dict[str, Callable[[int], Data]] = {
     "plane": plane,
     "scan": scan,
     "scan_pair": scan_pair,
+    "scan_sequence": scan_sequence,
     "blobs": blobs,
 }
 REAL: dict[str, Callable[[], Data]] = {
     "bunny": bunny,
     "bunny_pair": bunny_pair,
+    "bunny_scans": bunny_scans,
     "dragon": dragon,
     "lidar_pair": lidar_pair,
     "kitchen_pair": kitchen_pair,
@@ -356,7 +430,7 @@ def load(name: str, n: int) -> Data:
     path = CACHE / f"{name}.npz"
     if not path.exists():
         d = REAL[name]()
-        # A cloud stores an empty target and ground truth.
+        # A cloud stores an empty target and ground truth, a non-sequence empty offsets.
         tmp = path.with_suffix(".part.npz")
         np.savez(
             tmp,
@@ -364,16 +438,21 @@ def load(name: str, n: int) -> Data:
             voxel_m=np.float64(d.voxel_m),
             target=np.empty((0, 3), np.float32) if d.target is None else d.target,
             t_target_source=np.empty(0) if d.t_target_source is None else d.t_target_source,
+            offsets=np.empty(0, np.int64) if d.offsets is None else d.offsets,
+            poses=np.empty(0) if d.poses is None else d.poses,
         )
         tmp.rename(path)
     with np.load(path) as z:
         pair = len(z["target"]) > 0
+        scans = "offsets" in z and len(z["offsets"]) > 0
         return Data(
             name,
             z["points"],
             float(z["voxel_m"]),
             z["target"] if pair else None,
             rigid(z["t_target_source"]) if pair else None,
+            offsets=z["offsets"] if scans else None,
+            poses=np.array([rigid(p) for p in z["poses"]]) if scans else None,
         )
 
 

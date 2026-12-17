@@ -29,6 +29,7 @@ It exits with 1 when a measurement raised; a library or binding that is not inst
   Only the alignment is timed, one run of the 10 trials after the warm-up; normals and covariances are built in setup, and so is small_gicp's target tree or voxel map (raum and Open3D build theirs inside the call).
   Reported: median rotation error (degrees), translation error and RMSE (metres, of the source points under the estimate against under the ground truth), and the success rate (rotation below 1 degree and translation below 0.5 % of the diagonal).
   Convergence criteria are each library's defaults, with at most 30 iterations.
+- Sequences (`pose_graph`, `multiway`): reported are the median and largest rotation and translation errors of the scan poses against the ground truth with the first scan fixed, the share of scans within the registration success thresholds, and the edges kept after pruning.
 
 ## Tasks
 
@@ -59,6 +60,8 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `shot_matching` | raum | ISS keypoints and SHOT signatures within 10 `voxel` of both voxel-centroid clouds (normals from `k` built in setup) and mutual matching; no Python package has PCL's SHOT. Reported as `feature_matching` |
 | `euclidean_clusters` | raum, scipy, Open3D, scikit-learn | tolerance half the median distance to the 30th neighbor; scipy: connected components of `query_pairs`, the exact reference (ARI reported against it); Open3D `cluster_dbscan` and scikit-learn `DBSCAN` with one minimum point, the same partition |
 | `region_growing` | raum | PCL's settings with 10 degrees and at least 100 points per region, normals from `k` built in setup; no Python package has PCL's region growing; on `scan` the ARI against the room's faces (points within 5 cm of one) |
+| `pose_graph` | raum, Open3D | on sequences: a graph of the ground-truth poses with odometry and loop closures to the next 4 scans, edges with 0.2 degree and 0.1 % noise and 30 % of the loop closures off by 30 degrees and 20 %, random information matrices of 1000 correspondences; Levenberg-Marquardt with the line process, first node fixed; Open3D optimizes in place, so each run gets a fresh copy built untimed |
+| `multiway` | raum, Open3D | on sequences: Open3D's multiway registration tutorial on the voxel centroids with normals from `k`, point-to-plane ICP within 3 `corr` then `corr` for every pair, information matrices, then the pose graph optimization; both start from the same initial poses (ground truth perturbed as the registration trials, first scan exact), odometry from them and loop closures from the poses chained along the odometry |
 | `dbscan` | raum, scikit-learn | `eps = 0.3 m`, `min_samples = 10`; scikit-learn gets float64 points |
 | `hdbscan` | raum, scikit-learn | `min_cluster_size = 20`; scikit-learn's minimum spanning tree (Prim's) is quadratic, raum's (Borůvka on the kd-tree) is not |
 | `kmeans` | raum, scikit-learn | 8 clusters, each library's own k-means++ with seed 0, one run; the seeds differ, so do the results |
@@ -76,7 +79,7 @@ raum takes the initial guess as float32.
 
 ## Data
 
-Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart, colored by a smooth texture painted on the room).
+Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels), `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart, colored by a smooth texture painted on the room) and `scan_sequence` (12 samplings seen from points on an ellipse through the room, each the points within 6 m, posed by the ground truth).
 `blobs` (at most 20 000 points, since scikit-learn's HDBSCAN and OPTICS are quadratic) holds 8 Gaussian blobs 0.1 to 0.5 m wide and 5 % uniform noise, with ground-truth labels.
 CI uses only these.
 
@@ -86,7 +89,7 @@ Nothing is ever stored in the repository.
 
 | dataset | source | licence |
 |---|---|---|
-| `bunny`, `bunny_pair` (scans bun045 to bun000, poses from bun.conf) | [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/) | research use, acknowledge the Stanford Computer Graphics Laboratory; no commercial use |
+| `bunny`, `bunny_pair` (scans bun045 to bun000, poses from bun.conf), `bunny_scans` (the six turntable scans bun000 to bun315) | [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/) | research use, acknowledge the Stanford Computer Graphics Laboratory; no commercial use |
 | `dragon` | Stanford 3D Scanning Repository | as `bunny` |
 | `lidar_pair` | [small_gicp](https://github.com/koide3/small_gicp) test data at a pinned commit, with its ground truth | MIT |
 | `kitchen_pair` (fragments 1 to 0 of 7-scenes-redkitchen, pose from gt.log) | [3DMatch](https://3dmatch.cs.princeton.edu/) | 7-Scenes: non-commercial use only |

@@ -401,22 +401,33 @@ pub fn compose<'a>(transforms: impl IntoIterator<Item = &'a Transform>) -> Trans
     acc.cast::<f32>()
 }
 
-/// The rigid transform of a homogeneous 4x4 matrix, checked in f64 before rounding to f32.
+/// The rigid transform of a homogeneous 4x4 matrix, checked as [`isometry_from_matrix`]
+/// before rounding to f32.
+///
+/// # Errors
+/// As [`isometry_from_matrix`], and [`Error::Transform`] when the translation overflows f32.
+pub fn transform_from_matrix<T: Scalar + Into<f64>>(m: &Matrix4<T>) -> Result<Transform> {
+    let tf = isometry_from_matrix(&m.map(Into::<f64>::into))?.cast::<f32>();
+    if tf.translation.vector.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Transform("translation overflows float32".into()));
+    }
+    Ok(tf)
+}
+
+/// The f64 rigid transform of a homogeneous 4x4 matrix.
 ///
 /// Each entry of `RᵀR - I` for the upper-left 3x3 block `R` may reach 7e-4; `R` is then
 /// replaced by the nearest rotation.
 ///
 /// # Errors
-/// [`Error::Transform`] unless the matrix is finite, its translation fits f32, its last row
-/// is `[0, 0, 0, 1]` within 1e-5 and its upper-left 3x3 block is a proper rotation within
-/// 7e-4.
-pub fn transform_from_matrix<T: Scalar + Into<f64>>(m: &Matrix4<T>) -> Result<Transform> {
+/// [`Error::Transform`] unless the matrix is finite, its last row is `[0, 0, 0, 1]` within
+/// 1e-5 and its upper-left 3x3 block is a proper rotation within 7e-4.
+pub fn isometry_from_matrix(m: &Matrix4<f64>) -> Result<Isometry3<f64>> {
     // Ground-truth poses from chained SLAM drift off orthonormal: the 3DMatch benchmark gt.log
     // files reach 5.1e-4 (7-scenes-redkitchen), far above their print precision. 7e-4 accepts
     // them and still rejects a 1e-3 shear or scale.
     const ROT_TOL: f64 = 7e-4;
     const ROW_TOL: f64 = 1e-5;
-    let m = m.map(Into::<f64>::into);
     if m.iter().any(|v| !v.is_finite()) {
         return Err(Error::Transform("not finite".into()));
     }
@@ -434,11 +445,7 @@ pub fn transform_from_matrix<T: Scalar + Into<f64>>(m: &Matrix4<T>) -> Result<Tr
     };
     let rotation = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(u * v_t));
     let translation = Translation3::from(m.fixed_view::<3, 1>(0, 3).into_owned());
-    let tf = Isometry3::from_parts(translation, rotation).cast::<f32>();
-    if tf.translation.vector.iter().any(|v| !v.is_finite()) {
-        return Err(Error::Transform("translation overflows float32".into()));
-    }
-    Ok(tf)
+    Ok(Isometry3::from_parts(translation, rotation))
 }
 
 impl PointCloud {
