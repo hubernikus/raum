@@ -197,14 +197,14 @@ fn settings(
         },
         "symmetric" => Method::Symmetric,
         "colored" => Method::Colored { lambda_geometric },
-        "ndt" => Method::Ndt {
+        "normal_distributions" => Method::Ndt {
             voxel_size,
             neighbors,
         },
         m => {
             return Err(PyValueError::new_err(format!(
                 "unknown method {m:?}; use point_to_point, point_to_plane, gicp, vgicp, \
-                 symmetric, colored or ndt"
+                 symmetric, colored or normal_distributions"
             )));
         }
     };
@@ -275,9 +275,10 @@ fn single(cloud: &PointCloud, name: &str) -> PyResult<()> {
 /// `estimate_covariances(knn=..., plane_epsilon=1e-3)`), `symmetric` (Rusinkiewicz's symmetric
 /// ICP, needs normals of both clouds), `colored` (Park et al.'s colored ICP as `Open3D`, needs
 /// target normals and colors of both clouds; the geometric term weighs `lambda_geometric`, the
-/// photometric one the rest) or `ndt` (normal distributions transform against the Gaussians of
-/// the target points per voxel); `vgicp` and `ndt` search the voxel map of side `voxel_size`
-/// metres in the 1, 7 or 27 `voxel_neighbors`. Correspondences lie within
+/// photometric one the rest) or `normal_distributions` (NDT, the normal distributions
+/// transform against the Gaussians of the target points per voxel); `vgicp` and
+/// `normal_distributions` search the voxel map of side `voxel_size` metres in the 1, 7 or 27
+/// `voxel_neighbors`. Correspondences lie within
 /// `max_correspondence_distance` metres, inclusive. `optimizer` is `gauss_newton`,
 /// `levenberg_marquardt` (`small_gicp`'s default) or `closed_form` (point-to-point only, as
 /// `Open3D`). `kernel` is `huber`, `cauchy`, `geman_mcclure`, `tukey` or `welsch` with scale

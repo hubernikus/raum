@@ -113,7 +113,13 @@ class RegistrationResult:
     def degenerate_directions(self) -> int: ...
 
 type _Method = Literal[
-    "point_to_point", "point_to_plane", "gicp", "vgicp", "symmetric", "colored", "ndt"
+    "point_to_point",
+    "point_to_plane",
+    "gicp",
+    "vgicp",
+    "symmetric",
+    "colored",
+    "normal_distributions",
 ]
 type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
 type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]

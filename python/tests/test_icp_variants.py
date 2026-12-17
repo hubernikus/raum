@@ -70,7 +70,7 @@ def errors(t: np.ndarray, want: np.ndarray) -> tuple[float, float]:
     )
 
 
-@pytest.mark.parametrize("method", ["symmetric", "colored", "ndt"])
+@pytest.mark.parametrize("method", ["symmetric", "colored", "normal_distributions"])
 @pytest.mark.parametrize("optimizer", ["gauss_newton", "levenberg_marquardt"])
 def test_new_methods_register_the_scans(
     pair: tuple[raum.PointCloud, raum.PointCloud], method: str, optimizer: str
@@ -88,7 +88,7 @@ def test_new_methods_register_the_scans(
         voxel_neighbors=7,
     )
     rot, trans = errors(r.transformation, TRUTH)
-    tol = 0.5 if method == "ndt" else 0.2
+    tol = 0.5 if method == "normal_distributions" else 0.2
     assert r.converged
     assert rot < tol
     assert trans < tol / 50
@@ -144,7 +144,9 @@ def test_bad_input_raises(pair: tuple[raum.PointCloud, raum.PointCloud]) -> None
     with pytest.raises(ValueError, match="unknown method"):
         icp(src, tgt, max_correspondence_distance=MAX_DIST, method="pcl")  # ty: ignore[invalid-argument-type]
     # NDT needs no attributes.
-    assert icp(bare, bare, max_correspondence_distance=MAX_DIST, method="ndt").converged
+    assert icp(
+        bare, bare, max_correspondence_distance=MAX_DIST, method="normal_distributions"
+    ).converged
 
 
 def o3d_cloud(c: raum.PointCloud) -> object:
@@ -206,7 +208,7 @@ def test_ndt_matches_open3d_accuracy(pair: tuple[raum.PointCloud, raum.PointClou
         src,
         tgt,
         max_correspondence_distance=MAX_DIST,
-        method="ndt",
+        method="normal_distributions",
         voxel_size=voxel,
         voxel_neighbors=7,
         max_iterations=100,
