@@ -183,7 +183,8 @@ impl Header {
             scale,
             offset,
             evlrs,
-            adjusted: u16_at(6) & 1 != 0,
+            // Bit 0 is defined since LAS 1.2; before, the field is reserved.
+            adjusted: minor >= 2 && u16_at(6) & 1 != 0,
             laz,
         })
     }
@@ -1513,6 +1514,17 @@ mod tests {
         valid_end.extend_from_slice(&laz[offset..offset + 8]);
         valid_end[offset..offset + 8].copy_from_slice(&(-1_i64).to_le_bytes());
         assert_same(&read_bytes(&valid_end).unwrap(), &pc);
+    }
+
+    #[test]
+    fn gps_time_type_bit_is_ignored_before_las_1_2() {
+        let pc = without(&sample(20), &[PointCloud::COLORS]);
+        let mut b = bytes_of(&pc, false);
+        b[6] |= 1;
+        assert_eq!(b[104], 1);
+        assert_same(&read_bytes(&repack(&b, 1, 1, 0)).unwrap(), &pc);
+        let back = read_bytes(&repack(&b, 2, 1, 0)).unwrap();
+        assert!(back.attribute(ADJUSTED_GPS_TIME_S).is_some());
     }
 
     #[test]
