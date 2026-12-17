@@ -211,6 +211,29 @@ def compute_faster_pfh_feature(
 def match_features(
     source: _Array, target: _Array, *, mutual: bool = True, max_ratio: float | None = None
 ) -> NDArray[np.int64]: ...
+def compute_iss_keypoints(
+    cloud: PointCloud,
+    *,
+    salient_radius: float | None = None,
+    non_max_radius: float | None = None,
+    gamma_21: float = 0.975,
+    gamma_32: float = 0.975,
+    min_neighbors: int = 5,
+) -> NDArray[np.int64]: ...
+def compute_harris_keypoints(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    threshold: float = 0.0,
+    response: Literal["harris", "noble", "lowe", "tomasi", "curvature"] = "harris",
+) -> NDArray[np.int64]: ...
+def compute_shot_feature(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    lrf_radius: float | None = None,
+    indices: _Array | None = None,
+) -> NDArray[np.float32]: ...
 
 # Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
 def euclidean_clusters(

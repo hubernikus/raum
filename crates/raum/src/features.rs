@@ -1,5 +1,6 @@
 //! Local surface features: per-point covariances, normals, curvature and normal orientation,
 //! and FPFH signatures with their matching for global registration.
+//! ISS and Harris 3D keypoints and SHOT signatures serve the same purpose.
 //!
 //! Every feature is computed from the neighbourhood of a point, found by a [`Search`] within
 //! the point's batch segment; the neighbourhood includes the point itself.
@@ -17,6 +18,8 @@
 //! line and their curvature 0.
 
 mod fpfh;
+mod keypoints;
+mod shot;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -27,6 +30,8 @@ use crate::core::{Attribute, Buffer, Error, PointCloud, Result};
 use crate::spatial::{KdTree, Neighbor, NeighborLists, UNBOUNDED, radius2};
 
 pub use self::fpfh::{FPFH_BINS, FasterPfh, Keypoints, faster_pfh, fpfh, match_features};
+pub use self::keypoints::{Harris, HarrisResponse, Iss, harris_keypoints, iss_keypoints};
+pub use self::shot::{SHOT_BINS, Shot, shot};
 
 /// The curvature attribute, f32 `[N]`, written by [`estimate_normals`].
 pub const CURVATURE: &str = "curvature";
@@ -69,6 +74,27 @@ impl Search {
         let tree = KdTree::from_cloud(cloud)?;
         let (k, r2) = self.bounds(&tree)?;
         tree.map_own(cloud, k, r2, f)
+    }
+
+    /// [`Search::map`] for the points `indices` only, in their order.
+    ///
+    /// # Errors
+    /// As [`Search::neighbors`]; [`Error::Value`] when an index is out of bounds.
+    pub(crate) fn map_at<T: Send>(
+        self,
+        cloud: &PointCloud,
+        indices: &[u32],
+        f: impl Fn(usize, &[Neighbor]) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        if let Some(&i) = indices.iter().find(|&&i| i as usize >= cloud.len()) {
+            return Err(Error::Value(format!(
+                "index {i} out of bounds for {} points",
+                cloud.len()
+            )));
+        }
+        let tree = KdTree::from_cloud(cloud)?;
+        let (k, r2) = self.bounds(&tree)?;
+        tree.map_at(cloud, indices, k, r2, f)
     }
 
     /// The count limit and squared radius of the search in `tree`.
@@ -530,6 +556,24 @@ mod tests {
         }
         assert!(matches!(
             Search::Radius(-1.0).map(&cloud, |_, _| ()),
+            Err(Error::Value(_))
+        ));
+    }
+
+    #[test]
+    fn map_at_sees_the_same_neighbors_as_map() {
+        let xyz: Vec<f32> = (0..50_u8)
+            .flat_map(|i| [f32::from(i % 7), f32::from(i / 7), 0.0])
+            .collect();
+        let cloud = PointCloud::batched(xyz, vec![0, 20, 50]).unwrap();
+        let search = Search::Hybrid { radius: 1.5, k: 4 };
+        let f = |i: usize, nb: &[Neighbor]| (i, nb.iter().map(|n| n.index).collect::<Vec<_>>());
+        let all = search.map(&cloud, f).unwrap();
+        let some = [49, 0, 19, 20, 19];
+        let at = search.map_at(&cloud, &some, f).unwrap();
+        assert_eq!(at, some.map(|i| all[i as usize].clone()));
+        assert!(matches!(
+            search.map_at(&cloud, &[50], f),
             Err(Error::Value(_))
         ));
     }
