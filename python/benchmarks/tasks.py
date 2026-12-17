@@ -1072,7 +1072,9 @@ def _(d: Data, _threads: int) -> Timed:
 @mesh_watertight.impl("open3d")
 def _(d: Data, _threads: int) -> Timed:
     mesh = o3d_mesh(*mesh_of(d))
-    return Timed(mesh.is_watertight)
+    # Its is_watertight also tests every pair of triangles for intersection, which does not end
+    # on 400k triangles; these are the parts raum's test has.
+    return Timed(lambda: mesh.is_edge_manifold(allow_boundary_edges=False) and mesh.is_orientable())
 
 
 @mesh_watertight.impl("trimesh")
