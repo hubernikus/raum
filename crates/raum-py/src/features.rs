@@ -97,7 +97,8 @@ fn compute_faster_pfh_feature<'py>(
 /// nearest distance is at most `max_ratio` (in `(0, 1]`) times the second nearest.
 /// KISS-Matcher queries from the smaller cloud with both tests, `max_ratio = sqrt(0.9)` and
 /// a squared feature distance of at most 900.
-/// The search is exact. Runs without the GIL.
+/// The search is exact and its result does not depend on the number of threads. Runs without
+/// the GIL.
 #[pyfunction]
 #[pyo3(signature = (source, target, *, mutual = true, max_ratio = None))]
 fn match_features<'py>(

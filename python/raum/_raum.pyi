@@ -214,3 +214,19 @@ def compute_shot_feature(
     lrf_radius: float | None = None,
     indices: _Array | None = None,
 ) -> NDArray[np.float32]: ...
+
+# Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
+def euclidean_clusters(
+    cloud: PointCloud, tolerance: float, *, min_size: int = 1, max_size: int | None = None
+) -> NDArray[np.int32]: ...
+def region_growing(
+    cloud: PointCloud,
+    *,
+    k: int = 30,
+    angle_deg: float = 30.0,
+    curvature_threshold: float | None = 0.05,
+    residual_threshold: float | None = None,
+    smooth_mode: bool = True,
+    min_size: int = 1,
+    max_size: int | None = None,
+) -> NDArray[np.int32]: ...
