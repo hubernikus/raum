@@ -43,14 +43,23 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `voxel_downsample` | raum, Open3D, small_gicp | `voxel`; Open3D's grid starts at the minimum bound, raum's and small_gicp's at the origin, so its point count differs |
 | `statistical_outliers` | raum, Open3D | `k`, 2 standard deviations |
 | `ply_*`, `pcd_*` | raum, Open3D | binary positions; Open3D writes PLY as float64 |
+| `las_*`, `laz_*` | raum, laspy (lazrs) | positions; raum writes a power-of-two scale per axis, laspy 0.1 mm |
+| `e57_read` | raum, pye57 | positions of one scan written by pye57 |
 | `icp_point` | raum, Open3D, small_gicp | `corr`; raum Gauss-Newton, Open3D closed form (SVD), small_gicp Levenberg-Marquardt |
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `icp_symmetric` | raum, Open3D | `corr`, normals of both clouds from `k`; both minimize the symmetric objective, raum Gauss-Newton about the pair midpoints, Open3D its half-angle linearization |
+| `icp_colored` | raum, Open3D | `corr`, target normals from `k`, voxel means of the colors, `lambda_geometric` 0.968; only pairs with colors (`scan_pair`) |
+| `ndt` | raum, Open3D | voxel side `corr`, the 7 voxels around the point; raum the best voxel within `corr` with a Cauchy kernel of scale 2 on the Mahalanobis distance (its documented advice; without it, 1 % outliers pull plain least squares off), Open3D the sum of those within a squared Mahalanobis distance of 9, on a grid shifted by half a voxel (see `raum.registration`) |
 | `fpfh` | raum, Open3D | voxel centroids with raum's normals from `k`, hybrid search of at most 100 neighbors within 5 `voxel`; raum counts points at exactly the radius, Open3D does not |
 | `feature_matching` | raum, KISS-Matcher | Faster-PFH of both voxel-centroid clouds (normals within 3 `voxel`, histograms within 5) and mutual matching with KISS-Matcher's ratio test; KISS-Matcher's `match` also prunes the matches (ROBIN) inside the timed call. Datasets with voxels below 5 mm are scaled by 10 for both, as KISS-Matcher refuses them. Reported: correspondences and the fraction within 2 voxels under the ground truth |
+| `iss_keypoints` | raum, Open3D | ISS keypoints of the voxel centroids with salient and non-max radii of 6 and 4 `voxel` (Open3D's factors of the resolution); raum counts points at exactly a radius, Open3D does not |
+| `harris_keypoints` | raum | Harris 3D keypoints of the voxel centroids within 4 `voxel`, threshold 1e-4, normals from `k` built in setup; no Python package has PCL's `HarrisKeypoint3D` |
+| `shot_matching` | raum | ISS keypoints and SHOT signatures within 10 `voxel` of both voxel-centroid clouds (normals from `k` built in setup) and mutual matching; no Python package has PCL's SHOT. Reported as `feature_matching` |
 | `euclidean_clusters` | raum, scipy, Open3D, scikit-learn | tolerance half the median distance to the 30th neighbor; scipy: connected components of `query_pairs`, the exact reference (ARI reported against it); Open3D `cluster_dbscan` and scikit-learn `DBSCAN` with one minimum point, the same partition |
 | `region_growing` | raum | PCL's settings with 10 degrees and at least 100 points per region, normals from `k` built in setup; no Python package has PCL's region growing; on `scan` the ARI against the room's faces (points within 5 cm of one) |
+| `supervoxels` | raum | VCCS with voxels of side `voxel` and seeds of side `5 voxel`, PCL's importances, normals estimated inside the call; no Python package has PCL's supervoxels; on `scan` the undersegmentation error (Neubert and Protzel) and the boundary recall within `voxel` against the room's faces |
 
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
@@ -58,7 +67,7 @@ raum takes the initial guess as float32.
 
 ## Data
 
-Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart).
+Synthetic data is generated on the fly (`--points`, default 200000): `sphere`, `plane`, `scan` (a 10 x 8 x 3 m room with a ball, 1 cm noise, 1 % outliers, 0.1 m voxels) and `scan_pair` (two samplings of it overlapping in 4 m, 10 degrees apart, colored by a smooth texture painted on the room).
 CI uses only these.
 
 Real data is downloaded on first use into `RAUM_BENCH_CACHE` (default `~/.cache/raum-bench`, which `dev.sh` mounts), checked against pinned sha256 sums and converted to `.npz`.

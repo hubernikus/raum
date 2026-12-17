@@ -109,8 +109,18 @@ class RegistrationResult:
     def rotation_eigenvalues(self) -> NDArray[np.float64]: ...
     @property
     def translation_eigenvalues(self) -> NDArray[np.float64]: ...
+    @property
+    def degenerate_directions(self) -> int: ...
 
-type _Method = Literal["point_to_point", "point_to_plane", "gicp", "vgicp"]
+type _Method = Literal[
+    "point_to_point",
+    "point_to_plane",
+    "gicp",
+    "vgicp",
+    "symmetric",
+    "colored",
+    "normal_distributions",
+]
 type _Optimizer = Literal["gauss_newton", "levenberg_marquardt", "closed_form"]
 type _Kernel = Literal["huber", "cauchy", "geman_mcclure", "tukey", "welsch"]
 
@@ -131,6 +141,8 @@ def icp(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> RegistrationResult: ...
 def icp_batch(
     source: PointCloud,
@@ -149,6 +161,8 @@ def icp_batch(
     relative_rmse: float = 1e-6,
     voxel_size: float = 1.0,
     voxel_neighbors: Literal[1, 7, 27] = 1,
+    lambda_geometric: float = 0.968,
+    degeneracy_threshold: float = 0.0,
 ) -> list[RegistrationResult]: ...
 def evaluate_registration(
     source: PointCloud,
@@ -159,10 +173,16 @@ def evaluate_registration(
 def preprocess_points(
     cloud: PointCloud | _Array, voxel_size: float, *, knn: int = 10
 ) -> PointCloud: ...
-def read(path: str | PathLike[str]) -> PointCloud: ...
+def read(path: str | PathLike[str], *, origin: _Array | None = None) -> PointCloud: ...
 
 # Keyword-only, so shadowing the builtin is harmless; the name matches the docs.
-def write(path: str | PathLike[str], cloud: PointCloud, *, ascii: bool = False) -> None: ...  # noqa: A002
+def write(
+    path: str | PathLike[str],
+    cloud: PointCloud,
+    *,
+    ascii: bool = False,  # noqa: A002
+    origin: _Array | None = None,
+) -> None: ...
 
 # Filters, exposed as raum.filter; each returns the new cloud and int64 source indices.
 def voxel_downsample(
@@ -191,6 +211,29 @@ def compute_faster_pfh_feature(
 def match_features(
     source: _Array, target: _Array, *, mutual: bool = True, max_ratio: float | None = None
 ) -> NDArray[np.int64]: ...
+def compute_iss_keypoints(
+    cloud: PointCloud,
+    *,
+    salient_radius: float | None = None,
+    non_max_radius: float | None = None,
+    gamma_21: float = 0.975,
+    gamma_32: float = 0.975,
+    min_neighbors: int = 5,
+) -> NDArray[np.int64]: ...
+def compute_harris_keypoints(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    threshold: float = 0.0,
+    response: Literal["harris", "noble", "lowe", "tomasi", "curvature"] = "harris",
+) -> NDArray[np.int64]: ...
+def compute_shot_feature(
+    cloud: PointCloud,
+    *,
+    radius: float,
+    lrf_radius: float | None = None,
+    indices: _Array | None = None,
+) -> NDArray[np.float32]: ...
 
 # Region segmentation, exposed as raum.segment; each returns [N] int32 labels, -1 unassigned.
 def euclidean_clusters(
@@ -207,3 +250,27 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
+# Supervoxels, exposed as raum.segment.
+class SupervoxelGraph:
+    def __len__(self) -> int: ...
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def offsets(self) -> NDArray[np.int64]: ...
+    @property
+    def centroids(self) -> NDArray[np.float32]: ...
+    @property
+    def normals(self) -> NDArray[np.float32]: ...
+    @property
+    def edges(self) -> NDArray[np.int64]: ...
+
+def supervoxels(
+    cloud: PointCloud,
+    voxel_size: float,
+    seed_size: float,
+    *,
+    spatial_importance: float = 0.4,
+    normal_importance: float = 1.0,
+    color_importance: float = 0.1,
+) -> SupervoxelGraph: ...
