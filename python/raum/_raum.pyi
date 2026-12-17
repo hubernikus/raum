@@ -227,6 +227,7 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
 # RANSAC primitive fitting, exposed as raum.segment; float64 parameters, int64 inlier indices.
 type _Primitive = Literal["plane", "sphere", "cylinder", "cone", "torus"]
 
