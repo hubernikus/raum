@@ -4,9 +4,10 @@
 //! # Algorithm
 //! Each hypothesis is a [`Model`] through a minimal random sample of the candidate points; it
 //! scores the number of inliers, ties going to the smaller sum of squared distances, then to
-//! the earlier hypothesis. The best hypothesis is refined by least squares on its inliers
-//! (planes by PCA, the others by Levenberg-Marquardt on the geometric distance), and the
-//! inliers are selected again with the refined model.
+//! the earlier hypothesis. Each new best hypothesis is refined by least squares on its inliers
+//! (planes by PCA, the others by Levenberg-Marquardt on the geometric distance), its inliers
+//! are selected again with the refined model, and both steps repeat until the set settles; the
+//! refined inlier count drives the stopping criterion (LO-RANSAC).
 //!
 //! The minimal samples follow Schnabel, Wahl and Klein, "Efficient RANSAC for Point-Cloud
 //! Shape Detection" (2007): a plane from 3 points, a sphere from 4 points, a cylinder from 2
@@ -31,7 +32,7 @@
 //! Hypothesis `i` draws its sample from its own generator seeded by [`Settings::seed`] and
 //! `i`. Hypotheses run in parallel in batches of [`BATCH`]; after each batch the number of
 //! hypotheses needed for [`Settings::probability`] is updated as in `Open3D`,
-//! `ln(1 - p) / ln(1 - w^s)` for inlier ratio `w` and sample size `s`. Results therefore do not
+//! `ln(1 - p) / ln(1 - w^s)` for the refined inlier ratio `w` and sample size `s`. Results therefore do not
 //! depend on the number of threads, and sums run in fixed chunks for the same reason.
 
 use std::str::FromStr;
@@ -610,11 +611,21 @@ impl Test {
         (d <= self.threshold && angle_ok).then_some(d)
     }
 
-    /// The number of inliers of `model` and the sum of their squared distances.
-    fn score(&self, model: &Model, c: &Candidates) -> (usize, f64) {
-        (0..c.points.len())
-            .filter_map(|i| self.inlier(model, c, i))
-            .fold((0, 0.0), |(n, s), d| (n + 1, s + d * d))
+    /// The number of inliers of `model` and the sum of their squared distances, or `None` as
+    /// soon as fewer than `floor` inliers are reachable: such a model cannot beat a best one with
+    /// `floor` inliers, so skipping the rest changes no result and saves most of the work.
+    fn score(&self, model: &Model, c: &Candidates, floor: usize) -> Option<(usize, f64)> {
+        let n = c.points.len();
+        let (mut count, mut sse) = (0, 0.0);
+        for i in 0..n {
+            if let Some(d) = self.inlier(model, c, i) {
+                count += 1;
+                sse += d * d;
+            } else if count + (n - i - 1) < floor {
+                return None;
+            }
+        }
+        Some((count, sse))
     }
 
     /// The candidate positions (into `c`) of the inliers of `model`.
@@ -642,37 +653,57 @@ fn ransac(c: &Candidates, primitive: Primitive, settings: &Settings, seed: u64) 
     }
     let test = Test::new(settings);
     let mut best: Option<(usize, f64, Model)> = None;
+    let mut polished: Option<(Vec<usize>, Model)> = None;
     let (mut done, mut needed) = (0, settings.max_iterations);
     while done < needed {
         let end = (done + BATCH).min(settings.max_iterations);
+        // Only the best of earlier batches, so the result does not depend on the threads.
+        let floor = best.as_ref().map_or(0, |b| b.0);
         let scored: Vec<Option<(usize, f64, Model)>> = (done..end)
             .into_par_iter()
             .map(|i| {
                 let sample = draw(n, s, mix(seed, i as u64));
                 let model = minimal(primitive, c, &sample)?;
-                let (count, sse) = test.score(&model, c);
+                let (count, sse) = test.score(&model, c, floor)?;
                 Some((count, sse, model))
             })
             .collect();
+        let mut improved = false;
         for (count, sse, model) in scored.into_iter().flatten() {
             if best
                 .as_ref()
                 .is_none_or(|b| count > b.0 || (count == b.0 && sse < b.1))
             {
                 best = Some((count, sse, model));
+                improved = true;
             }
         }
         done = end;
-        if let Some(b) = &best {
-            needed = needed.min(required(b.0, n, s, settings.probability));
+        if let Some(b) = best.as_ref().filter(|b| improved && b.0 > 0) {
+            // Local optimization (Chum, Matas and Kittler, "Locally Optimized RANSAC", 2003):
+            // a noisy minimal sample of a curved primitive misses much of its inlier band, so
+            // the raw count underestimates the inlier ratio and the stopping criterion asks for
+            // far more hypotheses (a torus about 17 times more) than the refined count does.
+            let p = polish(b.2, c, &test);
+            needed = needed.min(required(p.0.len().max(b.0), n, s, settings.probability));
+            polished = Some(p);
         }
     }
-    let (count, _, model) = best.filter(|b| b.0 > 0)?;
-    let inliers = test.inliers(&model, c);
-    debug_assert_eq!(inliers.len(), count);
-    // A hypothesis drawn from noisy samples selects a biased inlier band, so one refinement
-    // stops short of the optimum; alternate refinement and reselection until the set settles.
-    let (mut inliers, mut model) = (inliers, model);
+    let (inliers, model) = polished?;
+    let sse: f64 = sum_chunks(&inliers, |&i| model.distance(&c.points[i]).powi(2));
+    Some(Fit {
+        model,
+        rmse: (sse / count_f64(inliers.len())).sqrt(),
+        inliers: inliers.iter().map(|&i| c.indices[i]).collect(),
+        iterations: done,
+    })
+}
+
+/// `model` refined on its inliers among `c` and its inliers selected again, alternately: a
+/// hypothesis drawn from noisy samples selects a biased inlier band, so one refinement stops
+/// short of the optimum. Stops when the inlier set settles or after [`REFINE_ROUNDS`].
+fn polish(model: Model, c: &Candidates, test: &Test) -> (Vec<usize>, Model) {
+    let (mut inliers, mut model) = (test.inliers(&model, c), model);
     for _ in 0..REFINE_ROUNDS {
         let Some((next, m)) = refine(&model, c, &inliers)
             .map(|m| (test.inliers(&m, c), m))
@@ -686,13 +717,7 @@ fn ransac(c: &Candidates, primitive: Primitive, settings: &Settings, seed: u64) 
             break;
         }
     }
-    let sse: f64 = sum_chunks(&inliers, |&i| model.distance(&c.points[i]).powi(2));
-    Some(Fit {
-        model,
-        rmse: (sse / count_f64(inliers.len())).sqrt(),
-        inliers: inliers.iter().map(|&i| c.indices[i]).collect(),
-        iterations: done,
-    })
+    (inliers, model)
 }
 
 /// The number of hypotheses after which a model with `inliers` of `n` candidates was drawn
@@ -1011,12 +1036,18 @@ fn canonical_model(model: Model, pts: &[Point3<f64>]) -> Option<Model> {
             axis,
             major_radius,
             minor_radius,
-        } => Model::Torus {
-            center,
-            axis: canonical(axis),
-            major_radius,
-            minor_radius: minor_radius.abs(),
-        },
+        } => {
+            // A negative major radius is no torus: the tube circle would lie behind the axis.
+            if major_radius <= 0.0 {
+                return None;
+            }
+            Model::Torus {
+                center,
+                axis: canonical(axis),
+                major_radius,
+                minor_radius: minor_radius.abs(),
+            }
+        }
         Model::Plane { .. } => model,
     };
     Some(model)
@@ -1295,6 +1326,46 @@ mod tests {
             assert_eq!(sorted, [0, 1, 2, 3]);
         }
         assert_eq!(draw(1000, 3, 7), draw(1000, 3, 7));
+    }
+
+    #[test]
+    fn score_stops_only_when_the_floor_is_out_of_reach() {
+        let model = Model::Plane {
+            normal: Vector3::z(),
+            offset: 0.0,
+        };
+        // Inliers at 0, 1 and 3 of 5 candidates, the last two at 0.005 and 0.002.
+        let z = [0.0, 0.0, 1.0, 0.005, -0.002];
+        let c = Candidates {
+            indices: (0..5).collect(),
+            points: z.iter().map(|&z| Point3::new(0.0, 0.0, z)).collect(),
+            normals: Vec::new(),
+        };
+        let test = Test::new(&Settings::new(0.01));
+        let full = Some((4, 0.005_f64.powi(2) + 0.002_f64.powi(2)));
+        assert_eq!(test.score(&model, &c, 0), full);
+        assert_eq!(test.score(&model, &c, 4), full);
+        assert_eq!(test.score(&model, &c, 5), None);
+    }
+
+    #[test]
+    fn refinement_rejects_a_negative_major_radius() {
+        let torus = |major_radius| Model::Torus {
+            center: Point3::origin(),
+            axis: Vector3::z(),
+            major_radius,
+            minor_radius: -0.2,
+        };
+        assert_eq!(canonical_model(torus(-1.0), &[]), None);
+        assert_eq!(
+            canonical_model(torus(1.0), &[]),
+            Some(Model::Torus {
+                center: Point3::origin(),
+                axis: Vector3::z(),
+                major_radius: 1.0,
+                minor_radius: 0.2,
+            })
+        );
     }
 
     #[test]
