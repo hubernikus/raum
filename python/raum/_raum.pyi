@@ -343,3 +343,27 @@ def region_growing(
     min_size: int = 1,
     max_size: int | None = None,
 ) -> NDArray[np.int32]: ...
+
+# Supervoxels, exposed as raum.segment.
+class SupervoxelGraph:
+    def __len__(self) -> int: ...
+    @property
+    def labels(self) -> NDArray[np.int32]: ...
+    @property
+    def offsets(self) -> NDArray[np.int64]: ...
+    @property
+    def centroids(self) -> NDArray[np.float32]: ...
+    @property
+    def normals(self) -> NDArray[np.float32]: ...
+    @property
+    def edges(self) -> NDArray[np.int64]: ...
+
+def supervoxels(
+    cloud: PointCloud,
+    voxel_size: float,
+    seed_size: float,
+    *,
+    spatial_importance: float = 0.4,
+    normal_importance: float = 1.0,
+    color_importance: float = 0.1,
+) -> SupervoxelGraph: ...

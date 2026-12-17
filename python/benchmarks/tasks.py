@@ -1069,3 +1069,67 @@ def _gaussian_mixture_sklearn(d: Data, _threads: int) -> Timed:
         return labels, float(model.lower_bound_)
 
     return Timed(run)
+
+
+# Supervoxels. PCL's SupervoxelClustering has no Python binding, so raum's runs alone; on the
+# room, its boundaries are scored against the faces.
+SUPERVOXEL_SEEDS_PER_VOXEL = 5
+
+
+def undersegmentation_error(labels: NDArray[np.integer], truth: NDArray[np.integer]) -> float:
+    """Return Neubert and Protzel's undersegmentation error of `labels` against `truth`.
+
+    The sum over supervoxels S and the parts G they overlap of min(|S & G|, |S - G|), over the
+    number of points; points labeled -1 by either are left out.
+    """
+    keep = (labels >= 0) & (truth >= 0)
+    pairs, inside = np.unique(
+        np.column_stack([labels[keep], truth[keep]]), axis=0, return_counts=True
+    )
+    size = np.bincount(pairs[:, 0], weights=inside)[pairs[:, 0]]
+    return float(np.minimum(inside, size - inside).sum() / max(keep.sum(), 1))
+
+
+def boundary_recall(
+    points: NDArray[np.float32],
+    labels: NDArray[np.integer],
+    truth: NDArray[np.integer],
+    radius: float,
+) -> float:
+    """Return the fraction of the part boundary points that lie on a supervoxel boundary.
+
+    A point is on a boundary of a labeling when a point within `radius` has another label.
+    """
+    pairs = need("scipy.spatial").cKDTree(points).query_pairs(radius, output_type="ndarray")
+
+    def on_boundary(lab: NDArray[np.integer]) -> NDArray[np.bool_]:
+        cut = pairs[lab[pairs[:, 0]] != lab[pairs[:, 1]]]
+        out = np.zeros(len(points), bool)
+        out[cut.ravel()] = True
+        return out
+
+    edge = on_boundary(truth)
+    return float(on_boundary(labels)[edge].mean()) if edge.any() else 1.0
+
+
+def supervoxel_metrics(result: Any, d: Data) -> dict[str, float]:  # noqa: ANN401 -- raum's graph
+    """Return the number of supervoxels and, on the room, the UE and BR against its faces."""
+    labels = np.asarray(result.labels)
+    out = {"supervoxels": float(len(result)), "unassigned": float(np.mean(labels < 0))}
+    if d.name == "scan":
+        truth = room_faces(d.points)
+        out["ue"] = undersegmentation_error(labels, truth)
+        near = truth >= 0
+        out["br"] = boundary_recall(d.points[near], labels[near], truth[near], d.voxel_m)
+    return out
+
+
+supervoxel = task("supervoxels", metrics=supervoxel_metrics)
+
+
+@supervoxel.impl("raum")
+def _supervoxel_raum(d: Data, _threads: int) -> Timed:
+    raum = raum_module()
+    cloud = raum.PointCloud(d.points)
+    seed = SUPERVOXEL_SEEDS_PER_VOXEL * d.voxel_m
+    return Timed(lambda: raum.segment.supervoxels(cloud, d.voxel_m, seed))

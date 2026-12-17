@@ -65,6 +65,7 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `optics` | raum, scikit-learn | `min_samples = 10`, xi extraction; scikit-learn computes the distances from every visited point to all others (quadratic at the default infinite `max_eps`), raum keeps the nearest unvisited point per visited one in a heap |
 | `mean_shift` | raum, scikit-learn | bandwidth 0.8 m, bin seeding |
 | `gaussian_mixture` | raum, scikit-learn | 8 full-covariance components, each library's own k-means start with seed 0; the seeds differ, so do the results |
+| `supervoxels` | raum | VCCS with voxels of side `voxel` and seeds of side `5 voxel`, PCL's importances, normals estimated inside the call; no Python package has PCL's supervoxels; on `scan` the undersegmentation error (Neubert and Protzel) and the boundary recall within `voxel` against the room's faces |
 
 The clustering tasks run only on datasets with ground-truth labels (`blobs`), the others only on datasets without.
 They report the adjusted Rand index to the ground truth (`ari_truth`) and to scikit-learn's labels with the same parameters (`ari_sklearn`), the number of clusters and the noise fraction; `kmeans` also its inertia, `gaussian_mixture` its mean log-likelihood.
