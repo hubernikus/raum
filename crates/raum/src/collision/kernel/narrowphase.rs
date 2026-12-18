@@ -3,9 +3,10 @@
 // Copyright (c) 2026, the rucoal authors.
 // Copyright (c) 2008-2014, Willow Garage, Inc.; 2014-2016, Open Source Robotics Foundation; 2014-2023, CNRS; 2016-2020, Toyota Research Institute; 2018-2025, INRIA.
 
-//! Distance and penetration between two convex shapes: support functions, Minkowski
+//! Distance and penetration between two shapes: closed forms, support functions, Minkowski
 //! difference, GJK and EPA.
 
+pub(crate) mod distance;
 pub(crate) mod gjk;
 pub(crate) mod gjk_solver;
 pub(crate) mod intersect;

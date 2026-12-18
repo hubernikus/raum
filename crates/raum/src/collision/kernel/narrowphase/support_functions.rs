@@ -119,13 +119,6 @@ fn add_swept_sphere(options: SupportOptions, radius: f64, dir: &Vec3s, support: 
 ///
 /// `hint` warm-starts the search on convex polytopes and returns the vertex index found.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the carried-over rucoal tests; no public query needs it yet"
-    )
-)]
 pub(crate) fn get_support(
     shape: ShapeRef<'_>,
     dir: &Vec3s,

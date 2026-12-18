@@ -233,8 +233,11 @@ fn pose_pairs(
 /// minus the penetration depth), the `[2, 3]` nearest points on `shape_a` and `shape_b`, and
 /// the `[3]` unit normal from `shape_a` to `shape_b`, all float32 in the world frame and
 /// precise to 1e-6 m. The poses are `[4, 4]` or `[N, 4, 4]` rigid transforms; `N` poses pair
-/// with `N` poses or with one, and the results then gain a leading `N` axis. Planes and
-/// half-spaces raise `ValueError`. Runs in parallel without the GIL.
+/// with `N` poses or with one, and the results then gain a leading `N` axis. Pairs coal has a
+/// closed form for use it, the others GJK and EPA. Overlaps without a finite penetration
+/// depth (crossing planes or half-spaces) or one EPA can compute (a flat Minkowski difference,
+/// as for a capsule across a triangle in its plane) raise `ValueError`. Runs in parallel
+/// without the GIL.
 #[pyfunction]
 fn distance<'py>(
     py: Python<'py>,
@@ -264,8 +267,8 @@ fn distance<'py>(
 /// Whether `shape_a` at `pose_a` collides with `shape_b` at `pose_b`, as coal's `collide`: the
 /// shapes collide when their distance is at most `security_margin` meters (negative to
 /// require that much penetration). Poses pair as in `distance`; the result is a bool array of
-/// shape `[]` or `[N]`. Planes and half-spaces raise `ValueError`. Runs in parallel without
-/// the GIL.
+/// shape `[]` or `[N]`. A negative margin where EPA finds no penetration depth raises
+/// `ValueError`. Runs in parallel without the GIL.
 #[pyfunction]
 #[pyo3(signature = (shape_a, pose_a, shape_b, pose_b, *, security_margin = Num(0.0)))]
 fn collide<'py>(

@@ -7,7 +7,7 @@
 
 use std::f64::consts::PI;
 
-use super::math::{Matrix3s, Vec3s};
+use super::math::{Matrix3s, Transform3s, Vec3s, mat3_mul_vec};
 use crate::core::Error;
 
 /// Data every shape has: the radius of a sphere swept around it.
@@ -193,13 +193,166 @@ round_shape!(
     Cylinder
 );
 
-/// Half-space `n . x <= d`; unbounded, so the mass properties need none of its data.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Halfspace;
+/// Normalizes `(n, d)`, or falls back to `x = 0` for a zero normal.
+fn unit_normal(n: Vec3s, d: f64) -> (Vec3s, f64) {
+    let l = n.norm();
+    if l > 0.0 {
+        let inv_l = 1.0 / l;
+        (n * inv_l, d * inv_l)
+    } else {
+        (Vec3s::x(), 0.0)
+    }
+}
 
-/// Plane `n . x = d`; it has no volume, so the mass properties need none of its data.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Plane;
+/// Normal and offset of the plane `n . x = d` moved by `tf`: `n' = R n`, `d' = d + n' . T`.
+fn transform_plane(n: &Vec3s, d: f64, tf: &Transform3s) -> (Vec3s, f64) {
+    let n = mat3_mul_vec(tf.rotation(), n);
+    let d = d + n.dot(tf.translation());
+    (n, d)
+}
+
+/// Half-space `n . x <= d`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Halfspace {
+    /// Common shape data.
+    pub(crate) base: ShapeBase,
+    /// Unit normal, pointing out of the half-space.
+    pub(crate) n: Vec3s,
+    /// Offset in meters.
+    pub(crate) d: f64,
+}
+
+impl Default for Halfspace {
+    fn default() -> Self {
+        Self::from_unit_normal((Vec3s::x(), 0.0))
+    }
+}
+
+impl Halfspace {
+    /// Half-space `n . x <= d`, normalized.
+    pub(crate) fn new(n: Vec3s, d: f64) -> Self {
+        Self::from_unit_normal(unit_normal(n, d))
+    }
+
+    fn from_unit_normal((n, d): (Vec3s, f64)) -> Self {
+        Self {
+            base: ShapeBase::default(),
+            n,
+            d,
+        }
+    }
+
+    /// Signed distance of `p` to the boundary moved out by the swept-sphere radius;
+    /// negative inside.
+    pub(crate) fn signed_distance(&self, p: &Vec3s) -> f64 {
+        self.n.dot(p) - (self.d + self.base.swept_sphere_radius())
+    }
+
+    /// Absolute value of [`Self::signed_distance`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    pub(crate) fn distance(&self, p: &Vec3s) -> f64 {
+        self.signed_distance(p).abs()
+    }
+
+    /// The half-space moved by `tf`, keeping the swept-sphere radius.
+    pub(crate) fn transform(&self, tf: &Transform3s) -> Self {
+        let (n, d) = transform_plane(&self.n, self.d, tf);
+        Self {
+            base: self.base,
+            ..Self::new(n, d)
+        }
+    }
+}
+
+/// Plane `n . x = d`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Plane {
+    /// Common shape data.
+    pub(crate) base: ShapeBase,
+    /// Unit normal.
+    pub(crate) n: Vec3s,
+    /// Offset in meters.
+    pub(crate) d: f64,
+}
+
+impl Default for Plane {
+    fn default() -> Self {
+        Self::from_unit_normal((Vec3s::x(), 0.0))
+    }
+}
+
+impl Plane {
+    /// Plane `n . x = d`, normalized.
+    pub(crate) fn new(n: Vec3s, d: f64) -> Self {
+        Self::from_unit_normal(unit_normal(n, d))
+    }
+
+    fn from_unit_normal((n, d): (Vec3s, f64)) -> Self {
+        Self {
+            base: ShapeBase::default(),
+            n,
+            d,
+        }
+    }
+
+    /// Signed distance of `p` to the plane thickened by the swept-sphere radius;
+    /// negative inside that slab.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    pub(crate) fn signed_distance(&self, p: &Vec3s) -> f64 {
+        let dist = self.n.dot(p) - self.d;
+        let signed_dist = (self.n.dot(p) - self.d).abs() - self.base.swept_sphere_radius();
+        if dist >= 0.0 {
+            return signed_dist;
+        }
+        if signed_dist >= 0.0 {
+            return -signed_dist;
+        }
+        signed_dist
+    }
+
+    /// Distance of `p` to the surface of the plane thickened by the swept-sphere radius.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the carried-over rucoal tests; no public query needs it yet"
+        )
+    )]
+    pub(crate) fn distance(&self, p: &Vec3s) -> f64 {
+        ((self.n.dot(p) - self.d).abs() - self.base.swept_sphere_radius()).abs()
+    }
+
+    /// The plane moved by `tf`, keeping the swept-sphere radius.
+    pub(crate) fn transform(&self, tf: &Transform3s) -> Self {
+        let (n, d) = transform_plane(&self.n, self.d, tf);
+        Self {
+            base: self.base,
+            ..Self::new(n, d)
+        }
+    }
+
+    /// The plane moved by `tf`, as the half-spaces `n . x <= d` and `-n . x <= -d`,
+    /// both keeping the swept-sphere radius.
+    pub(crate) fn transform_to_halfspaces(&self, tf: &Transform3s) -> [Halfspace; 2] {
+        let (n, d) = transform_plane(&self.n, self.d, tf);
+        [Halfspace::new(n, d), Halfspace::new(-n, -d)].map(|h| Halfspace {
+            base: self.base,
+            ..h
+        })
+    }
+}
 
 /// A triangle has no volume: the defaults apply.
 impl MassProperties for TriangleP {}
@@ -301,6 +454,56 @@ impl MassProperties for Cylinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOL: f64 = 1e-15;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= TOL
+    }
+
+    fn pose() -> Transform3s {
+        let r = Matrix3s::new(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        Transform3s::new(r, Vec3s::new(1.0, 2.0, 3.0))
+    }
+
+    #[test]
+    fn halfspace_signed_distance_includes_swept_sphere() {
+        let mut h = Halfspace::new(Vec3s::z(), 1.0);
+        h.base.set_swept_sphere_radius(0.25).unwrap();
+        assert!(close(h.signed_distance(&Vec3s::new(5.0, 0.0, 2.0)), 0.75));
+        assert!(close(h.signed_distance(&Vec3s::new(0.0, 0.0, 0.0)), -1.25));
+        assert!(close(h.distance(&Vec3s::zeros()), 1.25));
+    }
+
+    #[test]
+    fn plane_signed_distance_sign_follows_the_normal_side() {
+        let mut p = Plane::new(Vec3s::z(), 1.0);
+        p.base.set_swept_sphere_radius(0.25).unwrap();
+        for (z, want) in [(2.0, 0.75), (0.0, -0.75), (1.1, -0.15), (0.9, -0.15)] {
+            let q = Vec3s::new(0.0, 0.0, z);
+            assert!(close(p.signed_distance(&q), want), "z {z}");
+            assert!(close(p.distance(&q), want.abs()), "z {z}");
+        }
+    }
+
+    #[test]
+    fn transformed_halfspace_and_plane() {
+        let tf = pose();
+        let mut h = Halfspace::new(Vec3s::x(), 0.5);
+        h.base.set_swept_sphere_radius(0.1).unwrap();
+        let ht = h.transform(&tf);
+        assert_eq!(ht.n, Vec3s::y());
+        assert!(close(ht.d, 2.5));
+        assert_eq!(ht.base, h.base);
+
+        let mut p = Plane::new(Vec3s::x(), 0.5);
+        p.base.set_swept_sphere_radius(0.1).unwrap();
+        let pt = p.transform(&tf);
+        assert_eq!((pt.n, pt.d, pt.base), (ht.n, ht.d, p.base));
+        let [h0, h1] = p.transform_to_halfspaces(&tf);
+        assert_eq!((h0.n, h0.d, h0.base), (ht.n, ht.d, p.base));
+        assert_eq!((h1.n, h1.d, h1.base), (-ht.n, -ht.d, p.base));
+    }
 
     #[test]
     fn constructors_store_half_lengths() {

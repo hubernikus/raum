@@ -229,8 +229,9 @@ FLAT_POINT_ATOL = 1e-3
 SPHERE_CYLINDER_SCENES = 500
 MIN_OVERLAPPING = 100
 # coal's closed form for a sphere inside a cylinder near a cap takes the radial depth, not the
-# smaller axial one (0.23 m too deep in this test's scenes); raum runs GJK and EPA, which
-# test_sphere_cylinder_distance_is_exact checks against the closed form instead.
+# smaller axial one (0.23 m too deep in this test's scenes); raum leaves through the nearest
+# of side and discs, which test_sphere_cylinder_distance_is_exact checks against the exact
+# distance instead.
 PAIRS = [
     p
     for p in itertools.combinations_with_replacement(QUERY_SHAPES, 2)
@@ -271,7 +272,7 @@ def test_distance_matches_coal(a: str, b: str) -> None:
 
 
 def test_sphere_cylinder_distance_is_exact() -> None:
-    """Against the closed-form signed distance, to the GJK and EPA tolerance of 1e-6 m."""
+    """Against the exact signed distance, to 2e-6 m."""
     radius, length, sphere_radius = 0.3125, 0.5, 0.375
     rng = np.random.default_rng(3)
     poses = random_poses(rng, SPHERE_CYLINDER_SCENES, 0.6)
@@ -288,6 +289,87 @@ def test_sphere_cylinder_distance_is_exact() -> None:
     want = outside + inside - sphere_radius
     assert np.sum(want < 0) > MIN_OVERLAPPING
     np.testing.assert_allclose(d, want, rtol=0, atol=2 * GJK_TOLERANCE)
+
+
+# name -> (raum shape, coal shape); a unit normal leaves nothing to normalize, and the random
+# poses turn it in every direction.
+UNBOUNDED: dict[str, tuple[Callable[[], Shape], Callable[[Any], Any]]] = {
+    "plane": (
+        lambda: Shape.plane([0, 0, 1], 0.125),
+        lambda c: c.Plane(np.array([0.0, 0, 1]), 0.125),
+    ),
+    "halfspace": (
+        lambda: Shape.halfspace([0, 0, 1], 0.125),
+        lambda c: c.Halfspace(np.array([0.0, 0, 1]), 0.125),
+    ),
+}
+
+
+@pytest.mark.parametrize(("a", "b"), list(itertools.product(UNBOUNDED, QUERY_SHAPES)))
+def test_unbounded_distance_matches_coal(a: str, b: str) -> None:
+    """Planes and half-spaces against every bounded shape, in both orders."""
+    coal = reference()
+    shapes = query_shapes(coal) | {k: (make(), ref(coal)) for k, (make, ref) in UNBOUNDED.items()}
+    rng = np.random.default_rng(13)
+    n = 100
+    pose_a, pose_b = random_poses(rng, n, 0.0), random_poses(rng, n, 0.75)
+    for x, y, pose_x, pose_y in [(a, b, pose_a, pose_b), (b, a, pose_b, pose_a)]:
+        d, points, normal = distance(shapes[x][0], pose_x, shapes[y][0], pose_y)
+        assert 0 < np.sum(d < 0) < n
+        for i in range(n):
+            res = coal.DistanceResult()
+            want = coal.distance(
+                shapes[x][1],
+                coal_pose(coal, pose_x[i]),
+                shapes[y][1],
+                coal_pose(coal, pose_y[i]),
+                coal.DistanceRequest(),
+                res,
+            )
+            close(d[i], want)
+            close(points[i], [res.getNearestPoint1(), res.getNearestPoint2()])
+            close(normal[i], res.normal)
+
+
+@pytest.mark.parametrize("margin", [0.0, 0.0625, -0.0625])
+def test_unbounded_collide_matches_coal(margin: float) -> None:
+    """Planes and half-spaces against every shape, crossing ones included."""
+    coal = reference()
+    shapes = query_shapes(coal) | {k: (make(), ref(coal)) for k, (make, ref) in UNBOUNDED.items()}
+    rng = np.random.default_rng(17)
+    n = 60
+    request = coal.CollisionRequest()
+    request.security_margin = margin
+    request.distance_upper_bound = margin
+    for a, b in itertools.product(UNBOUNDED, [*QUERY_SHAPES, *UNBOUNDED]):
+        pose_a, pose_b = random_poses(rng, n, 0.0), random_poses(rng, n, 0.75)
+        got = collide(shapes[a][0], pose_a, shapes[b][0], pose_b, security_margin=margin)
+        want = [
+            coal.collide(
+                shapes[a][1],
+                coal_pose(coal, pose_a[i]),
+                shapes[b][1],
+                coal_pose(coal, pose_b[i]),
+                request,
+                coal.CollisionResult(),
+            )
+            for i in range(n)
+        ]
+        np.testing.assert_array_equal(got, want, err_msg=f"{a} {b}")
+
+
+def test_degenerate_contacts_have_a_unit_normal() -> None:
+    """Concentric spheres and crossing capsules: the closed-form depth and a unit normal."""
+    s, c = Shape.sphere(0.5), Shape.capsule(0.25, 2)
+    d, points, normal = distance(s, np.eye(4), s, np.eye(4))
+    assert d == -1
+    np.testing.assert_array_equal(normal, [1, 0, 0])
+    np.testing.assert_array_equal(points, [[0.5, 0, 0], [-0.5, 0, 0]])
+    along_x = np.eye(4)
+    along_x[:3, :3] = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+    d, _, normal = distance(c, np.eye(4), c, along_x)
+    np.testing.assert_allclose(d, -0.5, rtol=0, atol=GJK_TOLERANCE)
+    np.testing.assert_allclose(np.abs(normal), [0, 1, 0], rtol=0, atol=GJK_TOLERANCE)
 
 
 @pytest.mark.parametrize("margin", [0.0, 0.0625, -0.0625])
@@ -341,8 +423,9 @@ def test_query_poses_pair_up() -> None:
 @pytest.mark.parametrize(
     "query",
     [
-        lambda s: distance(s, np.eye(4), Shape.plane([0, 0, 1], 0), np.eye(4)),
-        lambda s: collide(s, np.eye(4), Shape.halfspace([0, 0, 1], 0), np.eye(4)),
+        lambda _: distance(
+            Shape.plane([0, 0, 1], 0), np.eye(4), Shape.plane([1, 0, 0], 0), np.eye(4)
+        ),
         lambda s: distance(s, np.stack([np.eye(4)] * 2), s, np.stack([np.eye(4)] * 3)),
         lambda s: distance(s, np.eye(3), s, np.eye(4)),
         lambda s: distance(s, 2 * np.eye(4), s, np.eye(4)),
@@ -351,7 +434,7 @@ def test_query_poses_pair_up() -> None:
     ],
 )
 def test_invalid_queries_raise_value_error(query: Callable[[Shape], object]) -> None:
-    """Unbounded shapes, unpaired or malformed poses, and a bad security margin."""
+    """Crossing planes, unpaired or malformed poses, and a bad security margin."""
     with pytest.raises(ValueError, match=r"."):
         query(Shape.sphere(0.5))
 
