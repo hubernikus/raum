@@ -9,6 +9,8 @@
 //!
 //! Results do not depend on the number of threads.
 
+pub mod mls;
+
 use nalgebra::{Point3, Vector3};
 use rayon::prelude::*;
 

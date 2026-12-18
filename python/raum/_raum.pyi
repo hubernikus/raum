@@ -233,6 +233,18 @@ def crop_box(
 def crop_oriented_box(
     cloud: PointCloud, pose: _Array, extents: _Array
 ) -> tuple[PointCloud, NDArray[np.int64]]: ...
+def moving_least_squares(
+    cloud: PointCloud,
+    radius: float,
+    *,
+    order: int = 2,
+    projection: Literal["plane", "simple", "orthogonal"] = "simple",
+    upsampling: Literal["none", "sample_local_plane", "random_uniform_density"] = "none",
+    upsampling_radius: float | None = None,
+    upsampling_step: float | None = None,
+    points_in_radius: int | None = None,
+    seed: int = 0,
+) -> tuple[PointCloud, NDArray[np.int64]]: ...
 
 # Clustering, exposed as raum.cluster; labels are int32, -1 for noise, numbered per cloud.
 class KMeansResult:
