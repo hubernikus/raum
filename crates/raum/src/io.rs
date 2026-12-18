@@ -17,9 +17,9 @@
 //!   and points with NaN coordinates are kept, so indices still map to pixels.
 //!   `VIEWPOINT` is ignored; padding fields named `_` are skipped.
 //!   Writing produces binary or ascii with `HEIGHT 1`.
-//! - LAS 1.0 to 1.4 and LAZ, through the `las` and `laz` crates, every point format.
+//! - LAS 1.0 to 1.4 with point formats 0 to 10, and LAZ through the `laz` crate.
 //!   Writing produces LAS 1.4 with point format 0 to 3, or 6 and 7 when needed; see
-//!   [`las::write`]. Waveforms, extra bytes and fields not listed below are not read.
+//!   [`las::write`]. Waveforms, extra bytes and fields not listed below are skipped.
 //! - E57, through the `e57` crate: every scan becomes one cloud of a batch with its pose
 //!   applied; see [`e57::read`]. Images and fields not listed below are not read.
 //!
@@ -38,7 +38,8 @@
 //! | [`PointCloud::COLORS`] | `Red Green Blue` / 65535; written rounded to 16 bits | `colorRed/Green/Blue` scaled by the color limits to [0, 1]; NaN where invalid |
 //! | `intensity` | `Intensity`, i32 | `intensity` as stored, f32; NaN where invalid |
 //! | `classification`, `return_number`, `number_of_returns` | the fields of those names, i32 | – |
-//! | `gps_time_s`, `gps_time_ns` | `GPS Time` as whole seconds and nanoseconds, i32 each | – |
+//! | `gps_time_s`, `gps_time_ns` | `GPS Time` as whole seconds and nanoseconds, i32 each, for GPS week time | – |
+//! | `adjusted_gps_time_s`, `adjusted_gps_time_ns` | the same for adjusted standard GPS time (global encoding bit 0) | – |
 //! | `row`, `column` | – | `rowIndex`, `columnIndex`, i32 |
 //!
 //! Positions, normals and float attributes are stored as f32, so f64 values of PLY and PCD
@@ -234,25 +235,28 @@ fn check_finite_origin(origin: [f64; 3]) -> Result<()> {
 
 /// `p - origin` as f32, or [`Error::Value`] when rounding moves a coordinate by more than
 /// its `tolerance_m`.
+#[inline]
 fn relative(p: [f64; 3], origin: [f64; 3], tolerance_m: [f64; 3]) -> Result<[f32; 3]> {
-    let mut out = [0.0; 3];
-    for k in 0..3 {
-        let v = p[k] - origin[k];
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the rounding is checked right after"
-        )]
-        let f = v as f32;
-        if (f64::from(f) - v).abs() > tolerance_m[k] {
-            return Err(Error::Value(format!(
-                "coordinate {} m minus the origin {} m rounds to f32 by more than {} m; read \
-                 with an origin near the data, such as [{:.0}, {:.0}, {:.0}]",
-                p[k], origin[k], tolerance_m[k], p[0], p[1], p[2]
-            )));
-        }
-        out[k] = f;
+    let exact = [0, 1, 2].map(|k| p[k] - origin[k]);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the rounding is checked right after"
+    )]
+    let rounded = exact.map(|v| v as f32);
+    match (0..3).find(|&k| (f64::from(rounded[k]) - exact[k]).abs() > tolerance_m[k]) {
+        None => Ok(rounded),
+        Some(k) => Err(rounding_error(p, origin[k], tolerance_m[k], k)),
     }
-    Ok(out)
+}
+
+/// Kept out of [`relative`], which runs per point, so that it stays small enough to inline.
+#[cold]
+fn rounding_error(p: [f64; 3], origin: f64, tolerance_m: f64, k: usize) -> Error {
+    Error::Value(format!(
+        "coordinate {} m minus the origin {origin} m rounds to f32 by more than {tolerance_m} m; \
+         read with an origin near the data, such as [{:.0}, {:.0}, {:.0}]",
+        p[k], p[0], p[1], p[2]
+    ))
 }
 
 /// How a file stores its values.
