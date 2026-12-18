@@ -8,7 +8,8 @@ use raum::nalgebra::{
     Isometry3, Matrix4, Matrix6, Point3, Rotation3, Translation3, UnitQuaternion, Vector3,
 };
 use raum::registration::{
-    Kernel, Method, Optimizer, Registration, Settings, VoxelNeighbors, evaluate, icp, preprocess,
+    IcpTarget, Kernel, Method, Optimizer, Registration, Settings, VoxelNeighbors, evaluate, icp,
+    icp_to, preprocess,
 };
 use raum::{Error, PointCloud, Transform};
 
@@ -865,4 +866,119 @@ fn zero_thresholds_never_converge_on_a_zero_step() {
         let r = run(&c, &c, &off);
         assert_eq!((r.iterations, r.converged), (3, false), "{off:?} {r:?}");
     }
+}
+
+/// `c` with gray values that vary over the surface, for colored ICP.
+fn with_colors(mut c: PointCloud) -> PointCloud {
+    let colors: Vec<f32> = c
+        .positions()
+        .as_slice()
+        .unwrap()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|p| [0.5 + 0.4 * (7.0 * p[0]).sin() * (5.0 * p[2]).cos(); 3])
+        .collect();
+    let n = c.len();
+    c.set_attribute(
+        PointCloud::COLORS,
+        raum::Attribute::F32(raum::Buffer::new(colors, vec![n, 3]).unwrap()),
+    )
+    .unwrap();
+    c
+}
+
+/// A prepared target gives exactly the results of its cloud, for one segment or a batch; one
+/// k-d tree serves every point method, and settings that need another structure are refused.
+#[test]
+fn prepared_targets_give_the_results_of_their_cloud() {
+    let mut rng = Rng(90);
+    let a = bumpy_sphere(&mut rng, 1500);
+    let b = box_points(&mut rng, 1500, [1.0, 0.7, 0.4]);
+    let make = |p: &[[f64; 3]], tf: &Isometry3<f64>, rng: &mut Rng| {
+        with_colors(with_features(cloud(p, tf, 0.002, rng)))
+    };
+    let (sa, ta) = (
+        make(&a, &Isometry3::identity(), &mut rng),
+        make(&a, &truth(), &mut rng),
+    );
+    let (sb, tb) = (
+        make(&b, &Isometry3::identity(), &mut rng),
+        make(&b, &truth(), &mut rng),
+    );
+    let source = PointCloud::from_clouds([&sa, &sb]).unwrap();
+    let target = PointCloud::from_clouds([&ta, &tb]).unwrap();
+    let inits = [Transform::identity(), truth().cast()];
+    let gn = Optimizer::GAUSS_NEWTON;
+    let tree = IcpTarget::new(&target, &settings(Method::PointToPoint, gn)).unwrap();
+    assert_eq!(tree.cloud(), &target);
+    let ndt = Method::Ndt {
+        voxel_size: 0.15,
+        neighbors: VoxelNeighbors::Faces,
+    };
+    let mut all = methods();
+    all.extend([(Method::Symmetric, gn), (Method::COLORED, gn), (ndt, gn)]);
+    for (method, optimizer) in all {
+        let s = settings(method, optimizer);
+        let want = icp(&source, &target, &inits, &s).unwrap();
+        let own = IcpTarget::new(&target, &s).unwrap();
+        assert_eq!(
+            icp_to(&source, &own, &inits, &s).unwrap(),
+            want,
+            "{method:?}"
+        );
+        let shared = icp_to(&source, &tree, &inits, &s);
+        match method {
+            Method::PointToPoint | Method::PointToPlane | Method::Gicp | Method::Symmetric => {
+                assert_eq!(shared.unwrap(), want, "{method:?}");
+            }
+            _ => assert!(matches!(shared, Err(Error::Value(_))), "{method:?}"),
+        }
+    }
+    let vgicp = |voxel_size, neighbors| {
+        settings(
+            Method::Vgicp {
+                voxel_size,
+                neighbors,
+            },
+            gn,
+        )
+    };
+    let voxels = IcpTarget::new(&target, &vgicp(0.15, VoxelNeighbors::Center)).unwrap();
+    for s in [
+        vgicp(0.2, VoxelNeighbors::Center),
+        vgicp(0.15, VoxelNeighbors::Faces),
+        settings(ndt, gn),
+        settings(Method::Gicp, gn),
+    ] {
+        let r = icp_to(&source, &voxels, &inits, &s);
+        assert!(matches!(r, Err(Error::Value(_))), "{:?}", s.method);
+    }
+    let colored = settings(Method::COLORED, gn);
+    let gradients = IcpTarget::new(&target, &colored).unwrap();
+    let weighted = settings(
+        Method::Colored {
+            lambda_geometric: 0.5,
+        },
+        gn,
+    );
+    assert!(icp_to(&source, &gradients, &inits, &weighted).is_ok());
+    let farther = Settings {
+        max_correspondence_distance: 0.4,
+        ..colored
+    };
+    let r = icp_to(&source, &gradients, &inits, &farther);
+    assert!(matches!(r, Err(Error::Value(_))));
+    let r = icp_to(&sa, &tree, &inits[..1], &settings(Method::PointToPoint, gn));
+    assert!(matches!(r, Err(Error::Offsets(_))));
+    let bare = PointCloud::new(ta.positions().as_slice().unwrap().to_vec()).unwrap();
+    let bare = IcpTarget::new(&bare, &settings(Method::PointToPoint, gn)).unwrap();
+    let r = icp_to(&sa, &bare, &inits[..1], &settings(Method::PointToPlane, gn));
+    assert!(matches!(r, Err(Error::Value(_))));
+    let s = Settings {
+        max_iterations: 0,
+        max_correspondence_distance: -1.0,
+        ..settings(Method::PointToPoint, gn)
+    };
+    assert!(matches!(IcpTarget::new(&target, &s), Err(Error::Value(_))));
 }

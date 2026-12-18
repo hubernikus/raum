@@ -11,7 +11,8 @@
 //! target`, `small_gicp`'s `T_target_source`, `Open3D`'s `transformation`), starting from an
 //! initial guess. Every method runs the same loop: find correspondences at the current pose,
 //! linearise the error of each, then take one step of the optimizer, until a convergence
-//! criterion holds or [`Settings::max_iterations`] steps were taken.
+//! criterion holds or [`Settings::max_iterations`] steps were taken. [`IcpTarget`] builds the
+//! search structure of a target once for many registrations with [`icp_to`].
 //!
 //! # Methods
 //! Each correspondence of source point `p` to target `q` has the residual
@@ -130,7 +131,7 @@ mod ndt;
 
 /// Source points per parallel task of the correspondence search; their sums are added in this
 /// fixed order.
-pub const CHUNK: usize = 512;
+pub const CHUNK: usize = 128;
 const NONE: u32 = u32::MAX;
 
 /// The error minimised per correspondence; see the [module](self) documentation.
@@ -196,14 +197,24 @@ const FACES: [[i32; 3]; 7] = [
     [0, 0, -1],
 ];
 
+/// The 3x3x3 block, x slowest.
+const CUBE: [[i32; 3]; 27] = {
+    let mut out = [[0; 3]; 27];
+    let (mut i, mut k) = (0, 0_i32);
+    while i < 27 {
+        out[i] = [k / 9 - 1, (k / 3).rem_euclid(3) - 1, k.rem_euclid(3) - 1];
+        i += 1;
+        k += 1;
+    }
+    out
+};
+
 impl VoxelNeighbors {
-    fn offsets(self) -> Vec<[i32; 3]> {
+    fn offsets(self) -> &'static [[i32; 3]] {
         match self {
-            Self::Center => vec![[0; 3]],
-            Self::Faces => FACES.to_vec(),
-            Self::Cube => (-1..=1)
-                .flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [x, y, z])))
-                .collect(),
+            Self::Center => &[[0; 3]],
+            Self::Faces => &FACES,
+            Self::Cube => &CUBE,
         }
     }
 }
@@ -482,23 +493,125 @@ pub fn icp(
     init: &[Transform],
     settings: &Settings,
 ) -> Result<Vec<Registration>> {
+    register(source, target, None, init, settings)
+}
+
+/// A target cloud with the search structure of each segment (k-d tree, color gradients or
+/// voxel map) built once, for registering many sources to it with [`icp_to`], as
+/// `small_gicp`'s prebuilt `KdTree` and `GaussianVoxelMap`.
+#[derive(Debug, Clone)]
+pub struct IcpTarget {
+    cloud: PointCloud,
+    settings: Settings,
+    indexes: Vec<Index>,
+}
+
+impl IcpTarget {
+    /// Copies `target` and builds the search structure of each segment for `settings`. It
+    /// serves every [`Settings`] with the same structure: one k-d tree serves point-to-point,
+    /// point-to-plane, GICP and symmetric ICP; colored ICP needs the same
+    /// `max_correspondence_distance`, VGICP and NDT the same [`Method`].
+    ///
+    /// # Errors
+    /// As [`icp`].
+    pub fn new(target: &PointCloud, settings: &Settings) -> Result<Self> {
+        settings.validate()?;
+        let view = target_view(target, settings.method)?;
+        let indexes = target
+            .offsets()
+            .windows(2)
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|w| Index::new(view.slice(w[0]..w[1]), settings))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            cloud: target.clone(),
+            settings: *settings,
+            indexes,
+        })
+    }
+
+    /// The target cloud.
+    #[must_use]
+    pub fn cloud(&self) -> &PointCloud {
+        &self.cloud
+    }
+}
+
+/// [`icp`] against a prepared target: the same results without rebuilding its search
+/// structures.
+///
+/// # Errors
+/// As [`icp`], and [`Error::Value`] when `target` was prepared for settings that need another
+/// search structure (see [`IcpTarget::new`]).
+pub fn icp_to(
+    source: &PointCloud,
+    target: &IcpTarget,
+    init: &[Transform],
+    settings: &Settings,
+) -> Result<Vec<Registration>> {
+    if index_kind(&target.settings) != index_kind(settings) {
+        return Err(Error::Value(format!(
+            "the target was prepared for {:?} with max_correspondence_distance {}, which needs \
+             another search structure than {:?} with {}",
+            target.settings.method,
+            target.settings.max_correspondence_distance,
+            settings.method,
+            settings.max_correspondence_distance
+        )));
+    }
+    register(source, &target.cloud, Some(&target.indexes), init, settings)
+}
+
+/// What the search structure of `s` depends on; settings of equal kinds share one.
+fn index_kind(s: &Settings) -> (Method, f32) {
+    match s.method {
+        Method::Colored { .. } => (Method::COLORED, s.max_correspondence_distance),
+        m @ (Method::Vgicp { .. } | Method::Ndt { .. }) => (m, 0.0),
+        _ => (Method::PointToPoint, 0.0),
+    }
+}
+
+fn target_view(target: &PointCloud, m: Method) -> Result<View<'_>> {
+    let normals = matches!(
+        m,
+        Method::PointToPlane | Method::Symmetric | Method::Colored { .. }
+    );
+    let covs = matches!(m, Method::Gicp | Method::Vgicp { .. });
+    let colors = matches!(m, Method::Colored { .. });
+    View::of(target, normals, covs, colors, "target")
+}
+
+/// [`icp`] with the prebuilt search structure of each target segment, if any.
+fn register(
+    source: &PointCloud,
+    target: &PointCloud,
+    indexes: Option<&[Index]>,
+    init: &[Transform],
+    settings: &Settings,
+) -> Result<Vec<Registration>> {
     settings.validate()?;
     let inits = per_segment(source, target, init)?;
     let m = settings.method;
     let covs = matches!(m, Method::Gicp | Method::Vgicp { .. });
     let colors = matches!(m, Method::Colored { .. });
     let src = View::of(source, m == Method::Symmetric, covs, colors, "source")?;
-    let tgt_normals = matches!(
-        m,
-        Method::PointToPlane | Method::Symmetric | Method::Colored { .. }
-    );
-    let tgt = View::of(target, tgt_normals, covs, colors, "target")?;
+    let tgt = target_view(target, m)?;
     segments(source, target)
         .zip(inits)
+        .enumerate()
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|((s, t), init)| {
-            let problem = Problem::new(src.slice(s), tgt.slice(t), settings)?;
+        .map(|(b, ((s, t), init))| {
+            let tgt = tgt.slice(t);
+            let built;
+            let index = if let Some(indexes) = indexes {
+                &indexes[b]
+            } else {
+                built = Index::new(tgt, settings)?;
+                &built
+            };
+            let problem = Problem::new(src.slice(s), Target { view: tgt, index }, settings);
             Ok(problem.solve(init.cast()))
         })
         .collect()
@@ -529,7 +642,13 @@ pub fn evaluate(
         .collect::<Vec<_>>()
         .into_par_iter()
         .map(|((s, t), tf)| {
-            let problem = Problem::new(src.slice(s), tgt.slice(t), &settings)?;
+            let tgt = tgt.slice(t);
+            let index = Index::new(tgt, &settings)?;
+            let target = Target {
+                view: tgt,
+                index: &index,
+            };
+            let problem = Problem::new(src.slice(s), target, &settings);
             let pose = tf.cast() * Translation3::from(problem.origin);
             let sums = problem.linearize(&pose, &mut vec![NONE; problem.src.points.len()]);
             let (fitness, inlier_rmse) = problem.stats(&sums);
@@ -636,11 +755,17 @@ impl<'a> View<'a> {
     }
 }
 
-/// Where correspondences are searched.
-#[derive(Debug)]
-enum Target<'a> {
+/// Where correspondences are searched: a target segment and its search structure.
+#[derive(Debug, Clone, Copy)]
+struct Target<'a> {
+    view: View<'a>,
+    index: &'a Index,
+}
+
+/// The search structure of a target segment.
+#[derive(Debug, Clone)]
+enum Index {
     Points {
-        view: View<'a>,
         tree: KdTree,
         /// The color gradient of each point for colored ICP, else empty.
         gradients: Vec<Vector3<f64>>,
@@ -652,12 +777,15 @@ enum Target<'a> {
         covs: Vec<Matrix3<f64>>,
         /// NDT's inverse covariance per voxel, else empty.
         infos: Vec<Matrix3<f64>>,
-        offsets: Vec<[i32; 3]>,
+        /// The searched voxels around each voxel, a row of `NONE` or voxel ids per voxel in
+        /// the order of the offsets, so that a search in an occupied voxel takes one lookup;
+        /// empty for [`VoxelNeighbors::Center`].
+        near: Vec<u32>,
     },
 }
 
-impl<'a> Target<'a> {
-    fn new(view: View<'a>, s: &Settings) -> Result<Self> {
+impl Index {
+    fn new(view: View<'_>, s: &Settings) -> Result<Self> {
         let (Method::Vgicp {
             voxel_size,
             neighbors,
@@ -679,13 +807,23 @@ impl<'a> Target<'a> {
                 ),
                 _ => Vec::new(),
             };
-            return Ok(Self::Points {
-                view,
-                tree,
-                gradients,
-            });
+            return Ok(Self::Points { tree, gradients });
         };
         let hash = VoxelHash::new(view.points, voxel_size)?;
+        let hash_ref = &hash;
+        let offsets = match neighbors {
+            VoxelNeighbors::Center => &[],
+            _ => neighbors.offsets(),
+        };
+        let near = hash
+            .iter()
+            .flat_map(|(key, _)| {
+                offsets.iter().map(move |o| {
+                    let k = [0, 1, 2].map(|d| key[d].saturating_add(o[d]));
+                    hash_ref.index(k).map_or(NONE, voxel_id)
+                })
+            })
+            .collect();
         if let Method::Ndt { .. } = s.method {
             let (means, infos) = ndt::gaussians(view.points, &hash);
             return Ok(Self::Voxels {
@@ -693,7 +831,7 @@ impl<'a> Target<'a> {
                 means,
                 covs: Vec::new(),
                 infos,
-                offsets: neighbors.offsets(),
+                near,
             });
         }
         let covs = view.covs.unwrap_or_default();
@@ -720,10 +858,12 @@ impl<'a> Target<'a> {
             means,
             covs,
             infos: Vec::new(),
-            offsets: neighbors.offsets(),
+            near,
         })
     }
+}
 
+impl Target<'_> {
     /// The index of the correspondence of `q`, the target point or voxel mean nearest to it
     /// within the distance. `prev`, the previous correspondence or `NONE`, bounds the search.
     fn nearest(
@@ -733,55 +873,81 @@ impl<'a> Target<'a> {
         s: &Settings,
         buf: &mut Vec<Neighbor>,
     ) -> Option<u32> {
-        match self {
-            Self::Points { view, tree, .. } => {
+        match self.index {
+            Index::Points { tree, .. } => {
                 let q = f32s(q);
                 let max = s.max_correspondence_distance;
-                let bound = view
+                let bound = self
+                    .view
                     .points
                     .get(prev as usize)
                     .map_or(max * max, |p| dist2(p, &q).min(max * max));
                 tree.nearest_into(q, bound, buf);
                 buf.first().map(|n| n.index)
             }
-            Self::Voxels {
+            Index::Voxels {
                 hash,
                 means,
                 infos,
-                offsets,
+                near,
                 ..
             } => {
+                let (Method::Vgicp { neighbors, .. } | Method::Ndt { neighbors, .. }) = s.method
+                else {
+                    return None;
+                };
+                let offsets = neighbors.offsets();
                 let key = hash.voxel_of(f32s(q))?;
                 let max = f64::from(s.max_correspondence_distance);
                 // NDT ranks the voxels within the distance by Mahalanobis distance.
-                let mut best: Option<(f64, usize)> = None;
-                for o in offsets {
-                    let k = [
-                        key[0].checked_add(o[0])?,
-                        key[1].checked_add(o[1])?,
-                        key[2].checked_add(o[2])?,
-                    ];
-                    let Some(id) = hash.index(k) else { continue };
-                    let d = means[id] - q;
+                let mut best: Option<(f64, u32)> = None;
+                let mut consider = |id: u32| {
+                    let d = means[id as usize] - q;
                     let d2 = d.norm_squared();
                     // Also skips the NaN means of NDT voxels without a Gaussian.
                     if d2.is_nan() || d2 > max * max {
-                        continue;
+                        return;
                     }
-                    let score = infos.get(id).map_or(d2, |info| d.dot(&(info * d)));
+                    let score = infos.get(id as usize).map_or(d2, |info| d.dot(&(info * d)));
                     if best.is_none_or(|(b, _)| score < b) {
                         best = Some((score, id));
                     }
+                };
+                let n = offsets.len();
+                // Rows hold saturated keys at the edge of the key range, which is searched
+                // offset by offset instead.
+                let inner = || key.iter().all(|&k| k != i32::MIN && k != i32::MAX);
+                if near.is_empty() {
+                    if let Some(v) = hash.index(key) {
+                        consider(voxel_id(v));
+                    }
+                } else if let Some(v) = hash.index(key).filter(|_| inner()) {
+                    for &id in &near[v * n..(v + 1) * n] {
+                        if id != NONE {
+                            consider(id);
+                        }
+                    }
+                } else {
+                    for o in offsets {
+                        let k = [
+                            key[0].checked_add(o[0])?,
+                            key[1].checked_add(o[1])?,
+                            key[2].checked_add(o[2])?,
+                        ];
+                        if let Some(id) = hash.index(k) {
+                            consider(voxel_id(id));
+                        }
+                    }
                 }
-                best.map(|(_, id)| u32::try_from(id).unwrap_or(NONE))
+                best.map(|(_, id)| id)
             }
         }
     }
 
     fn point(&self, j: u32) -> Vector3<f64> {
-        match self {
-            Self::Points { view, .. } => f64s(&view.points[j as usize]),
-            Self::Voxels { means, .. } => means[j as usize],
+        match self.index {
+            Index::Points { .. } => f64s(&self.view.points[j as usize]),
+            Index::Voxels { means, .. } => means[j as usize],
         }
     }
 }
@@ -854,7 +1020,7 @@ struct Row {
 }
 
 impl<'a> Problem<'a> {
-    fn new(src: View<'a>, tgt: View<'a>, settings: &'a Settings) -> Result<Self> {
+    fn new(src: View<'a>, tgt: Target<'a>, settings: &'a Settings) -> Self {
         let finite = |p: &&[f32; 3]| p.iter().all(|v| v.is_finite());
         let parts: Vec<(Vector3<f64>, usize)> = src
             .points
@@ -885,13 +1051,13 @@ impl<'a> Problem<'a> {
                 radius = rms;
             }
         }
-        Ok(Self {
+        Self {
             src,
-            tgt: Target::new(tgt, settings)?,
+            tgt,
             settings,
             origin,
             radius,
-        })
+        }
     }
 
     /// Source point `i` relative to the centroid, `None` when not finite.
@@ -911,19 +1077,20 @@ impl<'a> Problem<'a> {
     /// rotation of the inverse, and the Jacobian's rotation drops out of the normal equations.
     fn omega(&self, i: usize, j: u32, r: &Matrix3<f64>) -> Option<Matrix3<f64>> {
         let unrotated = |c: &Matrix3<f64>| r.transpose() * c * r;
-        let omega = match (&self.tgt, self.settings.method) {
+        let view = &self.tgt.view;
+        let omega = match (self.tgt.index, self.settings.method) {
             (_, Method::PointToPoint) => return Some(Matrix3::identity()),
-            (Target::Points { view, .. }, Method::PointToPlane) => {
+            (Index::Points { .. }, Method::PointToPlane) => {
                 let n = r.transpose() * f64s(&view.normals?[j as usize]);
                 n * n.transpose()
             }
-            (Target::Points { view, .. }, _) => (unrotated(&cov64(&view.covs?[j as usize]))
+            (Index::Points { .. }, _) => (unrotated(&cov64(&view.covs?[j as usize]))
                 + cov64(&self.src.covs?[i]))
             .try_inverse()?,
-            (Target::Voxels { infos, .. }, Method::Ndt { .. }) => {
+            (Index::Voxels { infos, .. }, Method::Ndt { .. }) => {
                 r.transpose() * infos[j as usize] * r
             }
-            (Target::Voxels { covs, .. }, _) => {
+            (Index::Voxels { covs, .. }, _) => {
                 (unrotated(&covs[j as usize]) + cov64(&self.src.covs?[i])).try_inverse()?
             }
         };
@@ -950,12 +1117,10 @@ impl<'a> Problem<'a> {
         rot: &Matrix3<f64>,
     ) -> [Option<Row>; 2] {
         let none = [None, None];
-        let Target::Points {
-            view, gradients, ..
-        } = &self.tgt
-        else {
+        let Index::Points { gradients, .. } = self.tgt.index else {
             return none;
         };
+        let view = &self.tgt.view;
         let j = j as usize;
         let Some(nq) = view.normals.map(|n| rot.transpose() * f64s(&n[j])) else {
             return none;
@@ -1377,6 +1542,11 @@ fn f32s(p: &Vector3<f64>) -> [f32; 3] {
     [p.x as f32, p.y as f32, p.z as f32]
 }
 
+/// A voxel id as a correspondence; [`VoxelHash`] holds at most `u32::MAX` points.
+fn voxel_id(id: usize) -> u32 {
+    u32::try_from(id).unwrap_or(NONE)
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "point counts stay far below 2^53"
@@ -1508,6 +1678,85 @@ mod tests {
         let got = kabsch(&Isometry3::identity(), &s);
         assert!((got.to_homogeneous() - truth.to_homogeneous()).amax() < 1e-12);
         assert_eq!(kabsch(&truth, &Sums::zero()), truth);
+    }
+
+    /// The cached rows of neighboring voxels find what a lookup per offset finds, ties to the
+    /// first offset included.
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "small test indices")]
+    fn cached_voxel_neighbors_match_a_lookup_per_offset() {
+        let pts: Vec<[f32; 3]> = (0..3000)
+            .map(|i| {
+                let t = i as f32 * 0.37;
+                [2.0 * t.sin(), 2.0 * (1.3 * t).cos(), (0.7 * t).sin()]
+            })
+            .collect();
+        let covs = vec![[1e-3, 0.0, 0.0, 0.0, 1e-3, 0.0, 0.0, 0.0, 1e-3]; pts.len()];
+        let view = View {
+            points: &pts,
+            normals: None,
+            covs: Some(&covs),
+            colors: None,
+        };
+        for neighbors in [
+            VoxelNeighbors::Center,
+            VoxelNeighbors::Faces,
+            VoxelNeighbors::Cube,
+        ] {
+            for method in [
+                Method::Vgicp {
+                    voxel_size: 0.3,
+                    neighbors,
+                },
+                Method::Ndt {
+                    voxel_size: 0.3,
+                    neighbors,
+                },
+            ] {
+                let s = Settings {
+                    method,
+                    max_correspondence_distance: 0.4,
+                    ..Settings::default()
+                };
+                let index = Index::new(view, &s).unwrap();
+                let Index::Voxels {
+                    hash, means, infos, ..
+                } = &index
+                else {
+                    panic!("{method:?} builds voxels");
+                };
+                let target = Target {
+                    view,
+                    index: &index,
+                };
+                let mut found = 0;
+                for i in 0..1000 {
+                    let p = pts[(7 * i) % pts.len()];
+                    let shift = 0.05 * (i % 9) as f32 - 0.2;
+                    let q = f64s(&[p[0] + shift, p[1] - 0.5 * shift, p[2] + 0.1]);
+                    let key = hash.voxel_of(f32s(&q)).unwrap();
+                    let mut want: Option<(f64, u32)> = None;
+                    for o in neighbors.offsets() {
+                        let Some(id) = hash.index([0, 1, 2].map(|d| key[d] + o[d])) else {
+                            continue;
+                        };
+                        let d = means[id] - q;
+                        let max = f64::from(s.max_correspondence_distance);
+                        if d.norm_squared().is_nan() || d.norm_squared() > max * max {
+                            continue;
+                        }
+                        let score = infos.get(id).map_or(d.norm_squared(), |m| d.dot(&(m * d)));
+                        if want.is_none_or(|(b, _)| score < b) {
+                            want = Some((score, voxel_id(id)));
+                        }
+                    }
+                    let got = target.nearest(&q, NONE, &s, &mut Vec::new());
+                    assert_eq!(got, want.map(|(_, id)| id), "{method:?} {q}");
+                    found += usize::from(got.is_some());
+                }
+                assert!(found > 300, "{method:?} {found}");
+            }
+        }
     }
 
     #[test]

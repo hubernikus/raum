@@ -26,7 +26,7 @@ It exits with 1 when a measurement raised; a library or binding that is not inst
 - Inputs are converted to each library's types during setup, so conversions are not timed.
   Each library searches with its own kd-tree: where raum and Open3D build one inside the call, small_gicp's build is timed too.
 - Registration: every library gets the same voxel centroids of the pair and solves the same 10 trials, each starting from the ground truth perturbed by 5 degrees and 2 % of the bounding-box diagonal.
-  Only the alignment is timed, one run of the 10 trials after the warm-up; normals and covariances are built in setup, and so is small_gicp's target tree or voxel map (raum and Open3D build theirs inside the call).
+  Only the alignment is timed, one run of the 10 trials after the warm-up; normals and covariances are built in setup, and so are the target tree or voxel map of raum and small_gicp (Open3D builds its own inside the call).
   Reported: median rotation error (degrees), translation error and RMSE (metres, of the source points under the estimate against under the ground truth), and the success rate (rotation below 1 degree and translation below 0.5 % of the diagonal).
   Convergence criteria are each library's defaults, with at most 30 iterations.
 
