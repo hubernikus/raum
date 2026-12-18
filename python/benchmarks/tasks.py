@@ -1243,6 +1243,31 @@ def _distance_coal(d: Data, _threads: int) -> Timed:
     return Timed(run)
 
 
+collision_capsules = task("collision_capsules", metrics=distance_metrics)
+
+
+@collision_capsules.impl("raum")
+def _capsules_raum(d: Data, _threads: int) -> Timed:
+    collision = raum_module().collision
+    _, capsule, poses = raum_scene(d)
+    return Timed(lambda: collision.distance(capsule, np.eye(4), capsule, poses))
+
+
+@collision_capsules.impl("coal")
+def _capsules_coal(d: Data, _threads: int) -> Timed:
+    coal = need("coal")
+    _, capsule, tfs = coal_scene(d)
+    identity, request = coal.Transform3s(), coal.DistanceRequest()
+
+    def run() -> list[float]:
+        return [
+            coal.distance(capsule, identity, capsule, tf, request, coal.DistanceResult())
+            for tf in tfs
+        ]
+
+    return Timed(run)
+
+
 def collide_metrics(result: Any, _d: Data) -> dict[str, float]:  # noqa: ANN401 -- any library's
     """Report the colliding fraction."""
     return {"colliding": float(np.mean(np.asarray(result, dtype=bool)))}

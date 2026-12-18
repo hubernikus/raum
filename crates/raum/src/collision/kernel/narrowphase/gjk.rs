@@ -261,6 +261,12 @@ impl Gjk {
         (vs, s.rank)
     }
 
+    /// Guess for a next run: the current ray.
+    #[must_use]
+    pub(crate) const fn get_guess_from_simplex(&self) -> Vec3s {
+        self.ray
+    }
+
     /// Sets the distance above which GJK stops early; the closest points are then wrong.
     pub(crate) const fn set_distance_early_break(&mut self, dup: f64) {
         self.distance_upper_bound = dup;

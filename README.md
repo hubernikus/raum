@@ -16,7 +16,7 @@ These modules exist; everything else is planned.
 - `filter`: voxel downsampling, outlier removal, cropping.
 - `registration`: point-to-point, point-to-plane, GICP and VGICP ICP with robust kernels.
 - `cluster`: DBSCAN, HDBSCAN, OPTICS, k-means, Gaussian mixtures and mean shift, matching scikit-learn.
-- `collision`: shapes (primitives, convex hulls), their mass properties, and distance and collision queries between bounded shapes (GJK and EPA), ported from rucoal and coal.
+- `collision`: shapes (primitives, convex hulls), their mass properties, and distance and collision queries between them (closed forms, else GJK and EPA), ported from rucoal and coal.
 
 ## Python
 

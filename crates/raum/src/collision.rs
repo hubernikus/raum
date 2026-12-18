@@ -2,7 +2,8 @@
 //! posed shapes, ported from rucoal, a Rust port of coal.
 //!
 //! Shapes and poses store f32 like the rest of raum; every computation widens them to f64 and
-//! runs rucoal's f64 kernel (GJK and EPA for the queries), then rounds the result to f32 once.
+//! runs rucoal's f64 kernel (closed forms, else GJK and EPA, for the queries), then rounds the
+//! result to f32 once.
 //! Lengths are in meters, mass properties assume unit density.
 
 mod kernel;
@@ -15,8 +16,8 @@ use rayon::prelude::*;
 use crate::core::{Error, Result, Transform};
 use kernel::collision_data::{CollisionRequest, DistanceRequest};
 use kernel::math::{Transform3s, Triangle, Vec3s};
-use kernel::narrowphase::gjk_solver::GjkSolver;
-use kernel::narrowphase::support_functions::ShapeRef;
+use kernel::narrowphase::distance::{AnyShapeRef, shape_shape_distance};
+use kernel::narrowphase::gjk_solver::{GjkSolver, ShapeDistance};
 use kernel::shape::{self as k, MassProperties};
 
 /// A collision shape in its own frame.
@@ -215,13 +216,13 @@ impl Shape {
         Ok(Self::Halfspace { normal, offset })
     }
 
-    /// Runs `f` on the f64 kernel shape, as mass properties and, for bounded shapes, as the
-    /// convex shape GJK works on.
-    fn kernel<T>(&self, f: impl FnOnce(&dyn MassProperties, Option<ShapeRef<'_>>) -> T) -> T {
+    /// Runs `f` on the f64 kernel shape, as mass properties and as the shape the queries
+    /// work on.
+    fn kernel<T>(&self, f: impl FnOnce(&dyn MassProperties, AnyShapeRef<'_>) -> T) -> T {
         macro_rules! bounded {
             ($shape:expr) => {{
                 let s = $shape;
-                f(&s, Some((&s).into()))
+                f(&s, (&s).into())
             }};
         }
         let w = f64::from;
@@ -240,9 +241,11 @@ impl Shape {
                 let [v0, v1, v2] = vertices.map(|v| widen(&v));
                 bounded!(k::TriangleP::new(v0, v1, v2))
             }
-            Self::Plane { .. } => f(&k::Plane, None),
-            Self::Halfspace { .. } => f(&k::Halfspace, None),
-            Self::Convex(c) => f(&c.0, Some(ShapeRef::Convex(&c.0.base))),
+            Self::Plane { normal, offset } => bounded!(k::Plane::new(widen(normal), w(*offset))),
+            Self::Halfspace { normal, offset } => {
+                bounded!(k::Halfspace::new(widen(normal), w(*offset)))
+            }
+            Self::Convex(c) => f(&c.0, (&c.0.base).into()),
         }
     }
 
@@ -396,7 +399,13 @@ fn pose_pairs<T: Send>(
     b: &Shape,
     poses_b: &[Transform],
     solver: impl Fn() -> GjkSolver + Sync,
-    query: impl Fn(&mut GjkSolver, ShapeRef<'_>, &Transform3s, ShapeRef<'_>, &Transform3s) -> Result<T>
+    query: impl Fn(
+        &mut GjkSolver,
+        AnyShapeRef<'_>,
+        &Transform3s,
+        AnyShapeRef<'_>,
+        &Transform3s,
+    ) -> Result<T>
     + Sync,
 ) -> Result<Vec<T>> {
     let n = pairs(poses_a.len(), poses_b.len())?;
@@ -405,13 +414,6 @@ fn pose_pairs<T: Send>(
     };
     a.kernel(|_, ka| {
         b.kernel(|_, kb| {
-            let (Some(ka), Some(kb)) = (ka, kb) else {
-                return Err(Error::Value(
-                    "distance and collision queries take bounded shapes; planes and half-spaces \
-                     are not supported yet"
-                        .into(),
-                ));
-            };
             (0..n)
                 .into_par_iter()
                 .map_init(&solver, |s, i| {
@@ -422,18 +424,29 @@ fn pose_pairs<T: Send>(
     })
 }
 
+/// Whether EPA found no penetration depth, which happens when the Minkowski difference of the
+/// pair is flat, as for a capsule lying across a triangle in its plane.
+fn epa_failed(d: &ShapeDistance) -> bool {
+    d.distance <= -f64::MAX && d.normal.iter().any(|v| v.is_nan())
+}
+
 /// The signed distance between shape `a` at each of `poses_a` and shape `b` at each of
 /// `poses_b`, with the nearest points and the normal, as coal's `distance` with a default
-/// `DistanceRequest`: GJK, then EPA for the penetration depth of overlapping shapes, precise
-/// to 1e-6 m. Poses pair up as in [`collide`].
+/// `DistanceRequest`: in closed form for the pairs coal has one for (spheres, capsules, planes
+/// and half-spaces with anything, sphere with box, cylinder or triangle), else GJK, then EPA
+/// for the penetration depth of overlapping shapes, precise to 1e-6 m. Poses pair up as in
+/// [`collide`].
 ///
-/// Where EPA cannot run, as for two spheres with the same center or capsules whose segments
-/// overlap, the distance is -inf and the points and normal are NaN, as with coal's GJK solver;
-/// coal answers those pairs in closed form, which raum does not port yet.
+/// raum departs from coal where coal's answer is wrong or empty: a sphere whose center is
+/// inside a cylinder leaves through the nearest of the side and the discs (coal always takes
+/// the side), and concentric spheres, a sphere center on a capsule axis or a triangle, and
+/// capsules whose segments meet get a unit normal across the contact (coal's is zero or
+/// arbitrary). Two triangles get coal's upper bound of their penetration depth.
 ///
 /// # Errors
-/// [`Error::Shape`] if the pose counts do not pair up, [`Error::Value`] for a plane or
-/// half-space.
+/// [`Error::Shape`] if the pose counts do not pair up. [`Error::Value`] if a pair overlaps
+/// without a finite penetration depth, as two crossing planes or half-spaces do, or EPA finds
+/// none, as for a capsule lying across a triangle in its plane.
 pub fn distance(
     a: &Shape,
     poses_a: &[Transform],
@@ -448,12 +461,27 @@ pub fn distance(
         poses_b,
         || GjkSolver::from_distance_request(&request),
         |solver, ka, tfa, kb, tfb| {
-            let d = solver.shape_distance(ka, tfa, kb, tfb, request.enable_signed_distance)?;
-            Ok(Distance {
+            let d = shape_shape_distance(ka, tfa, kb, tfb, solver, request.enable_signed_distance)?;
+            let out = Distance {
                 distance: narrow(d.distance),
                 points: [to_f32(&d.p1), to_f32(&d.p2)],
                 normal: to_f32(&d.normal),
-            })
+            };
+            let finite = out
+                .points
+                .iter()
+                .chain([&out.normal])
+                .flatten()
+                .all(|v| v.is_finite());
+            if out.distance.is_finite() && finite {
+                Ok(out)
+            } else {
+                Err(Error::Value(
+                    "the shapes overlap without a finite penetration depth (crossing planes or \
+                     half-spaces) or one EPA can compute (a flat Minkowski difference)"
+                        .into(),
+                ))
+            }
         },
     )
 }
@@ -461,16 +489,17 @@ pub fn distance(
 /// Whether shape `a` at each of `poses_a` collides with shape `b` at each of `poses_b`, as
 /// coal's `collide` with `security_margin` and `distance_upper_bound` set to
 /// `security_margin`: the shapes collide when their distance is at most `security_margin`
-/// meters (negative to require that much penetration). GJK stops as soon as it separates the
-/// shapes by more than the margin and EPA runs only for a negative margin, so this is faster
-/// than [`distance`].
+/// meters (negative to require that much penetration). The closed forms of [`distance`] apply;
+/// otherwise GJK stops as soon as it separates the shapes by more than the margin and EPA runs
+/// only for a negative margin, so this is faster than [`distance`].
 ///
 /// `poses_a[i]` pairs with `poses_b[i]`; a single pose on either side pairs with every pose on
 /// the other.
 ///
 /// # Errors
-/// [`Error::Shape`] if the pose counts do not pair up, [`Error::Value`] for a non-finite
-/// `security_margin`, a plane or a half-space.
+/// [`Error::Shape`] if the pose counts do not pair up. [`Error::Value`] for a non-finite
+/// `security_margin`, or a negative one where EPA finds no penetration depth (see
+/// [`distance`]).
 pub fn collide(
     a: &Shape,
     poses_a: &[Transform],
@@ -498,7 +527,14 @@ pub fn collide(
         poses_b,
         || GjkSolver::from_collision_request(&request),
         |solver, ka, tfa, kb, tfb| {
-            let d = solver.shape_distance(ka, tfa, kb, tfb, penetration)?;
+            let d = shape_shape_distance(ka, tfa, kb, tfb, solver, penetration)?;
+            if penetration && epa_failed(&d) {
+                return Err(Error::Value(
+                    "EPA found no penetration depth to check the negative security margin \
+                     against (a flat Minkowski difference)"
+                        .into(),
+                ));
+            }
             Ok(d.distance - request.security_margin <= request.query.collision_distance_threshold)
         },
     )
@@ -603,19 +639,154 @@ mod tests {
         );
     }
 
+    fn assert_close(got: &Distance, want: &Distance) {
+        let diff = (got.distance - want.distance)
+            .abs()
+            .max((got.points[0] - want.points[0]).amax())
+            .max((got.points[1] - want.points[1]).amax())
+            .max((got.normal - want.normal).amax());
+        assert!(diff <= 1e-6, "got {got:?}, want {want:?}");
+    }
+
     #[test]
-    fn coincident_sphere_centers_leave_epa_without_an_answer() {
+    fn concentric_spheres_and_meeting_capsules_have_a_normal() {
         let s = Shape::sphere(0.5).unwrap();
         let d = distance(&s, &[at(1.0)], &s, &[at(1.0)]).unwrap()[0];
-        assert_eq!(d.distance, f32::NEG_INFINITY);
-        assert!(
-            d.points
-                .iter()
-                .chain([&d.normal])
-                .all(|v| v.iter().all(|x| x.is_nan()))
+        assert_close(
+            &d,
+            &Distance {
+                distance: -1.0,
+                points: [Vector3::new(1.5, 0.0, 0.0), Vector3::new(0.5, 0.0, 0.0)],
+                normal: Vector3::x(),
+            },
         );
         assert_eq!(
-            collide(&s, &[at(1.0)], &s, &[at(1.0)], 0.0).unwrap(),
+            collide(&s, &[at(1.0)], &s, &[at(1.0)], -0.75).unwrap(),
+            [true]
+        );
+
+        // Crossing segments separate across both: along x cross y.
+        let c = Shape::capsule(0.25, 2.0).unwrap();
+        let along_x = Transform::from_parts(
+            nalgebra::Translation3::identity(),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &Vector3::y_axis(),
+                std::f32::consts::FRAC_PI_2,
+            ),
+        );
+        let along_y = Transform::from_parts(
+            nalgebra::Translation3::identity(),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &Vector3::x_axis(),
+                std::f32::consts::FRAC_PI_2,
+            ),
+        );
+        let d = distance(&c, &[along_x], &c, &[along_y]).unwrap()[0];
+        assert!((d.distance + 0.5).abs() <= 1e-6, "{d:?}");
+        assert!((d.normal.z.abs() - 1.0).abs() <= 1e-6, "{d:?}");
+        assert!(((d.points[1] - d.points[0]).dot(&d.normal) - d.distance).abs() <= 1e-6);
+
+        // Collinear overlapping segments: any normal across the axis.
+        let d = distance(
+            &c,
+            &[Transform::identity()],
+            &c,
+            &[Transform::translation(0.0, 0.0, 0.5)],
+        )
+        .unwrap()[0];
+        assert!((d.distance + 0.5).abs() <= 1e-6, "{d:?}");
+        assert!(
+            d.normal.z.abs() <= 1e-6 && (d.normal.norm() - 1.0).abs() <= 1e-6,
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn flat_minkowski_differences_raise() {
+        // A capsule lying across a triangle in its plane: EPA has no volume to expand.
+        let t = Shape::triangle([
+            Vector3::new(-1.0, -1.0, 0.0),
+            Vector3::new(1.0, -1.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        ])
+        .unwrap();
+        let c = Shape::capsule(0.1, 1.0).unwrap();
+        let id = [Transform::identity()];
+        let along_x = [Transform::from_parts(
+            nalgebra::Translation3::identity(),
+            nalgebra::UnitQuaternion::from_axis_angle(
+                &Vector3::y_axis(),
+                std::f32::consts::FRAC_PI_2,
+            ),
+        )];
+        assert!(matches!(
+            distance(&t, &id, &c, &along_x),
+            Err(Error::Value(_))
+        ));
+        assert!(matches!(
+            collide(&t, &id, &c, &along_x, -0.01),
+            Err(Error::Value(_))
+        ));
+        assert_eq!(collide(&t, &id, &c, &along_x, 0.0).unwrap(), [true]);
+    }
+
+    #[test]
+    fn sphere_inside_a_cylinder_leaves_through_the_nearest_disc() {
+        // Center 0.1 below the top disc and 0.4 from the side: coal answers -0.5 - 0.4.
+        let s = Shape::sphere(0.5).unwrap();
+        let cyl = Shape::cylinder(0.4, 2.0).unwrap();
+        let center = Transform::translation(0.0, 0.0, 0.9);
+        let d = distance(&s, &[center], &cyl, &[Transform::identity()]).unwrap()[0];
+        assert_close(
+            &d,
+            &Distance {
+                distance: -0.6,
+                points: [Vector3::new(0.0, 0.0, 0.4), Vector3::new(0.0, 0.0, 1.0)],
+                normal: -Vector3::z(),
+            },
+        );
+        let d = distance(&cyl, &[Transform::identity()], &s, &[center]).unwrap()[0];
+        assert!((d.distance + 0.6).abs() <= 1e-6 && (d.normal - Vector3::z()).amax() <= 1e-6);
+    }
+
+    #[test]
+    fn planes_and_halfspaces() {
+        let b = Shape::cuboid(Vector3::repeat(1.0)).unwrap();
+        let floor = Shape::halfspace(Vector3::z(), 0.0).unwrap();
+        let plane = Shape::plane(Vector3::z(), 0.0).unwrap();
+        let up = |z: f32| Transform::translation(0.0, 0.0, z);
+        let id = [Transform::identity()];
+        let got = |s: &Shape, z: f32| distance(s, &id, &b, &[up(z)]).unwrap()[0].distance;
+        assert!((got(&floor, 2.0) - 1.5).abs() <= 1e-6);
+        assert!((got(&floor, -2.0) + 2.5).abs() <= 1e-6);
+        assert!((got(&plane, -2.0) - 1.5).abs() <= 1e-6);
+        // The plane leaves the box through the nearer face.
+        assert!((got(&plane, 0.25) + 0.25).abs() <= 1e-6);
+        assert_eq!(
+            collide(&floor, &id, &b, &[up(0.25), up(-0.25)], -0.5).unwrap(),
+            [false, true]
+        );
+        assert_eq!(
+            collide(&b, &[up(0.75), up(0.25)], &plane, &id, 0.0).unwrap(),
+            [false, true]
+        );
+
+        // Parallel planes have a distance; crossing ones only collide.
+        let wall = Shape::plane(Vector3::x(), 0.0).unwrap();
+        assert!(
+            (distance(&plane, &id, &plane, &[up(3.0)]).unwrap()[0].distance - 3.0).abs() <= 1e-6
+        );
+        assert!(matches!(
+            distance(&plane, &id, &wall, &id),
+            Err(Error::Value(_))
+        ));
+        assert!(matches!(
+            distance(&floor, &id, &floor, &[up(1.0)]),
+            Err(Error::Value(_))
+        ));
+        assert_eq!(collide(&plane, &id, &wall, &id, 0.0).unwrap(), [true]);
+        assert_eq!(
+            collide(&floor, &id, &floor, &[up(1.0)], -1.0).unwrap(),
             [true]
         );
     }
@@ -654,11 +825,6 @@ mod tests {
             Err(Error::Shape(_))
         ));
         assert_eq!(distance(&b, &[], &b, &[at(1.0)]).unwrap(), []);
-        let plane = Shape::plane(Vector3::z(), 0.0).unwrap();
-        assert!(matches!(
-            distance(&b, &[at(0.0)], &plane, &[at(0.0)]),
-            Err(Error::Value(_))
-        ));
     }
 
     #[test]
