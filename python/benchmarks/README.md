@@ -49,6 +49,8 @@ Every library gets the same points and parameters; `k = 20` neighbours for featu
 | `icp_plane` | raum, Open3D, small_gicp | `corr`, target normals from `k`; raum and Open3D minimise the point-to-plane distance, small_gicp an element-wise product (see `raum.registration`); optimizers as `icp_point` but Open3D Gauss-Newton |
 | `gicp` | raum, Open3D, small_gicp | `corr`, covariances from `k` with epsilon 1e-3; raum and Open3D Gauss-Newton, small_gicp Levenberg-Marquardt |
 | `vgicp` | raum, small_gicp | as `gicp`, voxel map of side `corr`, the source point's voxel only |
+| `ransac_o50`, `ransac_o90` | raum, Open3D | RANSAC on given correspondences with 50 or 90 % outliers (see below); edge checker 0.9, inliers and distance checker 1.5 `voxel`, 100000 iterations, confidence 0.999 |
+| `robust_o50`, `robust_o90`, `robust_o99` | raum, KISS-Matcher | `prune_and_solve` on the same kind of correspondences: maximum-core pruning at 1 `voxel`, GNC-TLS solvers at 0.75 `voxel` |
 | `icp_symmetric` | raum, Open3D | `corr`, normals of both clouds from `k`; both minimize the symmetric objective, raum Gauss-Newton about the pair midpoints, Open3D its half-angle linearization |
 | `icp_colored` | raum, Open3D | `corr`, target normals from `k`, voxel means of the colors, `lambda_geometric` 0.968; only pairs with colors (`scan_pair`) |
 | `ndt` | raum, Open3D | voxel side `corr`, the 7 voxels around the point; raum the best voxel within `corr` with a Cauchy kernel of scale 2 on the Mahalanobis distance (its documented advice; without it, 1 % outliers pull plain least squares off), Open3D the sum of those within a squared Mahalanobis distance of 9, on a grid shifted by half a voxel (see `raum.registration`) |
@@ -76,6 +78,11 @@ They report the adjusted Rand index to the ground truth (`ari_truth`) and to sci
 Registration stops after 30 iterations or at each library's default criteria: small_gicp when a step rotates at most 0.1 degree and translates at most 1 mm, Open3D when fitness and inlier RMSE change by less than 1e-6, raum at the first of both.
 On the benchmark pairs raum stops where small_gicp's criterion alone would, while Open3D's criterion alone takes raum up to 60 % more iterations (point-to-point on kitchen_pair: 9 of 10 successes instead of 7), so raum against Open3D compares fewer iterations.
 raum takes the initial guess as float32.
+
+Global registration gets no initial guess.
+Each of the 10 trials draws 1000 correspondences between the voxel centroids of the pair:
+the inliers pair a source centroid with the nearest target centroid under the ground truth (within one voxel), the outliers are random pairs.
+Every library gets the same correspondences; only the solve is timed, with no refinement afterwards, and the metrics and success criterion are those of the local registration.
 
 ## Data
 

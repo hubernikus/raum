@@ -7,6 +7,7 @@
 mod array;
 mod cluster;
 mod features;
+mod global_registration;
 mod octree;
 mod region;
 mod registration;
@@ -737,6 +738,7 @@ fn raum_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     octree::register(m)?;
     add_filters(m)?;
     registration::register(m)?;
+    global_registration::register(m)?;
     cluster::register(m)?;
     features::register(m)?;
     region::register(m)?;

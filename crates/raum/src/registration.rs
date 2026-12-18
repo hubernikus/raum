@@ -3,9 +3,10 @@
 // Derived from Open3D 0.20.0 (MIT), https://github.com/isl-org/Open3D cpp/open3d/pipelines/registration.
 // Copyright (c) 2018-2026 www.open3d.org.
 
-//! Local rigid registration: point-to-point ICP, point-to-plane ICP, generalized ICP (GICP),
+//! Rigid registration. Local: point-to-point ICP, point-to-plane ICP, generalized ICP (GICP),
 //! voxelized GICP (VGICP), symmetric ICP, colored ICP and the normal distributions transform
-//! (NDT), with robust kernels and degeneracy handling.
+//! (NDT), with robust kernels and degeneracy handling. Global, from given correspondences:
+//! [`ransac`] and [`robust`] (`KISS-Matcher`'s pruning and solvers).
 //!
 //! [`icp`] finds the transform `T` that maps the source onto the target (`T * source ≈
 //! target`, `small_gicp`'s `T_target_source`, `Open3D`'s `transformation`), starting from an
@@ -127,6 +128,11 @@ use crate::spatial::{KdTree, Neighbor, VoxelHash, dist2};
 
 mod colored;
 mod ndt;
+mod ransac;
+mod robust;
+
+pub use ransac::{Ransac, RansacSettings, ransac};
+pub use robust::{Pruning, Robust, RobustSettings, robust};
 
 /// Source points per parallel task of the correspondence search; their sums are added in this
 /// fixed order.
